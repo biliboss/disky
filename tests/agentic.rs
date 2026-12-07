@@ -1067,3 +1067,66 @@ fn starter_pnpm_hook_skips_while_a_pnpm_script_runs() {
     assert_eq!(idle.status.code(), Some(0), "{:?}", idle);
     assert!(marker.exists());
 }
+
+/// One idle project with a 3 MiB `node_modules`, in a fake HOME; every mtime old.
+fn idle_js_project(name: &str) -> (PathBuf, PathBuf) {
+    let home = temp_dir().join("home");
+    let dev = home.join("Developer");
+    old_file(&dev, &format!("{name}/package.json"), 8);
+    old_file(&dev, &format!("{name}/src/a.ts"), 64);
+    old_file(&dev, &format!("{name}/node_modules/x/i.js"), 3 << 20);
+    age_tree(&home);
+    (home, dev)
+}
+
+#[test]
+fn starter_deps_hook_counts_an_uncommitted_edit_deep_in_the_project_as_activity() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let (home, dev) = idle_js_project("deep");
+
+    // Idle for real: it would go.
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, false);
+    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+
+    // An in-place edit of src/a.ts changes that file's mtime only: not src/,
+    // not the project root, and there is no commit to touch the git index.
+    fs::write(dev.join("deep/src/a.ts"), b"edited just now").unwrap();
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "0"), "edited today: not idle");
+    assert!(dev.join("deep/node_modules").exists());
+}
+
+#[test]
+fn starter_deps_hook_spares_a_project_that_is_a_process_working_directory() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let (home, dev) = idle_js_project("daemon");
+
+    // A long-running node daemon started in the project (here: in src/) holds
+    // no file under node_modules open, only its cwd.
+    let mut daemon = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 20")
+        .current_dir(dev.join("daemon/src"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    let _ = (daemon.kill(), daemon.wait());
+    assert_eq!((code, bytes.as_str()), (0, "0"), "a process runs there");
+    assert!(dev.join("daemon/node_modules").exists());
+
+    // Stopped: now it is idle and goes.
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert!(!dev.join("daemon/node_modules").exists());
+}
