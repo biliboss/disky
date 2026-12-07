@@ -206,14 +206,13 @@ fn synth_big_snapshot(num_projects: usize, files_per_proj: usize) -> (TempDir, P
     db::create_schema(&conn).unwrap();
 
     let mut batch: Vec<db::FileRecord> = Vec::with_capacity(50_000);
-    let push =
-        |batch: &mut Vec<db::FileRecord>, rec: db::FileRecord, conn: &duckdb::Connection| {
-            batch.push(rec);
-            if batch.len() >= 50_000 {
-                db::append_batch(conn, batch).unwrap();
-                batch.clear();
-            }
-        };
+    let push = |batch: &mut Vec<db::FileRecord>, rec: db::FileRecord, conn: &duckdb::Connection| {
+        batch.push(rec);
+        if batch.len() >= 50_000 {
+            db::append_batch(conn, batch).unwrap();
+            batch.clear();
+        }
+    };
 
     // half the projects host `node_modules`, half host `target` — both
     // are in the default cleanup target set.
