@@ -95,12 +95,12 @@ fn commands() -> Value {
         {
             "name": "guard",
             "args": { "threshold": "size? (e.g. 20G, 512MiB) — overrides the saved threshold for this run only; accepted by every guard command" },
-            "output": "kind='guard' record {free_bytes:u64, total_bytes:u64, threshold_bytes:u64, low:bool}. Read-only. Exit 0 at or above the threshold, exit 7 (low-space) below it."
+            "output": "kind='guard' record {free_bytes:u64, total_bytes:u64, threshold_bytes:u64, low:bool}. Read-only. Exit 0 at or above the threshold, exit 7 (low-space, a state: stderr stays empty) below it. All guard commands: --format ndjson prints one bare record per line."
         },
         {
             "name": "guard threshold",
             "args": { "value": "size? (G, GiB, M, MiB) — saves it to config.toml [guard] threshold", "reset": "bool — back to the 15 GiB default" },
-            "output": "kind='guard-threshold' record {threshold_bytes:u64, threshold:string, source:default|config}. Bad unit exits 2."
+            "output": "kind='guard-threshold' record {threshold_bytes:u64, threshold:string, source:default|config|override}. With no value it shows the one this run uses (--threshold gives source=override). Bad unit exits 2; saving or resetting together with --threshold exits 2."
         },
         {
             "name": "guard run",
@@ -210,6 +210,6 @@ fn errors() -> Value {
         { "code": 4, "slug": "not-found",    "type": "https://disky.dev/errors/not-found",    "retryable": false },
         { "code": 5, "slug": "partial-scan", "type": "https://disky.dev/errors/partial-scan", "retryable": false },
         { "code": 6, "slug": "lock-held",    "type": "https://disky.dev/errors/lock-held",    "retryable": true  },
-        { "code": 7, "slug": "low-space",    "type": "https://disky.dev/errors/low-space",    "retryable": false }
+        { "code": 7, "slug": "low-space",    "type": "https://disky.dev/errors/low-space",    "retryable": false, "state": true, "note": "a state, not an error: `disky guard` prints its output on stdout and leaves stderr empty (no problem-details payload); dispatch on the exit code or the guard record's `low` field" }
     ])
 }

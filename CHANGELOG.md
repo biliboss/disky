@@ -124,6 +124,7 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ### Notes
 - Hooks delete for good, unlike `disky cleanup --reversible`: moving a cache to the Trash frees no space. Hooks only touch files their tool rebuilds.
 - New exit code `7` (`low-space`) in the taxonomy and in `disky schema`. `config.toml` and `hooks/` live in the same folder, the one `Config::default_path()` resolves (`$DISKY_CONFIG_PATH`'s folder, else the platform config dir). A missing folder, or a link to a volume that is not mounted, exits 3 and names the path; only `hooks init` and `guard threshold <SIZE>` create it.
+- Exit `7` is a state, not an error: `disky guard` prints its output on stdout and leaves stderr empty. `--format ndjson` prints one record per line, like every other command.
 - A hook gets `DISKY_APPLY=1` when it should delete and `0` when it should only measure; it prints the bytes freed (or that would be) on its last line, and exits 75 to say "skipped, tool in use". See AGENTS.md "Guard".
 
 ## [Unreleased]

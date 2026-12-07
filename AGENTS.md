@@ -70,8 +70,11 @@ disky guard hooks [init]           # list in run order, flag missing interpreter
 ```
 
 `--threshold <SIZE>` works on every guard command for that run only (units
-`G`, `GiB`, `M`, `MiB`; `G`/`M` are binary; a bad unit is exit 2). Precedence:
-`--threshold` → `[guard] threshold` in `config.toml` → 15 GiB.
+`G`, `GiB`, `M`, `MiB`; `G`/`M` are binary; a bad unit is exit 2, even on
+`guard hooks`, where the value is not used). `guard threshold --threshold X`
+shows the value this run uses (`20 GiB (this run only)`); combined with a value
+to save or with `--reset` it is a usage error. Precedence: `--threshold` →
+`[guard] threshold` in `config.toml` → 15 GiB.
 
 - **Folder:** `config.toml` and `hooks/` live in the folder of
   `Config::default_path()` (`$DISKY_CONFIG_PATH`'s folder, else the platform
@@ -83,20 +86,31 @@ disky guard hooks [init]           # list in run order, flag missing interpreter
   bytes freed (or that would be). **Exit 75 = skipped, tool in use** (stderr's
   first line is the reason shown). Any other non-zero exit = failed; the run
   continues. A hook is killed with its process group after 120 s.
-- **Stop rule:** with `--apply`, free space is re-read after every hook and the
-  run stops as soon as it is at or above the threshold. Still low after every
+- **Stop rule:** with `--apply`, free space is re-read after **every hook that
+  ran**, whatever its exit (a hook can delete and then fail or time out), and the
+  run stops as soon as it is at or above the threshold. The report and the exit
+  code come from that last reading. A hook that did not finish says what it freed
+  first (`failed: exit 3 · freed 6 GiB before it stopped`). Still low after every
   hook → exit 7.
 - **One run at a time:** `guard.lock` (`flock`) in the config folder; a second
   run exits 6 (`lock-held`).
 - **In use:** `10-rust-targets` checks cargo's `.cargo-lock` with `lsof`;
-  `20-deps` skips any `node_modules`/`.venv` a process has open (compared by
-  real path, because `lsof` prints `/private/tmp` where `find` prints `/tmp`);
-  `40-uv` checks uv's cache lock; `50-caches` checks the owning process.
+  `20-deps` spares a project when any process has a file open in its
+  `node_modules`/`.venv` (compared by real path, because `lsof` prints
+  `/private/tmp` where `find` prints `/tmp`), when any process has it, or a
+  folder inside it, as its working directory (a daemon holds no dependency file
+  open), or when any file outside the dependency folders changed in the last 14
+  days (an in-place edit touches only that file, so every depth is checked) or
+  git touched its index; `30-pnpm` skips while a pnpm command line is running
+  (pnpm is a node script: the process is `node`, so match `pgrep -f`); `40-uv`
+  checks uv's cache lock; `50-caches` checks the owning process.
 - Hooks delete for good (not Trash): moving a cache to the Trash frees no space.
 - Starter hooks are `src/guard_hooks/*` (embedded with `include_str!`);
   `hooks init` never overwrites a file you edited.
 - JSON kinds: `guard`, `guard-threshold`, `guard-run`, `guard-hooks`,
-  `guard-hooks-init`. See `disky schema`.
+  `guard-hooks-init`. See `disky schema`. `--format ndjson` prints one bare
+  record per line, like every other command (for `guard run`, one line per
+  hook; the totals are in `--format json`).
 - **Tests never touch this machine:** every guard test sets `DISKY_CONFIG_PATH`
   to a temp folder and runs only hooks it wrote itself; the starter hooks run
   against a fake `$HOME` in a temp folder.
@@ -442,6 +456,12 @@ Errors in machine mode are emitted to **stderr** as RFC 9457 problem details:
 (`https://disky.dev/errors/<slug>`) is the stable dispatch key — agents should
 match on `type`, not the localized `detail` string.
 
+**Exception: exit 7 (`low-space`) is a state, not an error.** `disky guard`
+prints its normal output on stdout (the `guard` record says `low: true`) and
+leaves stderr empty; there is no problem-details payload to match on. Dispatch
+on the exit code (or the `low` field), not on `type`. The `low-space` entry in
+`disky schema` carries `"state": true`.
+
 ### Exit code taxonomy
 
 | Code | Slug | Meaning |
@@ -453,7 +473,7 @@ match on `type`, not the localized `detail` string.
 | 4 | `not-found` | Snapshot / path not found |
 | 5 | `partial-scan` | Scan reached EOF with skipped entries (reserved) |
 | 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
-| 7 | `low-space` | `disky guard`: free space is below the threshold |
+| 7 | `low-space` | `disky guard`: free space is below the threshold. A state, not an error: nothing on stderr |
 
 ## Snapshots
 
@@ -463,11 +483,6 @@ Auto-saved to `~/Library/Application Support/disky/YYYY-MM-DD_HH-MM.db` via `dir
 
 `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo build --release` on `macos-latest` AND `ubuntu-latest`.
 Run `cargo fmt` before committing — rustfmt has opinions on inline if-else.
-
-**Known fmt drift** (as of 2026-06-01): `tests/lib_integration.rs:206` —
-closure formatting differs between macOS and Linux rustfmt outputs. Pre-existing,
-not introduced by SEO/release sweep. Fix: run `cargo fmt` on Linux (or in CI's
-container) and commit the result. Until then, Linux CI fails on every push.
 
 **Build footprint (v0.10.1+):** apply the `sccache` + `$CARGO_HOME`
 global cache recipe in `CONTRIBUTING.md#build-footprint` before any
