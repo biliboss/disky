@@ -10,7 +10,9 @@
 # project first (for example: cd "$HOME/src").
 command -v pnpm >/dev/null 2>&1 || { echo 0; exit 0; }
 
-if pgrep -x pnpm >/dev/null 2>&1; then
+# pnpm installed through Homebrew, npm or corepack runs as a node script, so
+# its process is called `node`, not `pnpm`: match the command line instead.
+if pgrep -f '(^|/)pnpm( |$)' >/dev/null 2>&1; then
   echo "pnpm is running" >&2
   exit 75
 fi

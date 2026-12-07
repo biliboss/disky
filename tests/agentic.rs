@@ -1006,3 +1006,64 @@ fn starter_rust_hook_skips_while_cargo_holds_its_lock() {
     );
     assert!(dev.join("idle/target/debug/a.bin").exists());
 }
+
+/// A stand-in `pnpm` on PATH. Like the real one it is a script, so its process
+/// is called `sh` (the real one is `node`), never `pnpm`: the command line is
+/// the only place the name shows up.
+fn fake_pnpm(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    let store = dir.join("store");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("pkg.tgz"), vec![0u8; 1 << 20]).unwrap();
+    let marker = dir.join("pruned");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"store path\") echo {store} ;;\n  \"store prune\") touch {marker} ;;\n  \"hold \") sleep 30 ;;\nesac\n",
+        store = store.display(),
+        marker = marker.display()
+    );
+    let p = bin.join("pnpm");
+    fs::write(&p, script).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, marker)
+}
+
+#[test]
+fn starter_pnpm_hook_skips_while_a_pnpm_script_runs() {
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let work = temp_dir();
+    let (bin, marker) = fake_pnpm(&work);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |apply: &str| {
+        Command::new(conf.join("hooks/30-pnpm"))
+            .env("PATH", &path)
+            .env("HOME", &work)
+            .env("DISKY_APPLY", apply)
+            .output()
+            .unwrap()
+    };
+
+    // A pnpm install in flight: a process named `sh`, command line `…/pnpm hold`.
+    use std::os::unix::process::CommandExt;
+    let mut running = Command::new("sh")
+        .arg(bin.join("pnpm"))
+        .arg("hold")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let busy = run("1");
+    // Stop the whole group, so the script's `sleep` does not outlive the test.
+    unsafe { libc::kill(-(running.id() as i32), libc::SIGKILL) };
+    let _ = running.wait();
+    assert_eq!(busy.status.code(), Some(75), "{:?}", busy);
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("pnpm is running"));
+    assert!(!marker.exists(), "must not prune while pnpm runs");
+
+    // Idle: it prunes.
+    let idle = run("1");
+    assert_eq!(idle.status.code(), Some(0), "{:?}", idle);
+    assert!(marker.exists());
+}
