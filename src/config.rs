@@ -16,6 +16,14 @@ pub struct Config {
     pub defaults: Defaults,
     pub scan: ScanConfig,
     pub output: OutputConfig,
+    pub guard: GuardConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct GuardConfig {
+    /// Free-space line for `disky guard`, like `"20GiB"`. Unset = 15 GiB.
+    pub threshold: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -53,6 +61,11 @@ impl Config {
             return Some(PathBuf::from(p));
         }
         dirs::config_dir().map(|d| d.join("disky").join("config.toml"))
+    }
+
+    /// Folder that holds `config.toml` and `hooks/`.
+    pub fn dir() -> Option<PathBuf> {
+        Self::default_path().map(|p| crate::guard::config_dir_of(&p).to_path_buf())
     }
 
     /// Load from `default_path()`. Missing file → empty config (not an error).
@@ -100,6 +113,15 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Env vars are process-global and `cargo test` runs tests on threads:
+    /// every test that sets or (via `load_from`) reads them takes this lock.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn empty_config_returns_defaults() {
@@ -110,6 +132,7 @@ mod tests {
 
     #[test]
     fn parses_minimal_toml() {
+        let _env = env_lock();
         let tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(
             tmp.as_file(),
@@ -123,6 +146,7 @@ mod tests {
 
     #[test]
     fn ignores_unknown_sections() {
+        let _env = env_lock();
         let tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(
             tmp.as_file(),
@@ -144,6 +168,7 @@ mod tests {
 
     #[test]
     fn env_overrides_file_values() {
+        let _env = env_lock();
         // Run in serial via a guard — env vars are process-global.
         let tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(tmp.as_file(), "[defaults]\nformat = \"text\"").unwrap();
@@ -159,6 +184,7 @@ mod tests {
 
     #[test]
     fn default_path_honours_env_override() {
+        let _env = env_lock();
         std::env::set_var("DISKY_CONFIG_PATH", "/tmp/custom-disky.toml");
         let p = Config::default_path().unwrap();
         std::env::remove_var("DISKY_CONFIG_PATH");

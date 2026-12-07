@@ -57,6 +57,50 @@ of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
 Prior algos (per-target loop, LEFT JOIN with LIKE) preserved in
 `src/cleanup.rs` history comment.
 
+## Guard (v0.12.0)
+
+`disky guard` keeps free space above a threshold. The guard only decides
+*when* to clean; the cleaning is done by **hooks**, plain executable scripts.
+
+```
+disky guard                        # free 10.6 / 228 GiB · LOW   (exit 0 ok, exit 7 low; read-only)
+disky guard threshold [20G|--reset]   # show / save to config.toml [guard] threshold / back to 15 GiB
+disky guard run [--apply]          # dry-run lists each hook and what it would free; --apply runs them
+disky guard hooks [init]           # list in run order, flag missing interpreters / write the 5 starters
+```
+
+`--threshold <SIZE>` works on every guard command for that run only (units
+`G`, `GiB`, `M`, `MiB`; `G`/`M` are binary; a bad unit is exit 2). Precedence:
+`--threshold` → `[guard] threshold` in `config.toml` → 15 GiB.
+
+- **Folder:** `config.toml` and `hooks/` live in the folder of
+  `Config::default_path()` (`$DISKY_CONFIG_PATH`'s folder, else the platform
+  config dir). A missing folder or a broken link (an unmounted volume) is
+  **exit 3** naming the path. Reads never create it; `guard hooks init` and
+  `guard threshold <SIZE>` do.
+- **Hook contract:** run in name order, by shebang. `DISKY_APPLY=1` means
+  delete, `0` means measure only. The last stdout line, if an integer, is the
+  bytes freed (or that would be). **Exit 75 = skipped, tool in use** (stderr's
+  first line is the reason shown). Any other non-zero exit = failed; the run
+  continues. A hook is killed with its process group after 120 s.
+- **Stop rule:** with `--apply`, free space is re-read after every hook and the
+  run stops as soon as it is at or above the threshold. Still low after every
+  hook → exit 7.
+- **One run at a time:** `guard.lock` (`flock`) in the config folder; a second
+  run exits 6 (`lock-held`).
+- **In use:** `10-rust-targets` checks cargo's `.cargo-lock` with `lsof`;
+  `20-deps` skips any `node_modules`/`.venv` a process has open (compared by
+  real path, because `lsof` prints `/private/tmp` where `find` prints `/tmp`);
+  `40-uv` checks uv's cache lock; `50-caches` checks the owning process.
+- Hooks delete for good (not Trash): moving a cache to the Trash frees no space.
+- Starter hooks are `src/guard_hooks/*` (embedded with `include_str!`);
+  `hooks init` never overwrites a file you edited.
+- JSON kinds: `guard`, `guard-threshold`, `guard-run`, `guard-hooks`,
+  `guard-hooks-init`. See `disky schema`.
+- **Tests never touch this machine:** every guard test sets `DISKY_CONFIG_PATH`
+  to a temp folder and runs only hooks it wrote itself; the starter hooks run
+  against a fake `$HOME` in a temp folder.
+
 ## `.diskyignore` loader (v0.11.0)
 
 Module `src/ignore.rs` (170 LOC, std-only) provides:
@@ -408,7 +452,8 @@ match on `type`, not the localized `detail` string.
 | 3 | `io` | I/O or permission error |
 | 4 | `not-found` | Snapshot / path not found |
 | 5 | `partial-scan` | Scan reached EOF with skipped entries (reserved) |
-| 6 | `lock-held` | Snapshot DB locked by another process |
+| 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
+| 7 | `low-space` | `disky guard`: free space is below the threshold |
 
 ## Snapshots
 

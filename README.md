@@ -94,7 +94,7 @@ Every query command honours `--format`:
 
 Errors land on stderr as RFC 9457 problem details with stable `type` URIs.
 Exit codes: `0` ok · `1` generic · `2` usage · `3` io · `4` not-found ·
-`5` partial-scan · `6` lock-held.
+`5` partial-scan · `6` lock-held · `7` low-space.
 
 ### Composing commands
 

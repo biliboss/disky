@@ -91,6 +91,26 @@ fn commands() -> Value {
             },
             "output": "CleanupHit[]",
             "targets": TARGETS.iter().map(|(n, b)| json!({"name": n, "basenames": b})).collect::<Vec<_>>()
+        },
+        {
+            "name": "guard",
+            "args": { "threshold": "size? (e.g. 20G, 512MiB) — overrides the saved threshold for this run only; accepted by every guard command" },
+            "output": "kind='guard' record {free_bytes:u64, total_bytes:u64, threshold_bytes:u64, low:bool}. Read-only. Exit 0 at or above the threshold, exit 7 (low-space) below it."
+        },
+        {
+            "name": "guard threshold",
+            "args": { "value": "size? (G, GiB, M, MiB) — saves it to config.toml [guard] threshold", "reset": "bool — back to the 15 GiB default" },
+            "output": "kind='guard-threshold' record {threshold_bytes:u64, threshold:string, source:default|config}. Bad unit exits 2."
+        },
+        {
+            "name": "guard run",
+            "args": { "apply": "bool (default false — dry-run: each hook measures, nothing is deleted)" },
+            "output": "kind='guard-run' envelope {applied, threshold_bytes, total_bytes, free_before_bytes, free_after_bytes, ok, records}. Records: {hook, status: freed|would-free|skipped|failed|timed-out|not-needed, bytes:u64?, detail?}. Hooks run in name order and stop once free >= threshold (apply only). Exit 7 when an applied run still ends below the threshold, 6 when another run holds the lock, 3 when the config folder is missing or a broken link."
+        },
+        {
+            "name": "guard hooks",
+            "args": { "init": "subcommand — write the 5 starter hooks, never overwriting yours" },
+            "output": "kind='guard-hooks' records {name, path, status: ok|not-executable|missing-interpreter, detail?} in run order; kind='guard-hooks-init' records {hook, created:bool} for init."
         }
     ])
 }
@@ -158,8 +178,8 @@ mod tests {
             .iter()
             .map(|e| e["code"].as_i64().unwrap())
             .collect();
-        // ExitCode 0..=6 inclusive
-        for c in 0..=6 {
+        // ExitCode 0..=7 inclusive
+        for c in 0..=7 {
             assert!(codes.contains(&c), "missing error code {} in schema", c);
         }
     }
@@ -189,6 +209,7 @@ fn errors() -> Value {
         { "code": 3, "slug": "io",           "type": "https://disky.dev/errors/io",           "retryable": true  },
         { "code": 4, "slug": "not-found",    "type": "https://disky.dev/errors/not-found",    "retryable": false },
         { "code": 5, "slug": "partial-scan", "type": "https://disky.dev/errors/partial-scan", "retryable": false },
-        { "code": 6, "slug": "lock-held",    "type": "https://disky.dev/errors/lock-held",    "retryable": true  }
+        { "code": 6, "slug": "lock-held",    "type": "https://disky.dev/errors/lock-held",    "retryable": true  },
+        { "code": 7, "slug": "low-space",    "type": "https://disky.dev/errors/low-space",    "retryable": false }
     ])
 }
