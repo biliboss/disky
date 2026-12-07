@@ -14,18 +14,23 @@ pub fn run(
     format: Format,
 ) -> anyhow::Result<()> {
     let config = Config::load()?;
+    // `--threshold` works on every guard command: a bad unit is exit 2 even
+    // where the value is not used (`guard hooks`).
+    if let Some(v) = threshold_flag.as_deref() {
+        guard::parse_size(v)?;
+    }
     match action {
         None => status(threshold_flag.as_deref(), &config, format),
         Some(GuardAction::Threshold { value, reset }) => {
-            if threshold_flag.is_some() {
+            if threshold_flag.is_some() && (value.is_some() || reset) {
                 return Err(DiskyError::new(
                     ExitCode::Usage,
                     "usage error",
-                    "--threshold overrides one run; use `disky guard threshold <SIZE>` to save one",
+                    "--threshold overrides one run and cannot be combined with saving or resetting; drop one of them",
                 )
                 .into());
             }
-            threshold(value, reset, &config, format)
+            threshold(threshold_flag.as_deref(), value, reset, &config, format)
         }
         Some(GuardAction::Run { apply }) => {
             run_hooks(threshold_flag.as_deref(), apply, &config, format)
@@ -37,8 +42,22 @@ pub fn run(
     }
 }
 
-fn envelope(kind: &str, records: Value) -> Value {
-    json!({ "schema_version": SCHEMA_VERSION, "kind": kind, "records": records })
+/// Print records the way every disky command does: `--format json` is one
+/// `{schema_version, kind, records}` envelope (plus `extra` top-level fields),
+/// `--format ndjson` is one bare record per line.
+fn emit(format: Format, kind: &str, records: Value, extra: &[(&str, Value)]) {
+    if format == Format::Ndjson {
+        for r in records.as_array().into_iter().flatten() {
+            println!("{}", r);
+        }
+        return;
+    }
+    let mut v = json!({ "schema_version": SCHEMA_VERSION, "kind": kind, "records": records });
+    let o = v.as_object_mut().expect("object");
+    for (k, val) in extra {
+        o.insert((*k).to_string(), val.clone());
+    }
+    println!("{}", v);
 }
 
 fn config_dir() -> Result<std::path::PathBuf, DiskyError> {
@@ -65,7 +84,7 @@ fn status(flag: Option<&str>, config: &Config, format: Format) -> anyhow::Result
             "threshold_bytes": threshold,
             "low": low,
         });
-        println!("{}", envelope("guard", json!([record])));
+        emit(format, "guard", json!([record]), &[]);
     } else {
         println!("{}", guard::status_line(space, threshold));
     }
@@ -76,6 +95,7 @@ fn status(flag: Option<&str>, config: &Config, format: Format) -> anyhow::Result
 }
 
 fn threshold(
+    flag: Option<&str>,
     value: Option<String>,
     reset: bool,
     config: &Config,
@@ -84,33 +104,35 @@ fn threshold(
     let (text, bytes, source) = if reset {
         let path = Config::default_path().ok_or_else(|| DiskyError::io("no config folder"))?;
         guard::reset_threshold(&path)?;
-        (None, guard::DEFAULT_THRESHOLD_BYTES, "default")
+        (
+            "15GiB".to_string(),
+            guard::DEFAULT_THRESHOLD_BYTES,
+            guard::ThresholdSource::Default,
+        )
     } else if let Some(value) = value {
         let path = Config::default_path().ok_or_else(|| DiskyError::io("no config folder"))?;
         let canonical = guard::save_threshold(&path, &value)?;
         let bytes = guard::parse_size(&canonical)?;
-        (Some(canonical), bytes, "config")
+        (canonical, bytes, guard::ThresholdSource::Config)
     } else {
-        let (bytes, source) = guard::resolve_threshold(None, config)?;
-        (
-            config.guard.threshold.clone(),
-            bytes,
-            if source == guard::ThresholdSource::Config {
-                "config"
-            } else {
-                "default"
-            },
-        )
+        // Show: the value this run uses (`--threshold`, else saved, else 15 GiB).
+        let (bytes, source) = guard::resolve_threshold(flag, config)?;
+        let text = match source {
+            guard::ThresholdSource::Override => guard::canonical_size(flag.unwrap_or_default())?,
+            guard::ThresholdSource::Config => config.guard.threshold.clone().unwrap_or_default(),
+            guard::ThresholdSource::Default => "15GiB".to_string(),
+        };
+        (text, bytes, source)
     };
     if format.is_machine() {
         let record = json!({
             "threshold_bytes": bytes,
-            "threshold": text.clone().unwrap_or_else(|| "15GiB".into()),
+            "threshold": text,
             "source": source,
         });
-        println!("{}", envelope("guard-threshold", json!([record])));
+        emit(format, "guard-threshold", json!([record]), &[]);
     } else {
-        println!("{} ({})", guard::fmt_size(bytes), source);
+        println!("{} ({})", guard::fmt_size(bytes), source.label());
     }
     Ok(())
 }
@@ -134,15 +156,19 @@ fn run_hooks(
         total: report.total_bytes,
     };
     if format.is_machine() {
-        let mut v = envelope("guard-run", json!(report.records));
-        let o = v.as_object_mut().expect("object");
-        o.insert("applied".into(), json!(report.applied));
-        o.insert("threshold_bytes".into(), json!(report.threshold_bytes));
-        o.insert("total_bytes".into(), json!(report.total_bytes));
-        o.insert("free_before_bytes".into(), json!(report.free_before_bytes));
-        o.insert("free_after_bytes".into(), json!(report.free_after_bytes));
-        o.insert("ok".into(), json!(report.ok));
-        println!("{}", v);
+        emit(
+            format,
+            "guard-run",
+            json!(report.records),
+            &[
+                ("applied", json!(report.applied)),
+                ("threshold_bytes", json!(report.threshold_bytes)),
+                ("total_bytes", json!(report.total_bytes)),
+                ("free_before_bytes", json!(report.free_before_bytes)),
+                ("free_after_bytes", json!(report.free_after_bytes)),
+                ("ok", json!(report.ok)),
+            ],
+        );
     } else {
         let before = Space {
             free: report.free_before_bytes,
@@ -177,7 +203,7 @@ fn hooks(format: Format) -> anyhow::Result<()> {
     let dir = config_dir()?;
     let hooks = guard::list_hooks(&dir)?;
     if format.is_machine() {
-        println!("{}", envelope("guard-hooks", json!(hooks)));
+        emit(format, "guard-hooks", json!(hooks), &[]);
         return Ok(());
     }
     if hooks.is_empty() {
@@ -205,7 +231,7 @@ fn hooks_init(format: Format) -> anyhow::Result<()> {
             .iter()
             .map(|(hook, created)| json!({ "hook": hook, "created": created }))
             .collect();
-        println!("{}", envelope("guard-hooks-init", json!(records)));
+        emit(format, "guard-hooks-init", json!(records), &[]);
         return Ok(());
     }
     for (name, created) in &written {

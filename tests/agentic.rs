@@ -805,7 +805,7 @@ fn guard_commands_are_in_the_schema_and_exit_7_is_documented() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["code"] == 7 && e["slug"] == "low-space"));
+        .any(|e| e["code"] == 7 && e["slug"] == "low-space" && e["state"] == true));
 }
 
 // The starter hooks are shell. These run the real files `guard hooks init`
@@ -1129,4 +1129,135 @@ fn starter_deps_hook_spares_a_project_that_is_a_process_working_directory() {
     let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
     assert_eq!((code, bytes.as_str()), (0, "3145728"));
     assert!(!dev.join("daemon/node_modules").exists());
+}
+
+#[test]
+fn guard_threshold_flag_works_on_every_guard_command() {
+    let conf = temp_dir();
+    // `guard threshold --threshold X` shows the value this run uses.
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "threshold",
+            "--threshold",
+            "20G",
+            "--format",
+            "text",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.trim(), "20 GiB (this run only)");
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "threshold",
+            "--threshold",
+            "512m",
+            "--format",
+            "json",
+        ],
+    );
+    let v: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(v["records"][0]["source"], "override");
+    assert_eq!(v["records"][0]["threshold"], "512MiB");
+    assert_eq!(
+        v["records"][0]["threshold_bytes"].as_u64().unwrap(),
+        512 << 20
+    );
+    assert!(
+        !conf.join("config.toml").exists(),
+        "an override saves nothing"
+    );
+
+    // A bad unit is exit 2 on every one of them, and nothing is created.
+    for args in [
+        &["guard", "--threshold", "5X"][..],
+        &["guard", "threshold", "--threshold", "5X"],
+        &["guard", "run", "--threshold", "5X"],
+        &["guard", "hooks", "--threshold", "5X"],
+        &["guard", "hooks", "init", "--threshold", "5X"],
+    ] {
+        let r = guard(&conf, args);
+        assert_eq!(r.code, 2, "{:?}: {}", args, r.stderr);
+    }
+    assert_eq!(fs::read_dir(&conf).unwrap().count(), 0);
+
+    // A good one is accepted by hooks and hooks init.
+    assert_eq!(
+        guard(&conf, &["guard", "hooks", "init", "--threshold", "1G"]).code,
+        0
+    );
+    assert_eq!(
+        guard(&conf, &["guard", "hooks", "--threshold", "1G"]).code,
+        0
+    );
+
+    // Saving and overriding in one command is ambiguous: usage error.
+    let r = guard(&conf, &["guard", "threshold", "20G", "--threshold", "1G"]);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(!conf.join("config.toml").exists());
+}
+
+#[test]
+fn guard_ndjson_is_one_bare_record_per_line() {
+    let conf = temp_dir();
+    let lines = |out: &GuardOut| -> Vec<Value> {
+        out.stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+            .collect()
+    };
+
+    let r = guard(
+        &conf,
+        &["guard", "--threshold", TRIVIAL, "--format", "ndjson"],
+    );
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["free_bytes"].is_u64(), "{}", r.stdout);
+    assert!(rows[0].get("kind").is_none() && rows[0].get("records").is_none());
+
+    let r = guard(&conf, &["guard", "threshold", "--format", "ndjson"]);
+    assert_eq!(lines(&r)[0]["source"], "default");
+
+    let r = guard(&conf, &["guard", "hooks", "init", "--format", "ndjson"]);
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["hook"], "10-rust-targets");
+
+    let r = guard(&conf, &["guard", "hooks", "--format", "ndjson"]);
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4]["name"], "50-caches");
+
+    // Run it against two hooks of our own, not the starters.
+    for h in [
+        "10-rust-targets",
+        "20-deps",
+        "30-pnpm",
+        "40-uv",
+        "50-caches",
+    ] {
+        fs::remove_file(conf.join("hooks").join(h)).unwrap();
+    }
+    write_hook(&conf, "10-a", "echo 1024");
+    write_hook(&conf, "20-b", "echo 2048");
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "ndjson",
+        ],
+    );
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 2, "one line per hook: {}", r.stdout);
+    assert_eq!(rows[0]["hook"], "10-a");
+    assert_eq!(rows[1]["bytes"], 2048);
+    assert!(rows[0].get("records").is_none());
 }
