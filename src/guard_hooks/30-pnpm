@@ -1,0 +1,28 @@
+#!/bin/sh
+# disky guard hook: pnpm store prune.
+#
+# Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
+# Print the bytes freed (or that would be freed) as the last line. Exit 75
+# to skip because the tool is in use. Edit freely: disky never rewrites it.
+#
+# `pnpm store prune` has no dry run, so a dry run prints nothing and disky
+# shows the size as unknown. To prune a project-local store, cd into that
+# project first (for example: cd "$HOME/src").
+command -v pnpm >/dev/null 2>&1 || { echo 0; exit 0; }
+
+# pnpm installed through Homebrew, npm or corepack runs as a node script, so
+# its process is called `node`, not `pnpm`: match the command line instead.
+if pgrep -f '(^|/)pnpm( |$)' >/dev/null 2>&1; then
+  echo "pnpm is running" >&2
+  exit 75
+fi
+
+[ "${DISKY_APPLY:-0}" = 1 ] || exit 0
+
+store=$(pnpm store path 2>/dev/null)
+before=$(du -sk "$store" 2>/dev/null | awk '{print $1}')
+pnpm store prune >/dev/null 2>&1 || exit 1
+after=$(du -sk "$store" 2>/dev/null | awk '{print $1}')
+freed=$(( ${before:-0} - ${after:-0} ))
+[ "$freed" -ge 0 ] || freed=0
+echo $(( freed * 1024 ))

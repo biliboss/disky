@@ -1,4 +1,5 @@
 mod cli;
+mod guard_cmd;
 mod tui;
 
 use clap::Parser;
@@ -42,7 +43,11 @@ fn main() -> ProcExit {
         Ok(()) => ProcExit::from(ExitCode::Ok as u8),
         Err(err) => {
             let derr = classify(err);
-            emit_error(&derr, format);
+            // `disky guard` already printed the state on stdout; exit 7 alone
+            // carries "low", so no problem-details payload on stderr.
+            if derr.code != ExitCode::LowSpace {
+                emit_error(&derr, format);
+            }
             ProcExit::from(derr.code as u8)
         }
     }
@@ -548,6 +553,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 }
             }
         }
+        Command::Guard { threshold, action } => guard_cmd::run(threshold, action, format)?,
         Command::Forget {
             keep_last,
             keep_daily,

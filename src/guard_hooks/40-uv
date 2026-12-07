@@ -1,0 +1,28 @@
+#!/bin/sh
+# disky guard hook: uv cache clean.
+#
+# Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
+# Print the bytes freed (or that would be freed) as the last line. Exit 75
+# to skip because the tool is in use. Edit freely: disky never rewrites it.
+command -v uv >/dev/null 2>&1 || { echo 0; exit 0; }
+
+dir=$(uv cache dir 2>/dev/null)
+[ -d "$dir" ] || { echo 0; exit 0; }
+
+# uv keeps its cache lock file open while it works; `uv cache clean` would
+# wait for it, so skip instead.
+if [ -e "$dir/.lock" ] && [ -n "$(lsof -t -- "$dir/.lock" 2>/dev/null)" ]; then
+  echo "uv holds the cache lock" >&2
+  exit 75
+fi
+
+before=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+if [ "${DISKY_APPLY:-0}" = 1 ]; then
+  uv cache clean >/dev/null 2>&1 || exit 1
+  after=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  freed=$(( ${before:-0} - ${after:-0} ))
+  [ "$freed" -ge 0 ] || freed=0
+  echo $(( freed * 1024 ))
+else
+  echo $(( ${before:-0} * 1024 ))
+fi

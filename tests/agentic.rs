@@ -8,18 +8,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn disky_bin() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    let candidate = p.join("disky");
-    assert!(
-        candidate.exists(),
-        "disky binary not built at {} — `cargo test` should build it",
-        candidate.display()
-    );
-    candidate
+    // Cargo builds the binary for integration tests and says where it is,
+    // whatever the target-dir layout (the old `current_exe()` walk broke
+    // when cargo moved test binaries under `build/<pkg>/<hash>/out/`).
+    PathBuf::from(env!("CARGO_BIN_EXE_disky"))
 }
 
 static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -352,4 +344,920 @@ fn stats_raw_emits_bare_integer() {
         .parse()
         .expect("--raw must print a bare integer");
     assert!(n >= 13312, "expected total bytes >= 13312, got {}", n);
+}
+
+// ---------------------------------------------------------------- guard
+//
+// Every guard test points DISKY_CONFIG_PATH at its own temp folder, so config
+// and hooks never touch this machine's real config folder. Only hooks written
+// by the test itself are ever run; the starter hooks are listed, not run.
+
+struct GuardOut {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn guard(conf: &std::path::Path, args: &[&str]) -> GuardOut {
+    let out = Command::new(disky_bin())
+        .env("DISKY_CONFIG_PATH", conf.join("config.toml"))
+        .env_remove("DISKY_FORMAT")
+        .args(args)
+        .output()
+        .unwrap();
+    GuardOut {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn write_hook(conf: &std::path::Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = conf.join("hooks");
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\n{}\n", body)).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// A threshold no disk reaches, and one every disk is above.
+const IMPOSSIBLE: &str = "99999999G";
+const TRIVIAL: &str = "1M";
+
+#[test]
+fn guard_exits_0_above_and_7_below_the_threshold() {
+    let conf = temp_dir();
+    let ok = guard(
+        &conf,
+        &["guard", "--threshold", TRIVIAL, "--format", "text"],
+    );
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    assert!(ok.stdout.starts_with("free ") && ok.stdout.trim_end().ends_with("· OK"));
+
+    let low = guard(
+        &conf,
+        &["guard", "--threshold", IMPOSSIBLE, "--format", "text"],
+    );
+    assert_eq!(low.code, 7);
+    assert!(low.stdout.trim_end().ends_with("· LOW"), "{}", low.stdout);
+    assert!(
+        low.stderr.is_empty(),
+        "exit 7 alone says low: {}",
+        low.stderr
+    );
+}
+
+#[test]
+fn guard_json_envelope_has_kind_guard() {
+    let conf = temp_dir();
+    let low = guard(
+        &conf,
+        &["guard", "--threshold", IMPOSSIBLE, "--format", "json"],
+    );
+    assert_eq!(low.code, 7);
+    let v: Value = serde_json::from_str(low.stdout.trim()).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["kind"], "guard");
+    let r = &v["records"][0];
+    assert_eq!(r["low"], true);
+    assert!(r["free_bytes"].as_u64().unwrap() <= r["total_bytes"].as_u64().unwrap());
+    assert_eq!(
+        r["threshold_bytes"].as_u64().unwrap(),
+        99_999_999 * (1u64 << 30)
+    );
+}
+
+#[test]
+fn guard_never_writes_anything_when_it_only_reads() {
+    let conf = temp_dir();
+    let _ = guard(&conf, &["guard", "--threshold", TRIVIAL]);
+    let _ = guard(&conf, &["guard", "threshold"]);
+    assert_eq!(fs::read_dir(&conf).unwrap().count(), 0);
+}
+
+#[test]
+fn guard_threshold_shows_saves_overrides_and_resets() {
+    let conf = temp_dir();
+    let shown = guard(&conf, &["guard", "threshold", "--format", "text"]);
+    assert_eq!(shown.code, 0);
+    assert_eq!(shown.stdout.trim(), "15 GiB (default)");
+
+    let saved = guard(&conf, &["guard", "threshold", "20G", "--format", "text"]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    assert_eq!(saved.stdout.trim(), "20 GiB (config)");
+    let toml = fs::read_to_string(conf.join("config.toml")).unwrap();
+    assert!(toml.contains("[guard]") && toml.contains("threshold = \"20GiB\""));
+
+    // It stays: a new process sees it.
+    let again = guard(&conf, &["guard", "threshold", "--format", "json"]);
+    let v: Value = serde_json::from_str(again.stdout.trim()).unwrap();
+    assert_eq!(v["kind"], "guard-threshold");
+    assert_eq!(
+        v["records"][0]["threshold_bytes"].as_u64().unwrap(),
+        20 << 30
+    );
+    assert_eq!(v["records"][0]["source"], "config");
+
+    // --threshold on a command is for that run only.
+    let over = guard(&conf, &["guard", "--threshold", IMPOSSIBLE]);
+    assert_eq!(over.code, 7);
+    let still = guard(&conf, &["guard", "threshold", "--format", "text"]);
+    assert_eq!(still.stdout.trim(), "20 GiB (config)");
+
+    let reset = guard(
+        &conf,
+        &["guard", "threshold", "--reset", "--format", "text"],
+    );
+    assert_eq!(reset.code, 0);
+    assert_eq!(reset.stdout.trim(), "15 GiB (default)");
+    assert!(!fs::read_to_string(conf.join("config.toml"))
+        .unwrap()
+        .contains("threshold"));
+}
+
+#[test]
+fn guard_saved_threshold_drives_the_exit_code() {
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "threshold", IMPOSSIBLE]).code, 0);
+    assert_eq!(guard(&conf, &["guard"]).code, 7);
+    assert_eq!(guard(&conf, &["guard", "--threshold", TRIVIAL]).code, 0);
+}
+
+#[test]
+fn guard_bad_unit_is_usage_exit_2_and_saves_nothing() {
+    let conf = temp_dir();
+    for bad in ["20T", "20", "20KB", "abc", "0G"] {
+        let r = guard(&conf, &["guard", "threshold", bad]);
+        assert_eq!(r.code, 2, "threshold {:?}: {}", bad, r.stderr);
+        let r = guard(&conf, &["guard", "--threshold", bad]);
+        assert_eq!(r.code, 2, "--threshold {:?}", bad);
+    }
+    assert!(!conf.join("config.toml").exists());
+}
+
+#[test]
+fn guard_broken_config_link_is_exit_3_with_a_clear_message() {
+    // The real-world case: the config folder is a link to an unmounted volume.
+    let tmp = temp_dir();
+    let link = tmp.join("disky");
+    std::os::unix::fs::symlink("/Volumes/NOT-MOUNTED/disky", &link).unwrap();
+    for args in [
+        &["guard", "hooks"][..],
+        &["guard", "hooks", "init"],
+        &["guard", "run"],
+        &["guard", "run", "--apply"],
+        &["guard", "threshold", "20G"],
+    ] {
+        let r = guard(&link, args);
+        assert_eq!(r.code, 3, "{:?}: {}", args, r.stderr);
+        assert!(r.stderr.contains("broken link"), "{:?}: {}", args, r.stderr);
+        assert!(
+            r.stderr.contains("/Volumes/NOT-MOUNTED/disky"),
+            "{}",
+            r.stderr
+        );
+    }
+    // Reading the state needs no config folder at all.
+    assert_eq!(guard(&link, &["guard", "--threshold", TRIVIAL]).code, 0);
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn guard_missing_folder_is_exit_3_for_hooks_and_run() {
+    let tmp = temp_dir();
+    let gone = tmp.join("never-created");
+    for args in [&["guard", "hooks"][..], &["guard", "run"]] {
+        let r = guard(&gone, args);
+        assert_eq!(r.code, 3, "{:?}: {}", args, r.stderr);
+        assert!(r.stderr.contains("missing"), "{}", r.stderr);
+    }
+    assert!(!gone.exists(), "a read must not create the folder");
+}
+
+#[test]
+fn guard_hooks_init_writes_five_starters_then_lists_them_in_order() {
+    let conf = temp_dir().join("fresh");
+    let init = guard(&conf, &["guard", "hooks", "init", "--format", "json"]);
+    assert_eq!(init.code, 0, "{}", init.stderr);
+    let v: Value = serde_json::from_str(init.stdout.trim()).unwrap();
+    assert_eq!(v["kind"], "guard-hooks-init");
+    assert_eq!(v["records"].as_array().unwrap().len(), 5);
+    assert!(v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["created"] == true));
+
+    let list = guard(&conf, &["guard", "hooks", "--format", "json"]);
+    assert_eq!(list.code, 0);
+    let v: Value = serde_json::from_str(list.stdout.trim()).unwrap();
+    assert_eq!(v["kind"], "guard-hooks");
+    let names: Vec<_> = v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "10-rust-targets",
+            "20-deps",
+            "30-pnpm",
+            "40-uv",
+            "50-caches"
+        ]
+    );
+    assert!(v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["status"] == "ok"));
+
+    // A second init keeps what is there, edits included.
+    write_hook(&conf, "30-pnpm", "echo mine");
+    let again = guard(&conf, &["guard", "hooks", "init", "--format", "text"]);
+    assert!(again.stdout.contains("30-pnpm  kept"), "{}", again.stdout);
+    assert!(fs::read_to_string(conf.join("hooks/30-pnpm"))
+        .unwrap()
+        .contains("echo mine"));
+}
+
+#[test]
+fn guard_hooks_flags_missing_interpreters_and_non_executables() {
+    let conf = temp_dir();
+    write_hook(&conf, "10-ok", "true");
+    fs::write(
+        conf.join("hooks/90-notify.lua"),
+        "#!/usr/bin/env no-such-lua-here\nprint('x')\n",
+    )
+    .unwrap();
+    fs::write(conf.join("hooks/20-plain"), "#!/bin/sh\ntrue\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        conf.join("hooks/90-notify.lua"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let r = guard(&conf, &["guard", "hooks", "--format", "text"]);
+    assert_eq!(r.code, 0);
+    let lines: Vec<_> = r.stdout.lines().collect();
+    assert_eq!(lines[0], "10-ok  ok");
+    assert!(
+        lines[1].starts_with("20-plain  not executable"),
+        "{:?}",
+        lines
+    );
+    assert!(
+        lines[2].starts_with(
+            "90-notify.lua  missing interpreter: interpreter missing: no-such-lua-here"
+        ),
+        "{:?}",
+        lines
+    );
+}
+
+#[test]
+fn guard_run_is_a_dry_run_by_default_and_deletes_nothing() {
+    let conf = temp_dir();
+    let victim = conf.join("victim.txt");
+    fs::write(&victim, "keep me").unwrap();
+    write_hook(
+        &conf,
+        "10-a",
+        &format!(
+            "[ \"$DISKY_APPLY\" = 1 ] && rm -f {}\necho 1073741824",
+            victim.display()
+        ),
+    );
+    write_hook(&conf, "20-b", "echo 2147483648");
+
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(r.code, 0, "a dry run is not a failure: {}", r.stderr);
+    assert!(victim.exists(), "dry-run must not delete");
+    let v: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(v["kind"], "guard-run");
+    assert_eq!(v["applied"], false);
+    let recs = v["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 2, "dry-run lists every hook");
+    assert_eq!(recs[0]["hook"], "10-a");
+    assert_eq!(recs[0]["status"], "would-free");
+    assert_eq!(recs[0]["bytes"].as_u64().unwrap(), 1 << 30);
+    assert_eq!(recs[1]["bytes"].as_u64().unwrap(), 2 << 30);
+
+    let text = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "text",
+        ],
+    );
+    assert!(
+        text.stdout.contains("10-a  would free 1 GiB"),
+        "{}",
+        text.stdout
+    );
+    assert!(text.stdout.contains("dry-run: nothing deleted"));
+}
+
+#[test]
+fn guard_run_apply_runs_hooks_and_reports_one_line_each() {
+    let conf = temp_dir();
+    let victim = conf.join("victim.txt");
+    fs::write(&victim, "x").unwrap();
+    write_hook(
+        &conf,
+        "10-cleaner",
+        &format!(
+            "[ \"$DISKY_APPLY\" = 1 ] && rm -f {}\necho 4096",
+            victim.display()
+        ),
+    );
+    write_hook(
+        &conf,
+        "20-busy",
+        "echo 'cargo holds its build lock' >&2\nexit 75",
+    );
+
+    // Never enough room, so every hook gets its turn; the run ends LOW (exit 7).
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--apply",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "text",
+        ],
+    );
+    assert_eq!(r.code, 7, "{}", r.stdout);
+    assert!(!victim.exists(), "--apply runs the hooks");
+    assert!(r.stdout.contains("10-cleaner  freed 4 KiB"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("20-busy  skipped: in use: cargo holds its build lock"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.trim_end().ends_with("· LOW"), "{}", r.stdout);
+}
+
+#[test]
+fn guard_run_apply_stops_as_soon_as_free_space_is_enough() {
+    let conf = temp_dir();
+    let marker = conf.join("ran");
+    write_hook(&conf, "10-first", "echo 0");
+    write_hook(&conf, "20-second", &format!("touch {}", marker.display()));
+    // Already above the threshold: no hook has to run, exit 0.
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--apply",
+            "--threshold",
+            TRIVIAL,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!marker.exists());
+    let v: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["status"] == "not-needed"));
+}
+
+#[test]
+fn guard_run_allows_only_one_at_a_time() {
+    let conf = temp_dir();
+    let started = conf.join("started");
+    write_hook(
+        &conf,
+        "10-slow",
+        &format!("touch {}\nsleep 3\necho 0", started.display()),
+    );
+    let mut first = Command::new(disky_bin())
+        .env("DISKY_CONFIG_PATH", conf.join("config.toml"))
+        .args(["guard", "run", "--apply", "--threshold", IMPOSSIBLE])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(started.exists(), "first run never started its hook");
+    let second = guard(
+        &conf,
+        &["guard", "run", "--apply", "--threshold", IMPOSSIBLE],
+    );
+    assert_eq!(second.code, 6, "{}", second.stderr);
+    assert!(
+        second.stderr.contains("another `disky guard run`"),
+        "{}",
+        second.stderr
+    );
+    first.kill().unwrap();
+    let _ = first.wait();
+}
+
+#[test]
+fn guard_commands_are_in_the_schema_and_exit_7_is_documented() {
+    let v = run_json(&["schema", "--format", "json"]);
+    let names: Vec<_> = v["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    for n in ["guard", "guard threshold", "guard run", "guard hooks"] {
+        assert!(names.contains(&n.to_string()), "schema is missing {}", n);
+    }
+    assert!(v["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["code"] == 7 && e["slug"] == "low-space" && e["state"] == true));
+}
+
+// The starter hooks are shell. These run the real files `guard hooks init`
+// writes, against a fake HOME in a temp folder, so nothing here can reach
+// this machine's own files.
+
+fn touch_old(path: &std::path::Path) {
+    let ok = Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "touch {}", path.display());
+}
+
+/// A file of `bytes` bytes, with an old mtime, and every folder above it up
+/// to `root` made old too (the hooks read folder mtimes as activity).
+fn old_file(root: &std::path::Path, rel: &str, bytes: usize) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, vec![0u8; bytes]).unwrap();
+}
+
+fn age_tree(root: &std::path::Path) {
+    fn walk(p: &std::path::Path, out: &mut Vec<PathBuf>) {
+        out.push(p.to_path_buf());
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    walk(&e.path(), out);
+                } else {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(root, &mut all);
+    for p in all.iter().rev() {
+        touch_old(p);
+    }
+}
+
+fn run_starter(
+    conf: &std::path::Path,
+    hook: &str,
+    home: &std::path::Path,
+    apply: bool,
+) -> (i32, String) {
+    let out = Command::new(conf.join("hooks").join(hook))
+        .env("HOME", home)
+        .env("DISKY_APPLY", if apply { "1" } else { "0" })
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap().trim().to_string(),
+    )
+}
+
+#[test]
+fn starter_hooks_free_idle_work_and_spare_what_is_in_use() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let home = temp_dir().join("home");
+    let dev = home.join("Developer");
+
+    // Rust: an idle repo, a repo built just now, and a target/ with no Cargo.toml.
+    for p in ["idle", "fresh"] {
+        old_file(&dev, &format!("{p}/Cargo.toml"), 8);
+    }
+    old_file(&dev, "idle/target/debug/a.bin", 2 << 20);
+    old_file(&dev, "fresh/target/debug/b.bin", 2 << 20);
+    old_file(&dev, "notrust/target/x.bin", 1 << 20);
+    // JS/Python: an idle project and one edited just now.
+    old_file(&dev, "jsold/package.json", 8);
+    old_file(&dev, "jsold/node_modules/x/i.js", 3 << 20);
+    old_file(&dev, "jsold/.venv/lib/y.py", 1 << 20);
+    old_file(&dev, "jsnew/package.json", 8);
+    old_file(&dev, "jsnew/node_modules/x/i.js", 3 << 20);
+    age_tree(&home);
+    for fresh in ["fresh/target/debug/b.bin", "jsnew/package.json"] {
+        fs::write(dev.join(fresh), vec![1u8; 8]).unwrap();
+    }
+
+    // Dry run measures and deletes nothing.
+    let (code, bytes) = run_starter(&conf, "10-rust-targets", &home, false);
+    assert_eq!((code, bytes.as_str()), (0, "2097152"));
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, false);
+    assert_eq!((code, bytes.as_str()), (0, "4194304"));
+    assert!(dev.join("idle/target").exists() && dev.join("jsold/node_modules").exists());
+
+    // Apply: idle goes, recent and non-Rust stay.
+    let (code, bytes) = run_starter(&conf, "10-rust-targets", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "2097152"));
+    assert!(!dev.join("idle/target").exists());
+    assert!(dev.join("fresh/target").exists(), "built recently: kept");
+    assert!(dev.join("notrust/target").exists(), "no Cargo.toml: kept");
+
+    // A process holds a file inside node_modules open: that dir is spared,
+    // the idle .venv next to it is not.
+    let mut holder = Command::new("sh")
+        .arg("-c")
+        .arg("exec 9<\"$1\"; exec sleep 20")
+        .arg("holder")
+        .arg(dev.join("jsold/node_modules/x/i.js"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    let _ = (holder.kill(), holder.wait());
+    assert_eq!((code, bytes.as_str()), (0, "1048576"), "only the .venv");
+    assert!(dev.join("jsold/node_modules").exists(), "open files: kept");
+    assert!(!dev.join("jsold/.venv").exists());
+    assert!(
+        dev.join("jsnew/node_modules").exists(),
+        "edited recently: kept"
+    );
+
+    // Nothing in use any more: it goes.
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert!(!dev.join("jsold/node_modules").exists());
+    assert!(dev.join("jsnew/node_modules").exists());
+}
+
+#[test]
+fn starter_rust_hook_skips_while_cargo_holds_its_lock() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let home = temp_dir().join("home");
+    let dev = home.join("Developer");
+    old_file(&dev, "idle/Cargo.toml", 8);
+    old_file(&dev, "idle/target/debug/a.bin", 1 << 20);
+    old_file(&dev, "idle/target/debug/.cargo-lock", 1);
+    age_tree(&home);
+
+    let mut holder = Command::new("sh")
+        .arg("-c")
+        .arg("exec 9<\"$1\"; exec sleep 20")
+        .arg("holder")
+        .arg(dev.join("idle/target/debug/.cargo-lock"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (code, _) = run_starter(&conf, "10-rust-targets", &home, true);
+    let _ = (holder.kill(), holder.wait());
+    assert_eq!(code, 75, "skipped, tool in use");
+    assert!(
+        dev.join("idle/target/debug/a.bin").exists(),
+        "a running build keeps its files"
+    );
+
+    // Through the guard it reads as "skipped: in use".
+    let mut holder = Command::new("sh")
+        .arg("-c")
+        .arg("exec 9<\"$1\"; exec sleep 20")
+        .arg("holder")
+        .arg(dev.join("idle/target/debug/.cargo-lock"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Keep only the Rust starter so no other hook runs against this machine.
+    for h in ["20-deps", "30-pnpm", "40-uv", "50-caches"] {
+        fs::remove_file(conf.join("hooks").join(h)).unwrap();
+    }
+    let out = Command::new(disky_bin())
+        .env("DISKY_CONFIG_PATH", conf.join("config.toml"))
+        .env("HOME", &home)
+        .args([
+            "guard",
+            "run",
+            "--apply",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "text",
+        ])
+        .output()
+        .unwrap();
+    let _ = (holder.kill(), holder.wait());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(
+            "10-rust-targets  skipped: in use: cargo holds a build lock in 1 target dir(s)"
+        ),
+        "{}",
+        stdout
+    );
+    assert!(dev.join("idle/target/debug/a.bin").exists());
+}
+
+/// A stand-in `pnpm` on PATH. Like the real one it is a script, so its process
+/// is called `sh` (the real one is `node`), never `pnpm`: the command line is
+/// the only place the name shows up.
+fn fake_pnpm(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    let store = dir.join("store");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("pkg.tgz"), vec![0u8; 1 << 20]).unwrap();
+    let marker = dir.join("pruned");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"store path\") echo {store} ;;\n  \"store prune\") touch {marker} ;;\n  \"hold \") sleep 30 ;;\nesac\n",
+        store = store.display(),
+        marker = marker.display()
+    );
+    let p = bin.join("pnpm");
+    fs::write(&p, script).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, marker)
+}
+
+#[test]
+fn starter_pnpm_hook_skips_while_a_pnpm_script_runs() {
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let work = temp_dir();
+    let (bin, marker) = fake_pnpm(&work);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |apply: &str| {
+        Command::new(conf.join("hooks/30-pnpm"))
+            .env("PATH", &path)
+            .env("HOME", &work)
+            .env("DISKY_APPLY", apply)
+            .output()
+            .unwrap()
+    };
+
+    // A pnpm install in flight: a process named `sh`, command line `…/pnpm hold`.
+    use std::os::unix::process::CommandExt;
+    let mut running = Command::new("sh")
+        .arg(bin.join("pnpm"))
+        .arg("hold")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let busy = run("1");
+    // Stop the whole group, so the script's `sleep` does not outlive the test.
+    unsafe { libc::kill(-(running.id() as i32), libc::SIGKILL) };
+    let _ = running.wait();
+    assert_eq!(busy.status.code(), Some(75), "{:?}", busy);
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("pnpm is running"));
+    assert!(!marker.exists(), "must not prune while pnpm runs");
+
+    // Idle: it prunes.
+    let idle = run("1");
+    assert_eq!(idle.status.code(), Some(0), "{:?}", idle);
+    assert!(marker.exists());
+}
+
+/// One idle project with a 3 MiB `node_modules`, in a fake HOME; every mtime old.
+fn idle_js_project(name: &str) -> (PathBuf, PathBuf) {
+    let home = temp_dir().join("home");
+    let dev = home.join("Developer");
+    old_file(&dev, &format!("{name}/package.json"), 8);
+    old_file(&dev, &format!("{name}/src/a.ts"), 64);
+    old_file(&dev, &format!("{name}/node_modules/x/i.js"), 3 << 20);
+    age_tree(&home);
+    (home, dev)
+}
+
+#[test]
+fn starter_deps_hook_counts_an_uncommitted_edit_deep_in_the_project_as_activity() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let (home, dev) = idle_js_project("deep");
+
+    // Idle for real: it would go.
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, false);
+    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+
+    // An in-place edit of src/a.ts changes that file's mtime only: not src/,
+    // not the project root, and there is no commit to touch the git index.
+    fs::write(dev.join("deep/src/a.ts"), b"edited just now").unwrap();
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "0"), "edited today: not idle");
+    assert!(dev.join("deep/node_modules").exists());
+}
+
+#[test]
+fn starter_deps_hook_spares_a_project_that_is_a_process_working_directory() {
+    if Command::new("lsof").arg("-v").output().is_err() {
+        eprintln!("skipping: lsof not installed");
+        return;
+    }
+    let conf = temp_dir();
+    assert_eq!(guard(&conf, &["guard", "hooks", "init"]).code, 0);
+    let (home, dev) = idle_js_project("daemon");
+
+    // A long-running node daemon started in the project (here: in src/) holds
+    // no file under node_modules open, only its cwd.
+    let mut daemon = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 20")
+        .current_dir(dev.join("daemon/src"))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    let _ = (daemon.kill(), daemon.wait());
+    assert_eq!((code, bytes.as_str()), (0, "0"), "a process runs there");
+    assert!(dev.join("daemon/node_modules").exists());
+
+    // Stopped: now it is idle and goes.
+    let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
+    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert!(!dev.join("daemon/node_modules").exists());
+}
+
+#[test]
+fn guard_threshold_flag_works_on_every_guard_command() {
+    let conf = temp_dir();
+    // `guard threshold --threshold X` shows the value this run uses.
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "threshold",
+            "--threshold",
+            "20G",
+            "--format",
+            "text",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout.trim(), "20 GiB (this run only)");
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "threshold",
+            "--threshold",
+            "512m",
+            "--format",
+            "json",
+        ],
+    );
+    let v: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(v["records"][0]["source"], "override");
+    assert_eq!(v["records"][0]["threshold"], "512MiB");
+    assert_eq!(
+        v["records"][0]["threshold_bytes"].as_u64().unwrap(),
+        512 << 20
+    );
+    assert!(
+        !conf.join("config.toml").exists(),
+        "an override saves nothing"
+    );
+
+    // A bad unit is exit 2 on every one of them, and nothing is created.
+    for args in [
+        &["guard", "--threshold", "5X"][..],
+        &["guard", "threshold", "--threshold", "5X"],
+        &["guard", "run", "--threshold", "5X"],
+        &["guard", "hooks", "--threshold", "5X"],
+        &["guard", "hooks", "init", "--threshold", "5X"],
+    ] {
+        let r = guard(&conf, args);
+        assert_eq!(r.code, 2, "{:?}: {}", args, r.stderr);
+    }
+    assert_eq!(fs::read_dir(&conf).unwrap().count(), 0);
+
+    // A good one is accepted by hooks and hooks init.
+    assert_eq!(
+        guard(&conf, &["guard", "hooks", "init", "--threshold", "1G"]).code,
+        0
+    );
+    assert_eq!(
+        guard(&conf, &["guard", "hooks", "--threshold", "1G"]).code,
+        0
+    );
+
+    // Saving and overriding in one command is ambiguous: usage error.
+    let r = guard(&conf, &["guard", "threshold", "20G", "--threshold", "1G"]);
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(!conf.join("config.toml").exists());
+}
+
+#[test]
+fn guard_ndjson_is_one_bare_record_per_line() {
+    let conf = temp_dir();
+    let lines = |out: &GuardOut| -> Vec<Value> {
+        out.stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+            .collect()
+    };
+
+    let r = guard(
+        &conf,
+        &["guard", "--threshold", TRIVIAL, "--format", "ndjson"],
+    );
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["free_bytes"].is_u64(), "{}", r.stdout);
+    assert!(rows[0].get("kind").is_none() && rows[0].get("records").is_none());
+
+    let r = guard(&conf, &["guard", "threshold", "--format", "ndjson"]);
+    assert_eq!(lines(&r)[0]["source"], "default");
+
+    let r = guard(&conf, &["guard", "hooks", "init", "--format", "ndjson"]);
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["hook"], "10-rust-targets");
+
+    let r = guard(&conf, &["guard", "hooks", "--format", "ndjson"]);
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4]["name"], "50-caches");
+
+    // Run it against two hooks of our own, not the starters.
+    for h in [
+        "10-rust-targets",
+        "20-deps",
+        "30-pnpm",
+        "40-uv",
+        "50-caches",
+    ] {
+        fs::remove_file(conf.join("hooks").join(h)).unwrap();
+    }
+    write_hook(&conf, "10-a", "echo 1024");
+    write_hook(&conf, "20-b", "echo 2048");
+    let r = guard(
+        &conf,
+        &[
+            "guard",
+            "run",
+            "--threshold",
+            IMPOSSIBLE,
+            "--format",
+            "ndjson",
+        ],
+    );
+    let rows = lines(&r);
+    assert_eq!(rows.len(), 2, "one line per hook: {}", r.stdout);
+    assert_eq!(rows[0]["hook"], "10-a");
+    assert_eq!(rows[1]["bytes"], 2048);
+    assert!(rows[0].get("records").is_none());
 }
