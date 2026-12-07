@@ -593,19 +593,36 @@ pub fn run_hooks(
             });
             continue;
         }
-        let outcome = run_hook(hook, apply, timeout);
-        let outcome = match outcome {
-            HookResult::Done { bytes } if apply => {
-                let after = space()?;
-                let delta = after.free.saturating_sub(current.free);
-                current = after;
-                HookOutcome {
-                    hook: hook.name.clone(),
-                    status: HookStatus::Freed,
-                    bytes: Some(bytes.unwrap_or(delta)),
-                    detail: None,
+        let result = run_hook(hook, apply, timeout);
+        // Whatever the hook's exit, it may have deleted before it stopped (a
+        // timeout in the middle of `rm -rf`, an error after a prune): read the
+        // disk again, so the stop rule and the final report use what is there.
+        let mut delta = 0;
+        if apply {
+            let after = space()?;
+            delta = after.free.saturating_sub(current.free);
+            current = after;
+        }
+        // "· freed 6 GiB before it stopped", for a hook that did not finish.
+        let partial = |why: String| {
+            if delta > 0 {
+                let note = format!("freed {} before it stopped", fmt_size(delta));
+                if why.is_empty() {
+                    note
+                } else {
+                    format!("{} · {}", why, note)
                 }
+            } else {
+                why
             }
+        };
+        let outcome = match result {
+            HookResult::Done { bytes } if apply => HookOutcome {
+                hook: hook.name.clone(),
+                status: HookStatus::Freed,
+                bytes: Some(bytes.unwrap_or(delta)),
+                detail: None,
+            },
             HookResult::Done { bytes } => {
                 projected = projected.saturating_add(bytes.unwrap_or(0));
                 HookOutcome {
@@ -619,23 +636,23 @@ pub fn run_hooks(
                 hook: hook.name.clone(),
                 status: HookStatus::Skipped,
                 bytes: None,
-                detail: Some(if why.is_empty() {
+                detail: Some(partial(if why.is_empty() {
                     "in use".into()
                 } else {
                     format!("in use: {}", why)
-                }),
+                })),
             },
             HookResult::Failed(why) => HookOutcome {
                 hook: hook.name.clone(),
                 status: HookStatus::Failed,
                 bytes: None,
-                detail: Some(why),
+                detail: Some(partial(why)),
             },
             HookResult::TimedOut => HookOutcome {
                 hook: hook.name.clone(),
                 status: HookStatus::TimedOut,
                 bytes: None,
-                detail: Some(format!("stopped after {:?}", timeout)),
+                detail: Some(partial(format!("stopped after {:?}", timeout))),
             },
         };
         records.push(outcome);
@@ -1030,6 +1047,49 @@ mod tests {
         assert!(!marker.exists(), "second hook must not run");
         assert!(report.ok);
         assert_eq!(report.free_after_bytes, 16 * GIB);
+    }
+
+    #[test]
+    fn apply_rereads_free_space_after_a_hook_that_fails_times_out_or_skips() {
+        // A hook can delete a lot and then die (timeout, error, "in use" after
+        // a partial pass). The next hook must not run once room is back, and
+        // the report must come from the real free space, not a stale value.
+        let cases: [(&str, HookStatus); 3] = [
+            ("exit 3", HookStatus::Failed),
+            ("sleep 30", HookStatus::TimedOut),
+            ("exit 75", HookStatus::Skipped),
+        ];
+        for (body, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let marker = tmp.path().join("ran-second");
+            let first = write_hook(tmp.path(), "10-dies", body);
+            let second = write_hook(tmp.path(), "20-b", &format!("touch {}", marker.display()));
+            // 10 GiB before; after the first hook ran, 16 GiB (threshold 15).
+            let calls = Cell::new(0);
+            let mut probe = || {
+                calls.set(calls.get() + 1);
+                Ok(space(if calls.get() == 1 { 10 * GIB } else { 16 * GIB }))
+            };
+            let report = run_hooks(
+                &[first, second],
+                true,
+                15 * GIB,
+                Duration::from_millis(300),
+                &mut probe,
+            )
+            .unwrap();
+            assert_eq!(report.records[0].status, expected, "{}", body);
+            assert_eq!(report.records[1].status, HookStatus::NotNeeded, "{}", body);
+            assert!(!marker.exists(), "{}: second hook must not run", body);
+            assert_eq!(report.free_after_bytes, 16 * GIB, "{}", body);
+            assert!(report.ok, "{}: threshold reached, so ok (exit 0)", body);
+            assert!(
+                report.records[0].line().contains("freed 6 GiB"),
+                "{}: say what it freed before it stopped: {}",
+                body,
+                report.records[0].line()
+            );
+        }
     }
 
     #[test]
