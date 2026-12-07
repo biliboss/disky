@@ -8,10 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # sccache + cargo incremental conflict; disable incremental in CI.
   CARGO_INCREMENTAL: 0
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
+  # No sccache in CI: when its GitHub Actions cache backend is down, sccache fails to start and every job dies
+  # before compiling (07/12). Swatinem/rust-cache keeps target/ between runs.
 
 jobs:
   fmt-lint:
@@ -23,7 +22,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.6
+      # .cargo/config.toml links Linux builds with mold.
+      - uses: rui314/setup-mold@v1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
 
@@ -39,7 +39,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.6
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
