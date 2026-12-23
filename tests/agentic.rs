@@ -43,6 +43,52 @@ fn scan_tiny_tree() -> (PathBuf, PathBuf) {
     (dir, db)
 }
 
+/// What `disky cleanup` must see before it calls a folder rebuilt (see
+/// `src/rebuild.rs`): a lockfile and the package manager's own file for a
+/// `node_modules`, `Cargo.toml` and cargo's marker for a `target`, pytest's
+/// files for a `.pytest_cache`. Tests that are about links, running programs
+/// or ignore files make their folders with this, so they stay candidates.
+fn add_evidence(folder: &std::path::Path) {
+    fs::create_dir_all(folder).unwrap();
+    let project = folder.parent().unwrap();
+    match folder.file_name().and_then(|n| n.to_str()) {
+        Some("node_modules") => {
+            fs::write(project.join("package.json"), "{}").unwrap();
+            fs::write(project.join("package-lock.json"), "{}").unwrap();
+            fs::write(folder.join(".package-lock.json"), "{}").unwrap();
+        }
+        Some("target") => {
+            fs::write(project.join("Cargo.toml"), "[package]\n").unwrap();
+            fs::write(folder.join(".rustc_info.json"), "{}").unwrap();
+        }
+        Some(".pytest_cache") => {
+            fs::write(
+                folder.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )
+            .unwrap();
+            fs::create_dir_all(folder.join("v/cache")).unwrap();
+        }
+        _ => {}
+    }
+}
+
+/// [`add_evidence`] for every folder on the way to `path` that cleanup looks at.
+fn add_evidence_on_the_way(path: &std::path::Path) {
+    for ancestor in path.ancestors() {
+        add_evidence_if_candidate(ancestor);
+    }
+}
+
+fn add_evidence_if_candidate(folder: &std::path::Path) {
+    if matches!(
+        folder.file_name().and_then(|n| n.to_str()),
+        Some("node_modules" | "target" | ".pytest_cache")
+    ) {
+        add_evidence(folder);
+    }
+}
+
 fn run_json(args: &[&str]) -> Value {
     let out = Command::new(disky_bin()).args(args).output().unwrap();
     assert!(out.status.success(), "{:?} failed: {:?}", args, out);
@@ -214,6 +260,7 @@ fn cleanup_reversible_moves_to_trash() {
     let dir = temp_dir();
     fs::create_dir_all(dir.join("proj/node_modules")).unwrap();
     fs::write(dir.join("proj/node_modules/big.js"), vec![0u8; 1024]).unwrap();
+    add_evidence(&dir.join("proj/node_modules"));
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -283,6 +330,9 @@ fn cleanup_summarises_by_category() {
     fs::write(dir.join("p1/node_modules/a.js"), vec![0u8; 4096]).unwrap();
     fs::write(dir.join("p2/node_modules/b.js"), vec![0u8; 1024]).unwrap();
     fs::write(dir.join("p1/target/blob"), vec![0u8; 8192]).unwrap();
+    for folder in ["p1/node_modules", "p2/node_modules", "p1/target"] {
+        add_evidence(&dir.join(folder));
+    }
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -324,6 +374,7 @@ fn cleanup_preview_works_on_a_read_only_snapshot() {
     let dir = temp_dir();
     fs::create_dir_all(dir.join("p1/node_modules")).unwrap();
     fs::write(dir.join("p1/node_modules/a.js"), vec![0u8; 4096]).unwrap();
+    add_evidence(&dir.join("p1/node_modules"));
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -1357,6 +1408,7 @@ mod cleanup_links {
         fn filled(&self, rel: &str) -> PathBuf {
             let p = self.dir(rel);
             fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence_on_the_way(&p);
             p
         }
         fn db(&self) -> PathBuf {
@@ -1453,6 +1505,7 @@ mod cleanup_links {
                 vec![0u8; 4096],
             )
             .unwrap();
+            add_evidence(&real.join("archive/proj/node_modules"));
             sb.dir("home");
             symlink(real.join("archive"), sb.root.join("home/archive")).unwrap();
             // The user scans through the link, as in `disky scan ~/archive/proj`.
@@ -1535,6 +1588,7 @@ mod cleanup_links {
             let real = fs::canonicalize(vol2.path()).unwrap();
             fs::create_dir_all(real.join("proj/node_modules")).unwrap();
             fs::write(real.join("proj/node_modules/big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence(&real.join("proj/node_modules"));
             sb.scan(&real.join("proj"));
             // The Trash must be on that volume too, or the move cannot work.
             let home = real.join("trash-home");
@@ -1683,6 +1737,7 @@ mod cleanup_links {
         // `big` is the biggest match, then becomes a dangling link.
         fs::create_dir_all(sb.root.join("big/node_modules")).unwrap();
         fs::write(sb.root.join("big/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        add_evidence(&sb.root.join("big/node_modules"));
         sb.filled("small/node_modules");
         sb.scan(&sb.root);
         fs::remove_dir_all(sb.root.join("big/node_modules")).unwrap();
@@ -1930,6 +1985,7 @@ mod cleanup_links {
         let sb = Sandbox::new();
         fs::create_dir_all(sb.root.join("busy/node_modules")).unwrap();
         fs::write(sb.root.join("busy/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        add_evidence(&sb.root.join("busy/node_modules"));
         let free = sb.filled("free/node_modules");
         sb.scan(&sb.root);
         let _child = sleep_in(&sb.root.join("busy/node_modules"));
@@ -2021,6 +2077,7 @@ mod cleanup_exclude {
             let p = self.root.join(rel);
             fs::create_dir_all(&p).unwrap();
             fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence_on_the_way(&p);
             p
         }
         fn write(&self, rel: &str, body: &str) {
@@ -2667,6 +2724,7 @@ mod cleanup_exclude {
             vec![0u8; 65536],
         )
         .unwrap();
+        add_evidence(&sb.root.join("home/work/Vault/node_modules"));
         sb.filled("home/work/small/node_modules");
         sb.scan("home");
         let v = sb.json(&[], &["--exclude", "Vault", "--limit", "1"]);
@@ -2785,6 +2843,7 @@ mod relative_paths {
                 let nm = root.join(d).join("proj/node_modules");
                 fs::create_dir_all(&nm).unwrap();
                 fs::write(nm.join("big.js"), vec![0u8; 4096]).unwrap();
+                add_evidence(&nm);
             }
             Two { _tmp: tmp, root }
         }
@@ -2992,7 +3051,28 @@ mod cleanup_git {
         fn db(&self) -> PathBuf {
             self.root.join("snap.db")
         }
+        /// Scans after giving every `node_modules` below `what` the evidence
+        /// npm leaves (see `add_evidence`), so the folders stay candidates and
+        /// these tests stay about git. Done after the test's own git
+        /// commands, so what git tracks is what the test made.
         fn scan(&self, what: &Path) {
+            fn give_evidence(dir: &Path) {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if !is_dir || entry.file_name() == ".git" {
+                        continue;
+                    }
+                    if entry.file_name() == "node_modules" {
+                        add_evidence(&entry.path());
+                    } else {
+                        give_evidence(&entry.path());
+                    }
+                }
+            }
+            give_evidence(what);
             let out = Command::new(disky_bin())
                 .args(["scan"])
                 .arg(what)
@@ -3562,5 +3642,951 @@ mod cleanup_git {
             .as_str()
             .unwrap()
             .contains("git_tracked"));
+    }
+}
+
+// --- cleanup labels: only folders a tool rebuilds are deleted -----------------
+//
+// Realistic projects in a temporary folder, scanned and cleaned by the built
+// binary. The child gets its own HOME (the Trash lives there). Nothing outside
+// the temporary folder is touched.
+
+#[cfg(unix)]
+mod cleanup_labels {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Sandbox {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            Sandbox { _tmp: tmp, root }
+        }
+        fn path(&self, rel: &str) -> PathBuf {
+            self.root.join("work").join(rel)
+        }
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn file(&self, rel: &str, body: &str) -> &Sandbox {
+            let p = self.path(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+            self
+        }
+        fn big(&self, rel: &str) -> &Sandbox {
+            self.file(rel, &"x".repeat(4096))
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan(&self) {
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(self.root.join("work"))
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        fn run(&self, mode: &[&str], extra: &[&str]) -> std::process::Output {
+            Command::new(disky_bin())
+                .env("HOME", self.home())
+                .args(["cleanup", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra)
+                .output()
+                .unwrap()
+        }
+        fn json(&self, mode: &[&str], extra: &[&str]) -> Value {
+            let mut args = vec!["--format", "json"];
+            args.extend_from_slice(extra);
+            let out = self.run(mode, &args);
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+        fn text(&self, mode: &[&str], extra: &[&str]) -> String {
+            let mut args = vec!["--format", "text"];
+            args.extend_from_slice(extra);
+            let out = self.run(mode, &args);
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+        fn exists(&self, rel: &str) -> bool {
+            self.path(rel).exists()
+        }
+    }
+
+    // -- project builders: what a real checkout looks like --
+
+    fn npm_project(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/package.json"), "{\"name\":\"app\"}")
+            .file(
+                &format!("{rel}/package-lock.json"),
+                "{\"lockfileVersion\":3}",
+            )
+            .file(&format!("{rel}/node_modules/.package-lock.json"), "{}")
+            .big(&format!("{rel}/node_modules/left-pad/index.js"));
+    }
+
+    fn cargo_project(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/Cargo.toml"), "[package]\nname = \"c\"\n")
+            .file(&format!("{rel}/src/main.rs"), "fn main() {}")
+            .file(
+                &format!("{rel}/target/CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )
+            .big(&format!("{rel}/target/debug/c"));
+    }
+
+    fn python_package(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/m.py"), "x = 1")
+            .file(&format!("{rel}/__pycache__/m.cpython-311.pyc"), "bytecode");
+    }
+
+    /// Folders that match a name and must NEVER go: path (relative to the
+    /// scan root) and the reason they are kept.
+    fn traps(sb: &Sandbox) -> Vec<(&'static str, &'static str)> {
+        // node_modules: no lockfile; a lock of another manager; patched; nested.
+        sb.file("nolock/package.json", "{}")
+            .file("nolock/node_modules/.package-lock.json", "{}")
+            .big("nolock/node_modules/a/index.js");
+        sb.file("wrongmgr/package.json", "{}")
+            .file("wrongmgr/package-lock.json", "{}")
+            .file("wrongmgr/node_modules/.modules.yaml", "x")
+            .big("wrongmgr/node_modules/a/index.js");
+        npm_project(sb, "patched");
+        sb.file("patched/patches/dep+1.0.0.patch", "--- a\n+++ b\n");
+        sb.file("outer/package.json", "{}")
+            .big("outer/node_modules/pkg/index.js")
+            .file("outer/node_modules/pkg/package.json", "{}")
+            .file("outer/node_modules/pkg/package-lock.json", "{}")
+            .file(
+                "outer/node_modules/pkg/node_modules/.package-lock.json",
+                "{}",
+            )
+            .big("outer/node_modules/pkg/node_modules/dep/index.js");
+        // A secret next to a perfectly good npm install.
+        npm_project(sb, "secret");
+        sb.file("secret/node_modules/.env", "TOKEN=abc");
+        // Generic names, no evidence.
+        sb.file("web/package.json", "{}")
+            .big("web/build/index.html")
+            .big("web/dist/bundle.js");
+        sb.big("release/dist/app-1.0.tar.gz");
+        sb.file("release/pyproject.toml", "[project]\nname = \"app\"\n");
+        // A gradle build that also holds a hand-made database.
+        sb.file("g/build.gradle", "plugins {}")
+            .big("g/build/classes/Main.class")
+            .big("g/build/exports/prod.sqlite");
+        // target folders that are not a cargo project's own.
+        sb.file("shared/target/.rustc_info.json", "{}")
+            .big("shared/target/debug/x");
+        sb.file("crate/Cargo.toml", "[package]\n")
+            .big("crate/src/target/mod.rs");
+        // Gradle's user home.
+        sb.file("userhome/.gradle/gradle.properties", "pw=secret")
+            .big("userhome/.gradle/caches/x.bin");
+        // A venv with a package nobody listed.
+        sb.file("py/pyproject.toml", "[project]\nname = \"py\"\n")
+            .file(
+                "py/uv.lock",
+                "version = 1\n[[package]]\nname = \"requests\"\n",
+            )
+            .file("py/.venv/pyvenv.cfg", "home = /usr/bin\n")
+            .big("py/.venv/lib/python3.12/site-packages/numpy/__init__.py");
+        fs::create_dir_all(sb.path("py/.venv/lib/python3.12/site-packages/requests-2.0.dist-info"))
+            .unwrap();
+        fs::create_dir_all(sb.path("py/.venv/lib/python3.12/site-packages/numpy-1.0.dist-info"))
+            .unwrap();
+        // A venv where everything pip installed is listed, plus a module
+        // somebody copied into site-packages.
+        venv_with_requests(sb, "py2");
+        sb.big("py2/.venv/lib/python3.12/site-packages/mything/__init__.py");
+        // Bytecode whose source is gone.
+        sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
+        // Hand-made files next to what a tool really made: the tool's own
+        // command may not remove them, so the folder is not "rebuilt".
+        sb.file("ts/package.json", "{}")
+            .file("ts/tsconfig.json", "{}")
+            .file("ts/dist/tsconfig.tsbuildinfo", "{}")
+            .big("ts/dist/index.html")
+            .big("ts/dist/logo.psd");
+        venv_with_requests(sb, "vapp");
+        sb.file("vapp/.venv/myproject/app.py", "print('mine')");
+        venv_with_requests(sb, "vdeploy");
+        sb.file("vdeploy/.venv/bin/deploy.sh", "#!/bin/sh\n");
+        venv_with_requests(sb, "vedit");
+        sb.file(
+            "vedit/.venv/lib/python3.12/site-packages/requests/__init__.py",
+            "patched = True\n",
+        );
+        sb.file("cm/CMakeLists.txt", "project(x)")
+            .file("cm/build/CMakeCache.txt", "x")
+            .big("cm/build/my_toolchain.cmake")
+            .big("cm/build/src/main.c");
+        sb.file("gj/build.gradle", "plugins {}")
+            .big("gj/build/libs/only.jar");
+        sb.file("gt/build.gradle", "plugins {}")
+            .big("gt/build/tmp/notes.txt");
+        sb.file("mw/pom.xml", "<project/>")
+            .big("mw/target/classes/A.class");
+        sb.file("meson/meson.build", "project('x')")
+            .big("meson/build/meson-private/x");
+        // Managers whose install does not empty node_modules, and caches
+        // their tools do not empty either.
+        sb.file("pn/package.json", "{}")
+            .file("pn/pnpm-lock.yaml", "x")
+            .file("pn/node_modules/.modules.yaml", "x")
+            .big("pn/node_modules/a/index.js");
+        sb.file("ya/package.json", "{}")
+            .file("ya/yarn.lock", "x")
+            .file("ya/node_modules/.yarn-integrity", "x")
+            .big("ya/node_modules/a/index.js");
+        sb.file("nx/package.json", "{}")
+            .file("nx/.next/BUILD_ID", "abc")
+            .big("nx/.next/server/page.js");
+        sb.file(
+            "pt/.pytest_cache/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .big("pt/.pytest_cache/notes.md");
+        sb.file("gd/build.gradle", "plugins {}")
+            .file("gd/.gradle/buildOutputCleanup/cache.properties", "x")
+            .big("gd/.gradle/file-system.probe");
+        vec![
+            ("ts/dist", "unknown_origin"),
+            ("vapp/.venv", "unknown_origin"),
+            ("vdeploy/.venv", "unknown_origin"),
+            ("vedit/.venv", "unknown_origin"),
+            ("cm/build", "unknown_origin"),
+            ("gj/build", "unknown_origin"),
+            ("gt/build", "unknown_origin"),
+            ("mw/target", "unknown_origin"),
+            ("meson/build", "unknown_origin"),
+            ("pn/node_modules", "unknown_origin"),
+            ("ya/node_modules", "unknown_origin"),
+            ("nx/.next", "unknown_origin"),
+            ("pt/.pytest_cache", "unknown_origin"),
+            ("gd/.gradle", "unknown_origin"),
+            ("py2/.venv", "unknown_origin"),
+            ("nolock/node_modules", "unknown_origin"),
+            ("wrongmgr/node_modules", "unknown_origin"),
+            ("patched/node_modules", "unknown_origin"),
+            ("outer/node_modules", "unknown_origin"),
+            ("outer/node_modules/pkg/node_modules", "unknown_origin"),
+            ("secret/node_modules", "not_rebuildable"),
+            ("web/build", "unknown_origin"),
+            ("web/dist", "unknown_origin"),
+            ("release/dist", "unknown_origin"),
+            ("g/build", "not_rebuildable"),
+            ("shared/target", "unknown_origin"),
+            ("crate/src/target", "unknown_origin"),
+            ("userhome/.gradle", "not_rebuildable"),
+            ("py/.venv", "unknown_origin"),
+            ("lost/__pycache__", "not_rebuildable"),
+        ]
+    }
+
+    /// A uv project whose `.venv` holds exactly what `uv.lock` lists, with the
+    /// file list pip/uv leave behind.
+    fn venv_with_requests(sb: &Sandbox, rel: &str) {
+        let site = format!("{rel}/.venv/lib/python3.12/site-packages");
+        sb.file(
+            &format!("{rel}/pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .file(
+            &format!("{rel}/uv.lock"),
+            "version = 1\n[[package]]\nname = \"requests\"\n",
+        )
+        .file(&format!("{rel}/.venv/pyvenv.cfg"), "home = /usr/bin\n")
+        .big(&format!("{site}/requests/__init__.py"))
+        .file(
+            &format!("{site}/requests-2.0.dist-info/RECORD"),
+            "requests/__init__.py,sha256=x,4096\nrequests-2.0.dist-info/RECORD,,\n",
+        );
+    }
+
+    fn good(sb: &Sandbox) -> Vec<&'static str> {
+        venv_with_requests(sb, "py3");
+        npm_project(sb, "app");
+        cargo_project(sb, "rust");
+        python_package(sb, "py_ok/pkg");
+        vec![
+            "app/node_modules",
+            "py3/.venv",
+            "rust/target",
+            "py_ok/pkg/__pycache__",
+        ]
+    }
+
+    fn paths_of(list: &Value, root: &Path) -> Vec<String> {
+        let mut out: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["path"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(&format!("{}/work/", root.display()))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn dry_run_labels_every_candidate_names_command_and_evidence_and_counts_only_rebuilt() {
+        let sb = Sandbox::new();
+        let good = good(&sb);
+        let traps = traps(&sb);
+        sb.scan();
+        let v = sb.json(&[], &[]);
+
+        let mut want: Vec<String> = good.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(paths_of(&v["records"], &sb.root), want, "{v}");
+
+        let by_path: std::collections::HashMap<String, &Value> = v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let p = r["path"].as_str().unwrap();
+                (p.rsplit_once("/work/").unwrap().1.to_string(), r)
+            })
+            .collect();
+        for (path, command, evidence) in [
+            ("app/node_modules", "npm ci", "package-lock.json"),
+            ("rust/target", "cargo build", "CACHEDIR.TAG"),
+            ("py_ok/pkg/__pycache__", "python -m compileall .", ".pyc"),
+        ] {
+            let r = by_path[path];
+            assert_eq!(r["label"], "rebuilt", "{path}");
+            assert_eq!(r["rebuild_command"], command, "{path}");
+            assert!(
+                r["evidence"].as_str().unwrap().contains(evidence),
+                "{path}: {r}"
+            );
+            // Kind (a): honest about what is not looked for.
+            if path != "py_ok/pkg/__pycache__" && path != "py3/.venv" {
+                let said = match path {
+                    "app/node_modules" => "`npm ci` also empties the whole folder",
+                    _ => "`cargo clean` also empties the whole folder",
+                };
+                assert!(
+                    r["evidence"].as_str().unwrap().contains(said),
+                    "{path}: {r}"
+                );
+            }
+            // Existing fields stay.
+            assert!(r["category"].is_string() && r["bytes"].is_u64() && r["files"].is_u64());
+        }
+
+        // Every trap is kept, with its own reason and label, and has a detail.
+        let kept: std::collections::HashMap<String, &Value> = v["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                let p = k["path"].as_str().unwrap();
+                (p.rsplit_once("/work/").unwrap().1.to_string(), k)
+            })
+            .collect();
+        for (path, reason) in &traps {
+            let k = kept
+                .get(*path)
+                .unwrap_or_else(|| panic!("{path} not kept: {v}"));
+            assert_eq!(k["reason"], *reason, "{path}: {k}");
+            let label = if *reason == "unknown_origin" {
+                "unknown"
+            } else {
+                "gone_for_ever"
+            };
+            assert_eq!(k["label"], label, "{path}");
+            assert!(k["detail"].as_str().unwrap().len() > 20, "{path}");
+        }
+        // Kept paths are not in the totals.
+        let bytes: u64 = v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(v["total_bytes"], bytes);
+        let paths: u64 = v["summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["paths"].as_u64().unwrap())
+            .sum();
+        assert_eq!(paths, good.len() as u64);
+    }
+
+    #[test]
+    fn every_trap_survives_every_mode_and_only_rebuilt_folders_go() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let good = good(&sb);
+            let traps = traps(&sb);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+
+            for (path, _) in &traps {
+                assert!(sb.exists(path), "{label}: {path} must still exist");
+            }
+            let applied = !mode.is_empty();
+            for path in &good {
+                assert_eq!(!sb.exists(path), applied, "{label}: {path}");
+            }
+            if applied {
+                assert_eq!(
+                    v["removed"].as_array().unwrap().len(),
+                    good.len(),
+                    "{label}: {v}"
+                );
+                if mode.contains(&"--reversible") {
+                    let trash = sb.home().join(".Trash");
+                    let moved = fs::read_dir(&trash).unwrap().count();
+                    assert_eq!(moved, good.len(), "{label}");
+                } else {
+                    assert!(!sb.home().join(".Trash").exists(), "{label}");
+                }
+            } else {
+                assert!(v["removed"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_flag_does_not_turn_a_folder_without_evidence_into_a_candidate() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.file("web/package.json", "{}")
+                .big("web/dist/bundle.js")
+                .big("web/build/index.html");
+            sb.scan();
+            let v = sb.json(mode, &["--target", "dist,build"]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(sb.exists("web/dist/bundle.js") && sb.exists("web/build/index.html"));
+        }
+    }
+
+    #[test]
+    fn evidence_that_is_gone_now_beats_a_snapshot_that_still_remembers_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            npm_project(&sb, "app");
+            cargo_project(&sb, "rust");
+            sb.scan();
+            // After the scan: the lockfile and Cargo's marker are deleted.
+            fs::remove_file(sb.path("app/package-lock.json")).unwrap();
+            fs::remove_file(sb.path("rust/target/CACHEDIR.TAG")).unwrap();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["total_bytes"], 0);
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(sb.exists("app/node_modules/left-pad/index.js"), "{label}");
+            assert!(sb.exists("rust/target/debug/c"), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_hand_made_file_added_after_the_scan_is_found_before_the_delete() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            npm_project(&sb, "app");
+            npm_project(&sb, "other");
+            sb.scan();
+            sb.file("app/node_modules/.env", "TOKEN=abc");
+            let v = sb.json(mode, &[]);
+            // The snapshot knew nothing of the file, so the listing offered
+            // both; the check right before the delete kept the first.
+            assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(sb.exists("app/node_modules/.env"), "{label}");
+            assert!(!sb.exists("other/node_modules"), "{label}");
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "not_rebuildable");
+            assert_eq!(kept[0]["label"], "gone_for_ever");
+            assert!(kept[0]["detail"].as_str().unwrap().contains(".env"));
+            // It does not count as a candidate any more.
+            assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_hand_made_file_in_the_snapshot_is_reported_in_the_dry_run_too() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("app/node_modules/pkg/data.sqlite", "x");
+        sb.scan();
+        let v = sb.json(&[], &[]);
+        assert!(v["records"].as_array().unwrap().is_empty(), "{v}");
+        assert_eq!(v["kept"][0]["reason"], "not_rebuildable");
+        assert!(v["kept"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pkg/data.sqlite"));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_lockfile_is_not_evidence() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        fs::remove_file(sb.path("app/package-lock.json")).unwrap();
+        sb.file("elsewhere/lock.json", "{}");
+        symlink(
+            sb.path("elsewhere/lock.json"),
+            sb.path("app/package-lock.json"),
+        )
+        .unwrap();
+        sb.scan();
+        for (label, mode) in MODES {
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+        }
+        assert!(sb.exists("app/node_modules/left-pad/index.js"));
+    }
+
+    #[test]
+    fn unknown_folders_do_not_use_up_the_limit() {
+        let sb = Sandbox::new();
+        sb.file("nolock/package.json", "{}")
+            .big("nolock/node_modules/a/very/big/index.js");
+        fs::write(
+            sb.path("nolock/node_modules/a/very/big/more.js"),
+            vec![0u8; 100_000],
+        )
+        .unwrap();
+        npm_project(&sb, "app");
+        sb.scan();
+        let v = sb.json(&[], &["--limit", "1"]);
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert!(v["records"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("app/node_modules"));
+        assert_eq!(v["kept"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn human_output_shows_the_label_the_command_and_why_a_folder_is_kept() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("web/package.json", "{}").big("web/dist/bundle.js");
+        sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
+        sb.scan();
+        let out = sb.text(&[], &[]);
+        assert!(out.contains("rebuilt: `npm ci` puts it back"), "{out}");
+        assert!(out.contains("package-lock.json"), "{out}");
+        assert!(out.contains("unknown_origin"), "{out}");
+        assert!(out.contains("label:     unknown"), "{out}");
+        assert!(out.contains("Looked for"), "{out}");
+        assert!(out.contains("not_rebuildable"), "{out}");
+        assert!(out.contains("label:     gone_for_ever"), "{out}");
+        assert!(out.contains("gone.cpython-311.pyc"), "{out}");
+    }
+
+    #[test]
+    fn ndjson_records_carry_the_label_and_kept_lines_carry_theirs() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("web/package.json", "{}").big("web/dist/bundle.js");
+        sb.scan();
+        let out = sb.run(&[], &["--format", "ndjson"]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["label"], "rebuilt");
+        assert_eq!(lines[0]["rebuild_command"], "npm ci");
+        assert_eq!(lines[1]["reason"], "unknown_origin");
+        assert_eq!(lines[1]["label"], "unknown");
+    }
+
+    #[test]
+    fn schema_documents_the_labels_the_new_reasons_and_the_rules() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"unknown_origin") && reasons.contains(&"not_rebuildable"));
+        let labels: Vec<&str> = cleanup["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["rebuilt", "unknown", "gone_for_ever"]);
+        let rules = cleanup["rebuild_rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["id"] == "node_modules-npm" && r["command"] == "npm ci"));
+        let hit = &v["records"]["CleanupHit"];
+        for field in ["label", "rebuild_command", "evidence"] {
+            assert!(hit[field].is_string(), "CleanupHit.{field}");
+        }
+        assert!(v["records"]["Kept"]["label"].is_string());
+        assert!(cleanup["output"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_origin"));
+    }
+
+    // -- build / dist inside a git repository --
+
+    impl Sandbox {
+        /// Runs git in `work/<rel>` with a HOME and config of its own.
+        fn git(&self, rel: &str, args: &[&str]) {
+            fs::write(
+                self.home().join(".gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(self.path(rel))
+                .env("HOME", self.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// A gradle project: sources, and an output folder only gradle writes into.
+    fn gradle_project(sb: &Sandbox, rel: &str, output: &str) {
+        sb.file(&format!("{rel}/build.gradle"), "plugins {}")
+            .file(&format!("{rel}/src/Main.java"), "class Main {}")
+            .big(&format!("{rel}/{output}/classes/Main.class"));
+    }
+
+    #[test]
+    fn untracked_build_that_git_does_not_ignore_is_kept_as_unknown_in_every_mode() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            // A second gradle project in the same repository.
+            gradle_project(&sb, "repo/sub", "build");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 2, "{label}: {v}");
+            for k in kept {
+                assert_eq!(k["reason"], "unknown_origin", "{label}: {k}");
+                assert_eq!(k["label"], "unknown", "{label}: {k}");
+                assert!(
+                    k["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("neither tracks nor ignores"),
+                    "{label}: {k}"
+                );
+            }
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+            assert!(sb.exists("repo/sub/build/classes/Main.class"), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_same_build_outside_a_repository_or_ignored_by_git_is_rebuilt() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "plain", "build");
+            gradle_project(&sb, "repo", "build");
+            sb.file("repo/.gitignore", "build/\n");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["records"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            for r in v["records"].as_array().unwrap() {
+                assert_eq!(r["label"], "rebuilt", "{label}");
+                assert_eq!(r["rebuild_command"], "gradle build", "{label}");
+            }
+            assert_eq!(!sb.exists("plain/build"), !mode.is_empty(), "{label}");
+            assert_eq!(!sb.exists("repo/build"), !mode.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn git_ignoring_a_folder_is_not_evidence_that_a_tool_rebuilds_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.file("repo/.gitignore", "dist/\nbuild/\n")
+                .file("repo/package.json", "{}")
+                .big("repo/dist/bundle.js")
+                .big("repo/build/notes.txt");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(sb.exists("repo/dist/bundle.js") && sb.exists("repo/build/notes.txt"));
+        }
+    }
+
+    #[test]
+    fn a_folder_renamed_by_mv_so_it_is_untracked_is_kept_even_with_build_evidence() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "Build");
+            sb.git("repo", &["init", "-q"]);
+            sb.git("repo", &["add", "."]);
+            sb.git("repo", &["commit", "-q", "-m", "work"]);
+            // The user renames it by hand; git has not heard of the new name.
+            fs::rename(sb.path("repo/Build"), sb.path("repo/build")).unwrap();
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            let reasons: Vec<&str> = v["kept"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["reason"].as_str().unwrap())
+                .collect();
+            // Case-sensitive disk: untracked and unignored (unknown_origin).
+            // Case-insensitive disk (macOS default): still the tracked folder.
+            assert!(
+                reasons == ["unknown_origin"] || reasons == ["git_tracked"],
+                "{label}: {v}"
+            );
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+        }
+    }
+
+    #[test]
+    fn work_that_git_can_see_appears_after_the_scan_and_the_delete_is_refused() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            sb.file("repo/.gitignore", "build/\n");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            // Listed as rebuilt while ignored; then the ignore line goes.
+            fs::write(sb.path("repo/.gitignore"), "").unwrap();
+            let v = sb.json(mode, &[]);
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"][0]["reason"], "unknown_origin", "{label}: {v}");
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+        }
+    }
+
+    #[test]
+    fn untracked_node_modules_with_its_lockfile_is_still_cleaned_inside_a_repository() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "repo");
+        sb.git("repo", &["init", "-q"]);
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{v}");
+        assert!(!sb.exists("repo/node_modules"));
+    }
+
+    #[test]
+    fn a_hostile_repository_config_runs_nothing_when_cleanup_looks_at_build() {
+        use std::os::unix::fs::PermissionsExt;
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            sb.git("repo", &["init", "-q"]);
+            let markers = sb.root.join("markers");
+            fs::create_dir_all(&markers).unwrap();
+            let evil = sb.root.join("evil.sh");
+            fs::write(
+                &evil,
+                format!("#!/bin/sh\ntouch {}/ran\ncat\n", markers.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = sb.path("repo/.git/config");
+            let mut text = fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[core]\n\tfsmonitor = {0}\n\tpager = {0}\n[filter \"x\"]\n\tclean = {0}\n",
+                evil.display()
+            ));
+            fs::write(&config, text).unwrap();
+            fs::write(sb.path("repo/.gitattributes"), "* filter=x\n").unwrap();
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["kept"][0]["reason"], "unknown_origin", "{label}: {v}");
+            assert!(
+                fs::read_dir(&markers).unwrap().next().is_none(),
+                "{label}: the repository's config ran a program"
+            );
+        }
+    }
+
+    /// By design: the tool's own ordinary command empties the WHOLE folder
+    /// (`npm ci`, `cargo clean`, `mvn clean`, `gradle clean`), so a hand-made
+    /// file in it is not looked for, and the output says so. Only files named
+    /// like a secret or a database keep such a folder.
+    #[test]
+    fn a_hand_made_file_in_a_folder_its_tool_empties_is_deleted_by_design_and_the_output_says_so() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            npm_project(&sb, "js");
+            sb.big("js/node_modules/my-own-package/index.js");
+            cargo_project(&sb, "rs");
+            sb.big("rs/target/my-notes.txt");
+            sb.file("jv/pom.xml", "<project/>")
+                .big("jv/target/maven-status/x")
+                .big("jv/target/my-notes.txt");
+            gradle_project(&sb, "gr", "build");
+            sb.big("gr/build/my-notes.txt");
+            sb.scan();
+            let dry = sb.json(&[], &[]);
+            for r in dry["records"].as_array().unwrap() {
+                let evidence = r["evidence"].as_str().unwrap();
+                assert!(evidence.contains("also empties the whole folder"), "{r}");
+                assert!(evidence.contains("not looked for"), "{r}");
+            }
+            let text = sb.text(&[], &[]);
+            assert!(text.contains("`mvn clean` also empties"), "{text}");
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["removed"].as_array().unwrap().len(), 4, "{label}: {v}");
+            for gone in ["js/node_modules", "rs/target", "jv/target", "gr/build"] {
+                assert!(!sb.exists(gone), "{label}: {gone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_edited_file_in_a_venv_is_named_in_the_kept_detail() {
+        let sb = Sandbox::new();
+        venv_with_requests(&sb, "v");
+        sb.file(
+            "v/.venv/lib/python3.12/site-packages/requests/__init__.py",
+            "patched = True\n",
+        );
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        let detail = v["kept"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("edited by hand"), "{detail}");
+        assert!(sb.exists("v/.venv"));
+    }
+
+    /// What `python -m venv` leaves next to the packages.
+    fn venv_scripts(sb: &Sandbox, rel: &str) {
+        for script in ["activate", "activate.fish", "activate.csh", "Activate.ps1"] {
+            sb.file(&format!("{rel}/.venv/bin/{script}"), "# written by venv\n");
+        }
+        symlink(
+            "/usr/bin/python3",
+            sb.path(&format!("{rel}/.venv/bin/python3")),
+        )
+        .unwrap();
+        symlink("python3", sb.path(&format!("{rel}/.venv/bin/python"))).unwrap();
+        sb.file(&format!("{rel}/.venv/.gitignore"), "*\n").file(
+            &format!("{rel}/.venv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+    }
+
+    #[test]
+    fn a_venv_nothing_added_to_is_rebuilt() {
+        let sb = Sandbox::new();
+        venv_with_requests(&sb, "v");
+        venv_scripts(&sb, "v");
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{v}");
+        assert!(!sb.exists("v/.venv"));
+    }
+
+    /// People put `export API_KEY=...` in `bin/activate`: the name of the
+    /// file is not enough to call it "made by the tool".
+    #[test]
+    fn a_venv_whose_activate_script_was_edited_is_kept_in_every_mode() {
+        for file in ["activate", "activate.fish", "Activate.ps1"] {
+            for (label, mode) in MODES {
+                let sb = Sandbox::new();
+                venv_with_requests(&sb, "v");
+                venv_scripts(&sb, "v");
+                sb.scan();
+                // The edit comes ten minutes after the environment was made.
+                let path = sb.path(&format!("v/.venv/bin/{file}"));
+                fs::write(&path, "# written by venv\nexport API_KEY=abc\n").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                    )
+                    .unwrap();
+                let v = sb.json(mode, &[]);
+                assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+                assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+                let detail = v["kept"][0]["detail"].as_str().unwrap();
+                assert!(
+                    detail.contains(&format!("bin/{file}")) && detail.contains("edited by hand"),
+                    "{label}: {detail}"
+                );
+                assert!(sb.exists("v/.venv/bin/activate"), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn listing_many_candidates_stays_fast() {
+        // 300 real projects with an npm install, 100 without evidence.
+        let sb = Sandbox::new();
+        for n in 0..300 {
+            npm_project(&sb, &format!("good/p{n}"));
+        }
+        for n in 0..100 {
+            sb.file(&format!("bare/p{n}/package.json"), "{}")
+                .big(&format!("bare/p{n}/node_modules/a/index.js"));
+        }
+        sb.scan();
+        let start = std::time::Instant::now();
+        let v = sb.json(&[], &["--limit", "1000"]);
+        let took = start.elapsed();
+        eprintln!("cleanup_labels: listing 400 candidates took {took:?}");
+        assert_eq!(v["records"].as_array().unwrap().len(), 300);
+        assert_eq!(v["kept"].as_array().unwrap().len(), 100);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 }

@@ -5,6 +5,7 @@ use crate::git_check::{self, GitCheck, Lookahead};
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
+use crate::rebuild::{self, Rebuild, UserData, Verdict};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
@@ -76,6 +77,11 @@ pub struct CleanupHit {
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub real_path: Option<String>,
+    /// How the folder comes back (`label`, `rebuild_command`, `evidence`),
+    /// flat in the record. Set by [`list`]; [`scan`] only reads the snapshot
+    /// and leaves it empty. See [`crate::rebuild`].
+    #[serde(flatten)]
+    pub rebuild: Option<Rebuild>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +140,7 @@ mod tests {
             files,
             link: None,
             real_path: None,
+            rebuild: None,
         }
     }
 
@@ -235,6 +242,18 @@ mod tests {
             }
         }
 
+        /// A `node_modules` with the evidence that npm put it there:
+        /// `package.json` and `package-lock.json` beside it, npm's own
+        /// `.package-lock.json` inside. Without them cleanup keeps the folder
+        /// (see `rebuild`); these tests are about the other checks.
+        fn make_nm(nm: &Path) {
+            fs::create_dir_all(nm).unwrap();
+            let project = nm.parent().unwrap();
+            fs::write(project.join("package.json"), b"{}").unwrap();
+            fs::write(project.join("package-lock.json"), b"{}").unwrap();
+            fs::write(nm.join(".package-lock.json"), b"{}").unwrap();
+        }
+
         fn temp_root() -> (tempfile::TempDir, std::path::PathBuf) {
             let tmp = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(tmp.path()).unwrap();
@@ -244,7 +263,7 @@ mod tests {
         #[test]
         fn unchanged_path_is_deleted() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             fs::write(root.join("proj/node_modules/a.js"), b"x").unwrap();
             let hits = [plain_hit(&root.join("proj/node_modules"))];
             let applied = apply(&hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
@@ -256,8 +275,8 @@ mod tests {
         #[test]
         fn same_volume_link_retargeted_after_listing_is_skipped_and_reported() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
-            fs::create_dir_all(root.join("two/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
+            make_nm(&root.join("two/node_modules"));
             fs::write(root.join("one/node_modules/a.js"), b"x").unwrap();
             fs::write(root.join("two/node_modules/b.js"), b"y").unwrap();
             symlink(root.join("one"), root.join("alias")).unwrap();
@@ -288,7 +307,7 @@ mod tests {
         #[test]
         fn trash_mode_also_skips_a_swapped_path_without_touching_the_trash() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: changed.
             let hit = plain_hit(&root.join("alias/node_modules"));
@@ -359,7 +378,7 @@ mod tests {
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 let (_tmp, root) = temp_root();
                 let nm = root.join("proj/node_modules");
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 // Listed while nothing ran there...
                 let hit = plain_hit(&nm);
@@ -396,7 +415,7 @@ mod tests {
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 let (_tmp, root) = temp_root();
                 let nm = root.join("proj/node_modules");
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 let hit = plain_hit(&nm);
                 let applied = apply_with(&[hit], mode, &Exclusions::default(), &|_| {
@@ -416,7 +435,7 @@ mod tests {
             let mut hits = Vec::new();
             for n in 0..3 {
                 let nm = root.join(format!("p{n}/node_modules"));
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 hits.push(plain_hit(&nm));
             }
             let asked = std::cell::RefCell::new(Vec::new());
@@ -432,7 +451,7 @@ mod tests {
         #[test]
         fn link_checks_run_before_the_in_use_check() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: kept for that reason
             // without ever asking who uses it.
@@ -450,7 +469,7 @@ mod tests {
         #[test]
         fn a_candidate_behind_a_same_volume_link_is_checked_at_its_real_path() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             let via =
                 match crate::keep::check(&root.join("alias/node_modules").display().to_string()) {
@@ -477,8 +496,8 @@ mod tests {
             let (_tmp, root) = temp_root();
             let a = root.join("a/node_modules");
             let b = root.join("b/node_modules");
-            fs::create_dir_all(&a).unwrap();
-            fs::create_dir_all(&b).unwrap();
+            make_nm(&a);
+            make_nm(&b);
             let conn = snapshot_of(&[(&a, 10), (&b, 20)]);
             let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
                 Err(SnapshotError {
@@ -500,7 +519,7 @@ mod tests {
             let mut folders = Vec::new();
             for n in 0..5 {
                 let nm = root.join(format!("p{n}/node_modules"));
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 folders.push(nm);
             }
             let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
@@ -540,8 +559,8 @@ mod tests {
             let (_tmp, root) = temp_root();
             let big = root.join("big/node_modules");
             let small = root.join("small/node_modules");
-            fs::create_dir_all(&big).unwrap();
-            fs::create_dir_all(&small).unwrap();
+            make_nm(&big);
+            make_nm(&small);
             let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
             let _child = Child::sleeping_in(&big);
             let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
@@ -555,6 +574,134 @@ mod tests {
             assert_eq!(listing.kept[0].path, big.display().to_string());
         }
 
+        fn list_now(conn: &Connection, limit: usize) -> Listing {
+            list_with(conn, &targets(), limit, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap()
+        }
+
+        #[test]
+        fn a_listed_candidate_carries_its_label_command_and_evidence() {
+            let (_tmp, root) = temp_root();
+            let nm = root.join("proj/node_modules");
+            make_nm(&nm);
+            let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+            let rebuilt = listing.hits[0].rebuild.as_ref().expect("labelled");
+            assert_eq!(rebuilt.label, crate::rebuild::Label::Rebuilt);
+            assert_eq!(rebuilt.rebuild_command, "npm ci");
+            assert!(rebuilt.evidence.contains("package-lock.json"));
+            let json = serde_json::to_value(&listing.hits[0]).unwrap();
+            assert_eq!(json["label"], "rebuilt");
+            assert_eq!(json["rebuild_command"], "npm ci");
+            assert!(json["evidence"].as_str().unwrap().contains("package.json"));
+            // The fields that were there stay, flat.
+            assert_eq!(json["category"], "node_modules");
+            assert!(json["bytes"].is_u64());
+        }
+
+        #[test]
+        fn a_folder_without_evidence_is_kept_and_does_not_use_up_the_limit() {
+            let (_tmp, root) = temp_root();
+            let bare = root.join("bare/node_modules");
+            let real = root.join("real/node_modules");
+            fs::create_dir_all(&bare).unwrap();
+            make_nm(&real);
+            let conn = snapshot_of(&[(&bare, 1000), (&real, 1)]);
+            let listing = list_now(&conn, 1);
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, real.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            assert_eq!(listing.kept[0].path, bare.display().to_string());
+        }
+
+        #[test]
+        fn evidence_gone_between_listing_and_delete_keeps_the_path_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                for evidence in [
+                    "proj/package-lock.json",
+                    "proj/node_modules/.package-lock.json",
+                ] {
+                    let (_tmp, root) = temp_root();
+                    let nm = root.join("proj/node_modules");
+                    make_nm(&nm);
+                    fs::write(nm.join("a.js"), b"x").unwrap();
+                    let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+                    assert_eq!(listing.hits.len(), 1);
+
+                    fs::remove_file(root.join(evidence)).unwrap();
+
+                    let applied = apply(&listing.hits, mode, &Exclusions::default()).unwrap();
+                    assert!(applied.handled.is_empty(), "{mode:?} {evidence}");
+                    assert_eq!(applied.kept.len(), 1, "{mode:?} {evidence}");
+                    assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+                    assert!(nm.join("a.js").exists(), "{mode:?} {evidence}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_hand_made_file_added_after_listing_keeps_the_path_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let nm = root.join("proj/node_modules");
+                make_nm(&nm);
+                let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+                assert_eq!(listing.hits.len(), 1);
+
+                // After the scan, somebody drops a database in.
+                fs::write(nm.join("notes.sqlite"), b"mine").unwrap();
+
+                let applied = apply(&listing.hits, mode, &Exclusions::default()).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::NotRebuildable);
+                assert!(applied.kept[0].detail.contains("notes.sqlite"));
+                assert!(nm.join("notes.sqlite").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn the_evidence_is_checked_again_at_the_real_path_behind_a_link() {
+            let (_tmp, root) = temp_root();
+            make_nm(&root.join("one/node_modules"));
+            symlink(root.join("one"), root.join("alias")).unwrap();
+            let alias_nm = root.join("alias/node_modules");
+            let conn = snapshot_of(&[(&alias_nm, 10)]);
+            let listing = list_now(&conn, 10);
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            assert!(listing.hits[0].real_path.is_some());
+
+            fs::remove_file(root.join("one/package-lock.json")).unwrap();
+            let applied = apply(&listing.hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+            assert!(root.join("one/node_modules").exists());
+        }
+
+        #[test]
+        fn the_evidence_check_runs_before_the_process_table_is_read_or_asked() {
+            let (_tmp, root) = temp_root();
+            let bare = root.join("bare/node_modules");
+            fs::create_dir_all(&bare).unwrap();
+            let conn = snapshot_of(&[(&bare, 10)]);
+            // A listing that must not read the process table.
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
+                panic!("the process table must not be read for a folder with no evidence")
+            })
+            .unwrap();
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            // A delete that must not ask who uses the path.
+            let applied = apply_with(
+                &[plain_hit(&bare)],
+                ApplyMode::Delete,
+                &Exclusions::default(),
+                &never_free,
+            )
+            .unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+            assert!(bare.exists());
+        }
+
         fn rules(root: &Path, flags: &[&str]) -> Exclusions {
             let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
             Exclusions::load_from(Some(root), Some(root), &flags).unwrap()
@@ -563,7 +710,7 @@ mod tests {
         #[test]
         fn ignore_file_added_after_listing_is_honoured_before_the_delete() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let before = rules(&root, &[]);
             assert!(before.is_empty());
             let hits = [plain_hit(&root.join("proj/node_modules"))];
@@ -610,7 +757,7 @@ mod tests {
             let b = root.join("proj/inner/node_modules");
             let c = root.join("other/node_modules");
             for d in [&a, &b, &c] {
-                fs::create_dir_all(d).unwrap();
+                make_nm(d);
             }
             // One candidate holds a folder that only `proj/.diskyignore` names.
             fs::create_dir_all(a.join("pkg/Precious")).unwrap();
@@ -638,8 +785,8 @@ mod tests {
         #[test]
         fn file_between_the_root_and_the_candidate_added_after_listing_is_honoured() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
-            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
+            make_nm(&root.join("other/node_modules"));
             let r = rules(&root, &[]);
             let hits = [
                 plain_hit(&root.join("proj/node_modules")),
@@ -656,8 +803,8 @@ mod tests {
         #[test]
         fn file_between_that_is_broken_at_delete_time_keeps_only_the_candidates_under_it() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
-            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
+            make_nm(&root.join("other/node_modules"));
             let r = rules(&root, &[]);
             let hits = [
                 plain_hit(&root.join("proj/node_modules")),
@@ -674,7 +821,7 @@ mod tests {
         #[test]
         fn excluded_folder_created_inside_a_candidate_after_listing_keeps_it() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let r = rules(&root, &["Precious"]);
             let hits = [plain_hit(&root.join("proj/node_modules"))];
             fs::create_dir_all(root.join("proj/node_modules/x/Precious")).unwrap();
@@ -687,8 +834,8 @@ mod tests {
         #[test]
         fn ignore_file_that_becomes_unreadable_stops_every_later_delete() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("a/node_modules")).unwrap();
-            fs::create_dir_all(root.join("b/node_modules")).unwrap();
+            make_nm(&root.join("a/node_modules"));
+            make_nm(&root.join("b/node_modules"));
             let r = rules(&root, &[]);
             fs::write(root.join(".diskyignore"), "*\n").unwrap();
             let hits = [
@@ -733,14 +880,14 @@ mod tests {
                 let (_tmp, root) = temp_root();
                 let home = root.join("home");
                 let repo = root.join("repo");
-                let nm = repo.join("build");
-                fs::create_dir_all(&nm).unwrap();
+                let nm = repo.join("node_modules");
+                make_nm(&nm);
                 git(&home, &repo, &["init", "-q"]);
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 // Listed while nothing in it was tracked...
                 let hit = plain_hit(&nm);
                 // ...then the user adds a file to git.
-                git(&home, &repo, &["add", "build/a.js"]);
+                git(&home, &repo, &["add", "node_modules/a.js"]);
 
                 let applied =
                     apply_with(&[hit], mode, &Exclusions::default(), &|_| Usage::Free).unwrap();
@@ -748,7 +895,7 @@ mod tests {
                 assert_eq!(applied.kept.len(), 1, "{mode:?}");
                 assert_eq!(applied.kept[0].reason, KeepReason::GitTracked, "{mode:?}");
                 assert!(
-                    applied.kept[0].detail.contains("build/a.js"),
+                    applied.kept[0].detail.contains("node_modules/a.js"),
                     "{}",
                     applied.kept[0].detail
                 );
@@ -760,8 +907,8 @@ mod tests {
         fn git_is_asked_before_the_process_table_and_unknown_is_kept() {
             let (_tmp, root) = temp_root();
             let repo = root.join("repo");
-            let nm = repo.join("build");
-            fs::create_dir_all(&nm).unwrap();
+            let nm = repo.join("node_modules");
+            make_nm(&nm);
             git(&root.join("home"), &repo, &["init", "-q"]);
             fs::write(nm.join("a.js"), b"x").unwrap();
             let broken = GitCheck::with_program("/nonexistent/git");
@@ -785,27 +932,28 @@ mod tests {
         fn candidate_behind_a_same_volume_link_is_checked_at_its_real_repository() {
             let (_tmp, root) = temp_root();
             let repo = root.join("repo");
-            fs::create_dir_all(repo.join("proj/build")).unwrap();
+            make_nm(&repo.join("proj/node_modules"));
             git(&root.join("home"), &repo, &["init", "-q"]);
-            fs::write(repo.join("proj/build/a.js"), b"x").unwrap();
+            fs::write(repo.join("proj/node_modules/a.js"), b"x").unwrap();
             git(&root.join("home"), &repo, &["add", "proj"]);
             // The link sits outside any repository; the target is inside one.
             fs::create_dir_all(root.join("plain")).unwrap();
             symlink(repo.join("proj"), root.join("plain/proj")).unwrap();
-            let via = match crate::keep::check(&root.join("plain/proj/build").display().to_string())
-            {
+            let via = match crate::keep::check(
+                &root.join("plain/proj/node_modules").display().to_string(),
+            ) {
                 Checked::Clear { via: Some(via) } => via,
                 other => panic!("expected a same-volume link, got {other:?}"),
             };
             let hit = CleanupHit {
                 link: Some(via.link),
                 real_path: Some(via.real_path),
-                ..plain_hit(&root.join("plain/proj/build"))
+                ..plain_hit(&root.join("plain/proj/node_modules"))
             };
             let applied =
                 apply_with(&[hit], ApplyMode::Delete, &Exclusions::default(), &free).unwrap();
             assert_eq!(applied.kept[0].reason, KeepReason::GitTracked);
-            assert!(repo.join("proj/build/a.js").exists());
+            assert!(repo.join("proj/node_modules/a.js").exists());
         }
 
         #[test]
@@ -814,8 +962,8 @@ mod tests {
             let repo = root.join("repo");
             let big = repo.join("big/node_modules");
             let small = repo.join("small/node_modules");
-            fs::create_dir_all(&big).unwrap();
-            fs::create_dir_all(&small).unwrap();
+            make_nm(&big);
+            make_nm(&small);
             git(&root.join("home"), &repo, &["init", "-q"]);
             fs::write(big.join("t.js"), b"x").unwrap();
             fs::write(small.join("u.js"), b"x").unwrap();
@@ -838,8 +986,8 @@ mod tests {
             let repo = root.join("repo");
             let inside = repo.join("a/node_modules");
             let outside = root.join("plain/node_modules");
-            fs::create_dir_all(&inside).unwrap();
-            fs::create_dir_all(&outside).unwrap();
+            make_nm(&inside);
+            make_nm(&outside);
             git(&root.join("home"), &repo, &["init", "-q"]);
             let conn = snapshot_of(&[(&inside, 20), (&outside, 10)]);
             let broken = GitCheck::with_program("/nonexistent/git");
@@ -867,7 +1015,7 @@ mod tests {
             let mut folders = Vec::new();
             for n in 0..5 {
                 let nm = repo.join(format!("p{n}/node_modules"));
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 folders.push(nm);
             }
             let log = root.join("calls.log");
@@ -899,6 +1047,127 @@ mod tests {
             assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
         }
 
+        /// A Gradle `build` with the evidence gradle made it: `build.gradle`
+        /// beside it, `classes/` inside.
+        fn make_build(build: &Path) {
+            fs::create_dir_all(build.join("classes")).unwrap();
+            let project = build.parent().unwrap();
+            fs::write(project.join("build.gradle"), b"plugins {}").unwrap();
+            fs::write(build.join("classes/Main.class"), b"x").unwrap();
+        }
+
+        fn list_in_repo(conn: &Connection) -> Listing {
+            list_with(conn, &targets(), 10, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap()
+        }
+
+        #[test]
+        fn an_untracked_build_that_git_does_not_ignore_is_kept_as_unknown_despite_the_evidence() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_build(&repo.join("build"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
+            let listing = list_in_repo(&conn);
+            assert!(listing.hits.is_empty(), "{:?}", listing.hits);
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            assert_eq!(listing.kept[0].label, Some(rebuild::Label::Unknown));
+            assert!(
+                listing.kept[0]
+                    .detail
+                    .contains("neither tracks nor ignores"),
+                "{}",
+                listing.kept[0].detail
+            );
+        }
+
+        #[test]
+        fn a_build_git_ignores_is_rebuilt_only_because_of_its_evidence() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_build(&repo.join("build"));
+            fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
+            let listing = list_in_repo(&conn);
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            assert_eq!(
+                listing.hits[0].rebuild.as_ref().unwrap().rebuild_command,
+                "gradle build"
+            );
+
+            // Ignored but without the evidence: still unknown.
+            fs::remove_dir_all(repo.join("build/classes")).unwrap();
+            let listing = list_in_repo(&conn);
+            assert!(listing.hits.is_empty());
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+        }
+
+        #[test]
+        fn a_new_untracked_file_in_build_after_listing_keeps_it_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let repo = root.join("repo");
+                make_build(&repo.join("build"));
+                fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+                git(&root.join("home"), &repo, &["init", "-q"]);
+                let conn = snapshot_of(&[(&repo.join("build"), 10)]);
+                let listing = list_in_repo(&conn);
+                assert_eq!(listing.hits.len(), 1, "{mode:?}");
+                // The ignore line goes away after listing: the folder is now work git sees.
+                fs::write(repo.join(".gitignore"), "").unwrap();
+                let applied =
+                    apply_with(&listing.hits, mode, &Exclusions::default(), &free).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(
+                    applied.kept[0].reason,
+                    KeepReason::UnknownOrigin,
+                    "{mode:?}"
+                );
+                assert!(repo.join("build/classes/Main.class").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn a_build_whose_files_are_all_tracked_or_outside_a_repository_is_not_kept_for_git() {
+            let (_tmp, root) = temp_root();
+            // No repository above.
+            make_build(&root.join("plain/build"));
+            let conn = snapshot_of(&[(&root.join("plain/build"), 10)]);
+            assert_eq!(list_in_repo(&conn).hits.len(), 1);
+            // A node_modules next to unignored work is not asked (its evidence is
+            // a file only npm writes).
+            let repo = root.join("repo");
+            make_nm(&repo.join("node_modules"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("node_modules"), 10)]);
+            assert_eq!(list_in_repo(&conn).hits.len(), 1);
+        }
+
+        #[test]
+        fn git_that_cannot_answer_keeps_a_generic_folder_in_a_repository() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_build(&repo.join("build"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let broken = GitCheck::with_program("/nonexistent/git");
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &Exclusions::default(),
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &broken,
+            )
+            .unwrap();
+            assert!(listing.hits.is_empty());
+            assert_eq!(listing.kept[0].reason, KeepReason::GitUnknown);
+        }
+
         /// A plain folder swapped for a link to another volume between listing
         /// and delete (Linux: /dev/shm is a second device).
         #[cfg(target_os = "linux")]
@@ -919,7 +1188,7 @@ mod tests {
                 return;
             }
             fs::write(vol2.path().join("precious.txt"), b"keep me").unwrap();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let hit = plain_hit(&root.join("proj/node_modules"));
 
             fs::remove_dir_all(root.join("proj/node_modules")).unwrap();
@@ -1052,10 +1321,27 @@ pub fn list_with_git(
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
     let mut folder_files = FolderCache::default();
+    // The snapshot's hand-made files, read once, and only if a candidate gets
+    // this far.
+    let mut hand_made: Option<rebuild::UserDataIndex> = None;
     let all = find_all(conn, targets)?;
     let mut git_answers = Lookahead::new(
         git,
         all.iter().map(|h| h.path.clone().into()).collect(),
+        git_check::DEFAULT_TIMEOUT,
+    );
+    // `build` and `dist` are also asked what git neither tracks nor ignores
+    // (see `rebuild`), in batches like the tracked-files question; the other
+    // names are not asked, so their paths are not in this list.
+    let generic: Vec<usize> = (0..all.len())
+        .filter(|i| rebuild::is_generic_name(Path::new(&all[*i].path)))
+        .collect();
+    let mut unignored_answers = Lookahead::new_unignored(
+        git,
+        generic
+            .iter()
+            .map(|i| all[*i].path.clone().into())
+            .collect(),
         git_check::DEFAULT_TIMEOUT,
     );
     for (index, mut hit) in all.into_iter().enumerate() {
@@ -1086,10 +1372,34 @@ pub fn list_with_git(
             listing.kept.push(kept);
             continue;
         }
+        // Is there evidence a tool rebuilds it? A few `stat` calls: before git
+        // and the process table, which cost a process each.
+        if hand_made.is_none() {
+            hand_made = Some(rebuild::UserDataIndex::load(conn)?);
+        }
+        let index_of_hand_made = hand_made.as_ref().expect("loaded just above");
+        match rebuild::judge(
+            &hit.path,
+            Path::new(checked_path(&hit)),
+            UserData::Snapshot(index_of_hand_made),
+        ) {
+            Verdict::Rebuilt(rebuilt) => hit.rebuild = Some(rebuilt),
+            Verdict::Keep(kept) => {
+                listing.kept.push(kept);
+                continue;
+            }
+        }
         let finding = git_answers.finding(index, limit - listing.hits.len());
         if let Some(kept) = keep::from_git(&hit.path, finding) {
             listing.kept.push(kept);
             continue;
+        }
+        if let Ok(slot) = generic.binary_search(&index) {
+            let finding = unignored_answers.finding(slot, limit - listing.hits.len());
+            if let Some(kept) = keep::from_git(&hit.path, finding) {
+                listing.kept.push(kept);
+                continue;
+            }
         }
         let taken = snapshot.get_or_insert_with(|| {
             let taken = take_snapshot();
@@ -1108,6 +1418,19 @@ pub fn list_with_git(
         }
     }
     Ok(listing)
+}
+
+/// For `build` and `dist` (see [`rebuild::is_generic_name`]): kept when git, in
+/// the repository above, neither tracks nor ignores files in the folder.
+fn unfinished_work(hit: &CleanupHit, git: &GitCheck) -> Option<Kept> {
+    let checked = Path::new(checked_path(hit));
+    if !rebuild::is_generic_name(checked) {
+        return None;
+    }
+    keep::from_git(
+        &hit.path,
+        git.check_unignored(checked, git_check::DEFAULT_TIMEOUT),
+    )
 }
 
 /// The path the in-use check looks at: where the candidate really is, when it
@@ -1289,6 +1612,7 @@ fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
             files: files as u64,
             link: None,
             real_path: None,
+            rebuild: None,
         });
     }
     drop(grouped);
@@ -1376,8 +1700,20 @@ pub fn apply_with_git(
             applied.kept.push(kept);
             continue;
         }
+        // Evidence can vanish and a hand-made file can appear after listing:
+        // judge again, on disk, at the real path.
+        if let Verdict::Keep(kept) =
+            rebuild::judge(&h.path, Path::new(checked_path(h)), UserData::Disk)
+        {
+            applied.kept.push(kept);
+            continue;
+        }
         let finding = git.check(Path::new(checked_path(h)), git_check::DEFAULT_TIMEOUT);
         if let Some(kept) = keep::from_git(&h.path, finding) {
+            applied.kept.push(kept);
+            continue;
+        }
+        if let Some(kept) = unfinished_work(h, git) {
             applied.kept.push(kept);
             continue;
         }

@@ -16,6 +16,7 @@
 use crate::git_check::Finding;
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache, Relation};
 use crate::in_use::Usage;
+use crate::rebuild::Label;
 use serde::Serialize;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -56,6 +57,13 @@ pub enum KeepReason {
     /// table could not be read in time, or the path could not be resolved).
     /// Kept: only a positive "nothing found" lets a delete go on.
     InUseUnknown,
+    /// Nothing on disk shows that a tool rebuilds the folder (label `unknown`):
+    /// no lockfile, no marker, or doubt. See [`crate::rebuild`].
+    UnknownOrigin,
+    /// The folder holds something no tool rebuilds (label `gone_for_ever`): a
+    /// `.pyc` whose source is gone, a Gradle user home, a `.env` or database
+    /// inside. See [`crate::rebuild`].
+    NotRebuildable,
     /// Files under the path are tracked by git (in the index of the repository
     /// that contains it, and still on disk), or a git repository lives inside
     /// it. Deleting it would lose work that may exist nowhere else.
@@ -67,7 +75,7 @@ pub enum KeepReason {
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 10] = [
+    pub const ALL: [KeepReason; 12] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
@@ -76,6 +84,8 @@ impl KeepReason {
         KeepReason::Excluded,
         KeepReason::InUse,
         KeepReason::InUseUnknown,
+        KeepReason::UnknownOrigin,
+        KeepReason::NotRebuildable,
         KeepReason::GitTracked,
         KeepReason::GitUnknown,
     ];
@@ -90,6 +100,8 @@ impl KeepReason {
             KeepReason::Excluded => "excluded",
             KeepReason::InUse => "in_use",
             KeepReason::InUseUnknown => "in_use_unknown",
+            KeepReason::UnknownOrigin => "unknown_origin",
+            KeepReason::NotRebuildable => "not_rebuildable",
             KeepReason::GitTracked => "git_tracked",
             KeepReason::GitUnknown => "git_unknown",
         }
@@ -119,6 +131,10 @@ pub struct Kept {
     /// For `excluded`: the `.diskyignore` file, or `--exclude`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// For `unknown_origin` (`unknown`) and `not_rebuildable` (`gone_for_ever`):
+    /// what cleanup knows about how the folder came to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
 }
 
 impl Kept {
@@ -127,7 +143,7 @@ impl Kept {
         Kept::new(path, KeepReason::Unresolvable, detail)
     }
 
-    fn new(path: &str, reason: KeepReason, detail: String) -> Self {
+    pub(crate) fn new(path: &str, reason: KeepReason, detail: String) -> Self {
         Kept {
             path: path.to_string(),
             reason,
@@ -137,6 +153,7 @@ impl Kept {
             volume: None,
             pattern: None,
             source: None,
+            label: None,
         }
     }
 }
@@ -245,6 +262,23 @@ pub fn from_git(path: &str, finding: Finding) -> Option<Kept> {
                 if count == 1 { "it" } else { "them" },
             ),
         )),
+        Finding::Untracked {
+            count,
+            example,
+            repo,
+        } => {
+            let mut kept = Kept::new(
+                path,
+                KeepReason::UnknownOrigin,
+                format!(
+                    "{count} {} in it that git in {} neither tracks nor ignores (for example {example}): that looks like work nobody has committed yet, not a build output; being ignored by git would not make it rebuildable either",
+                    if count == 1 { "file is" } else { "files are" },
+                    repo.display(),
+                ),
+            );
+            kept.label = Some(crate::rebuild::Label::Unknown);
+            Some(kept)
+        }
         Finding::NestedRepo { repo, bare } => Some(Kept::new(
             path,
             KeepReason::GitTracked,
@@ -872,6 +906,8 @@ mod tests {
                 "excluded",
                 "in_use",
                 "in_use_unknown",
+                "unknown_origin",
+                "not_rebuildable",
                 "git_tracked",
                 "git_unknown"
             ]

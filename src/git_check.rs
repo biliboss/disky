@@ -94,8 +94,10 @@
 //!   would send the question to another repository or run something), then
 //!   `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`;
 //! * no standard input, its own process group (killed whole on timeout);
-//! * only `ls-files --cached`: it reads the index and never applies filters.
-//!   The nested-repository check does not run git at all: it only lists
+//! * only `ls-files --cached` (and, for [`GitCheck::check_unignored_many`],
+//!   `ls-files --others --exclude-standard`): they read the index and the
+//!   ignore files and never apply filters; the hostile-repository tests run
+//!   both. The nested-repository check does not run git at all: it only lists
 //!   folders.
 //!
 //! The user's own global and system git config is still read (`safe.directory`
@@ -144,11 +146,29 @@ pub enum Finding {
         example: String,
         repo: PathBuf,
     },
+    /// Only from [`GitCheck::check_unignored_many`]: `count` files under the
+    /// folder are neither tracked nor ignored by git in `repo`: work nobody has
+    /// committed yet (or even told git to leave alone); `example` is one of
+    /// them, relative to `repo`.
+    Untracked {
+        count: usize,
+        example: String,
+        repo: PathBuf,
+    },
     /// A repository lives inside the folder, at `repo` (the folder holding the
     /// `.git`, or the bare repository itself).
     NestedRepo { repo: PathBuf, bare: bool },
     /// Could not tell; the text says why. Treat like a keep.
     Unknown(String),
+}
+
+/// What `ls-files` is asked to list.
+#[derive(Clone, Copy)]
+enum ListMode {
+    /// Files in the index (tracked).
+    Cached,
+    /// Files neither in the index nor ignored (`--others --exclude-standard`).
+    Unignored,
 }
 
 /// Runs git. `GitCheck::new()` uses the `git` found on `PATH`.
@@ -248,7 +268,11 @@ impl GitCheck {
                 .iter()
                 .map(|i| resolved[*i].as_ref().expect("resolved").0.as_path())
                 .collect();
-            for (i, finding) in members.iter().zip(self.tracked_in(&repo, &reals, deadline)) {
+            for (i, finding) in
+                members
+                    .iter()
+                    .zip(self.list_in(&repo, &reals, deadline, ListMode::Cached))
+            {
                 findings[*i] = Some(finding);
             }
         }
@@ -257,6 +281,59 @@ impl GitCheck {
             .into_iter()
             .map(|f| f.expect("every path got an answer"))
             .collect()
+    }
+
+    /// Many folders: for each, are there files in it that git neither tracks
+    /// nor ignores? Answers [`Finding::Untracked`], [`Finding::Clear`] (also
+    /// when no repository is above the folder) or [`Finding::Unknown`], in the
+    /// same order. Same hardened command as [`GitCheck::check_many`]; only
+    /// `ls-files --others --exclude-standard` is run, which reads the
+    /// repository's ignore files and never applies filters.
+    pub fn check_unignored_many(&self, paths: &[PathBuf], timeout: Duration) -> Vec<Finding> {
+        let deadline = Instant::now() + timeout;
+        let mut findings: Vec<Option<Finding>> = vec![None; paths.len()];
+        let mut resolved: Vec<Option<PathBuf>> = vec![None; paths.len()];
+        let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            let step = std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+                .and_then(|real| {
+                    let above = find_repo_above(&real)?;
+                    Ok((real, above))
+                });
+            match step {
+                Ok((real, Above::Repo(repo))) => {
+                    resolved[i] = Some(real);
+                    groups.entry(repo).or_default().push(i);
+                }
+                Ok((_, Above::Nothing)) => findings[i] = Some(Finding::Clear),
+                Err(why) => findings[i] = Some(Finding::Unknown(why)),
+            }
+        }
+        for (repo, members) in groups {
+            let reals: Vec<&Path> = members
+                .iter()
+                .map(|i| resolved[*i].as_ref().expect("resolved").as_path())
+                .collect();
+            for (i, finding) in
+                members
+                    .iter()
+                    .zip(self.list_in(&repo, &reals, deadline, ListMode::Unignored))
+            {
+                findings[*i] = Some(finding);
+            }
+        }
+        findings
+            .into_iter()
+            .map(|f| f.expect("every path got an answer"))
+            .collect()
+    }
+
+    /// One folder, asked fresh (see [`GitCheck::check_unignored_many`]).
+    pub fn check_unignored(&self, path: &Path, timeout: Duration) -> Finding {
+        self.check_unignored_many(&[path.to_path_buf()], timeout)
+            .pop()
+            .expect("one answer per path")
     }
 
     /// The command with everything an untrusted repository could use removed;
@@ -290,8 +367,14 @@ impl GitCheck {
         command
     }
 
-    /// Asks `repo` what it tracks under each of `reals` (all inside `repo`).
-    fn tracked_in(&self, repo: &Path, reals: &[&Path], deadline: Instant) -> Vec<Finding> {
+    /// Asks `repo` what `mode` lists under each of `reals` (all inside `repo`).
+    fn list_in(
+        &self,
+        repo: &Path,
+        reals: &[&Path],
+        deadline: Instant,
+        mode: ListMode,
+    ) -> Vec<Finding> {
         let unknown_all = |why: String| vec![Finding::Unknown(why); reals.len()];
         let mut relatives: Vec<&Path> = Vec::with_capacity(reals.len());
         for real in reals {
@@ -323,7 +406,12 @@ impl GitCheck {
             .iter()
             .any(|r| !r.as_os_str().as_bytes().is_ascii());
         let mut command = self.command(repo, std::env::vars_os().map(|(name, _)| name));
-        command.args(["ls-files", "-z", "--cached", "--"]);
+        command.args(["ls-files", "-z"]);
+        match mode {
+            ListMode::Cached => command.arg("--cached"),
+            ListMode::Unignored => command.args(["--others", "--exclude-standard"]),
+        };
+        command.arg("--");
         if !whole_index {
             for rel in &relatives {
                 let mut spec = OsString::from(":(literal,icase)");
@@ -359,13 +447,18 @@ impl GitCheck {
         }
         tallies
             .into_iter()
-            .map(|t| match t.example {
-                Some(example) => Finding::Tracked {
+            .map(|t| match (t.example, mode) {
+                (Some(example), ListMode::Cached) => Finding::Tracked {
                     count: t.count,
                     example: example.display().to_string(),
                     repo: repo.to_path_buf(),
                 },
-                None => Finding::Clear,
+                (Some(example), ListMode::Unignored) => Finding::Untracked {
+                    count: t.count,
+                    example: example.display().to_string(),
+                    repo: repo.to_path_buf(),
+                },
+                (None, _) => Finding::Clear,
             })
             .collect()
     }
@@ -663,6 +756,9 @@ pub struct Lookahead<'a> {
     paths: Vec<PathBuf>,
     answered: HashMap<usize, Finding>,
     timeout: Duration,
+    /// Ask what git neither tracks nor ignores ([`GitCheck::check_unignored_many`])
+    /// instead of what it tracks.
+    unignored: bool,
 }
 
 impl<'a> Lookahead<'a> {
@@ -673,6 +769,16 @@ impl<'a> Lookahead<'a> {
             paths,
             answered: HashMap::new(),
             timeout,
+            unignored: false,
+        }
+    }
+
+    /// Like [`Lookahead::new`], but each answer is what git neither tracks nor
+    /// ignores under the folder ([`GitCheck::check_unignored_many`]).
+    pub fn new_unignored(git: &'a GitCheck, paths: Vec<PathBuf>, timeout: Duration) -> Self {
+        Lookahead {
+            unignored: true,
+            ..Lookahead::new(git, paths, timeout)
         }
     }
 
@@ -686,10 +792,12 @@ impl<'a> Lookahead<'a> {
                 .filter(|i| !self.answered.contains_key(i))
                 .collect();
             let paths: Vec<PathBuf> = batch.iter().map(|i| self.paths[*i].clone()).collect();
-            for (i, finding) in batch
-                .into_iter()
-                .zip(self.git.check_many(&paths, self.timeout))
-            {
+            let findings = if self.unignored {
+                self.git.check_unignored_many(&paths, self.timeout)
+            } else {
+                self.git.check_many(&paths, self.timeout)
+            };
+            for (i, finding) in batch.into_iter().zip(findings) {
                 self.answered.insert(i, finding);
             }
         }
@@ -1697,6 +1805,133 @@ mod tests {
 
         let finding = GitCheck::new().check(&repo.join("build"), T);
         assert_eq!(tracked(&finding).0, 1);
+        let ran: Vec<String> = fs::read_dir(&markers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            ran.is_empty(),
+            "the repository's config ran programs: {ran:?}"
+        );
+    }
+
+    fn untracked(finding: &Finding) -> (usize, &str) {
+        match finding {
+            Finding::Untracked { count, example, .. } => (*count, example.as_str()),
+            other => panic!("expected Untracked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unignored_files_in_a_folder_are_counted_with_an_example() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("build/a.js"), "1");
+        lab.file(&repo.join("build/deep/b.js"), "2");
+        let finding = GitCheck::new().check_unignored(&repo.join("build"), T);
+        let (count, example) = untracked(&finding);
+        assert_eq!(count, 2);
+        assert!(
+            example == "build/a.js" || example == "build/deep/b.js",
+            "{example}"
+        );
+    }
+
+    #[test]
+    fn a_folder_git_ignores_or_tracks_entirely_has_no_unignored_files() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join(".gitignore"), "dist/\n");
+        lab.git(&repo, &["add", ".gitignore"]);
+        lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+        lab.file(&repo.join("dist/a.js"), "1");
+        lab.file(&repo.join("build/b.js"), "2");
+        lab.git(&repo, &["add", "build/b.js"]);
+        let git = GitCheck::new();
+        assert_eq!(git.check_unignored(&repo.join("dist"), T), Finding::Clear);
+        assert_eq!(git.check_unignored(&repo.join("build"), T), Finding::Clear);
+        // One file git does not know about, next to a tracked one.
+        lab.file(&repo.join("build/c.js"), "3");
+        assert_eq!(untracked(&git.check_unignored(&repo.join("build"), T)).0, 1);
+    }
+
+    #[test]
+    fn an_empty_folder_has_nothing_unignored() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        fs::create_dir_all(repo.join("build/empty/deeper")).unwrap();
+        assert_eq!(
+            GitCheck::new().check_unignored(&repo.join("build"), T),
+            Finding::Clear
+        );
+    }
+
+    #[test]
+    fn without_a_repository_above_the_unignored_check_is_clear_and_git_is_not_run() {
+        let lab = Lab::new();
+        let dir = lab.root.join("proj/build");
+        lab.file(&dir.join("a.js"), "x");
+        let never = GitCheck::with_program("/nonexistent/git-must-not-run");
+        assert_eq!(never.check_unignored(&dir, T), Finding::Clear);
+    }
+
+    #[test]
+    fn a_git_that_cannot_run_makes_the_unignored_check_unknown() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("build/a.js"), "x");
+        let broken = GitCheck::with_program("/nonexistent/git");
+        assert!(matches!(
+            broken.check_unignored(&repo.join("build"), T),
+            Finding::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn unignored_check_for_many_folders_of_one_repository_is_one_call_answered_in_order() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("a/build/x.js"), "1");
+        lab.file(&repo.join("b/build/y.js"), "1");
+        lab.file(&repo.join(".gitignore"), "b/build/\n");
+        let log = lab.root.join("calls.log");
+        let wrapper = script(
+            &lab,
+            "counting-git",
+            &format!("echo call >> {}\nexec git \"$@\"", log.display()),
+        );
+        let found = GitCheck::with_program(&wrapper)
+            .check_unignored_many(&[repo.join("a/build"), repo.join("b/build")], T);
+        assert_eq!(untracked(&found[0]).0, 1);
+        assert_eq!(found[1], Finding::Clear);
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn a_hostile_repository_config_runs_nothing_for_the_unignored_check_either() {
+        let lab = Lab::new();
+        let (repo, markers) = hostile_repo(&lab);
+        // Work git has not been told about, next to the file the hostile
+        // repository tracks.
+        lab.file(&repo.join("build/new.js"), "2");
+
+        // Control: the plain command does run the repository's program.
+        let plain = Command::new("git")
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .current_dir(&repo)
+            .env("HOME", lab.root.join("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        assert!(
+            markers.join("fsmonitor").exists(),
+            "control: plain `git ls-files --others` should have run core.fsmonitor"
+        );
+        fs::remove_file(markers.join("fsmonitor")).unwrap();
+
+        let finding = GitCheck::new().check_unignored(&repo.join("build"), T);
+        assert_eq!(untracked(&finding).0, 1);
         let ran: Vec<String> = fs::read_dir(&markers)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -88,6 +88,46 @@ read-only snapshot on a real machine and prints time, processes seen, refused
 counts or the error; it never deletes. Unit tests inject failures through
 `cleanup::list_with` / `cleanup::apply_with`.
 
+**Labels** (`src/rebuild.rs`, rules in `src/rebuild_rules.toml`, embedded with
+`include_str!`, parsed with `toml`, validated in tests): a folder NAME is no
+longer enough. Every candidate is judged by what is on disk and gets a label:
+`rebuilt` (evidence that a tool rebuilds it; the record has `label`,
+`rebuild_command`, `evidence`; the only label deleted/moved), `unknown` (no
+evidence or doubt: kept as `unknown_origin`, the detail lists what was looked
+for), `gone_for_ever` (a `.env`, database, key or certificate inside, `.pyc`
+without source, `~/.gradle`: kept as `not_rebuildable`). Kept entries carry
+`label`. `rebuild::judge` runs after links and exclusions, before git and the
+process table (a few `stat` calls), in the listing (hand-made files from the
+snapshot, one query via `UserDataIndex`) and again in `cleanup::apply_with`
+on disk at `checked_path` before each delete/move. Fail closed: unreadable,
+odd, empty marker files, links as evidence, nested `node_modules`, a lockfile
+of another manager, `patches/`, an unpinned requirement, a venv package nobody
+listed: all `unknown`. Rules are text for people; no command in them is run,
+and rules are never read from scanned folders. To teach disky a tool, add a
+`[[rebuilt]]` block; `cargo test rebuild` builds a project from every block and
+checks that dropping any one condition makes it unknown. The per-category
+reasoning (node_modules, target, venv, pycache, build, user data) is in the
+module docs. **The rule for every `[[rebuilt]]` block:** evidence that a tool
+made a folder is not enough, because tools leave their output beside hand-made
+files. A folder may be `rebuilt` only if (a) the tool's own ordinary command
+already empties the WHOLE folder (`emptied_by` + `emptied_source`, both
+required and validated: `npm ci`, `cargo clean`, `mvn clean`, `gradle clean`),
+or (b) EVERY file in it is accounted for by the tool's own list (`check`:
+`venv_accounted` walks the whole venv against the `RECORD` files, with sizes; files accepted only by name get a content check too: `activate*`/`*.bat`/`_virtualenv.*` must not be changed more than 60 s after the oldest `activate`, `pip*` by RECORD or pip's launcher shape, `python*` a link to `python*` or a binary, `pyvenv.cfg` known keys; a copy that resets all times is not detected, a test pins it;
+`pycache_sources`). Otherwise it is `unknown`. So there is no rule for `tsc`
+`dist`, CMake or Meson `build`, pnpm, yarn, `.next`, `.pytest_cache` or a
+project `.gradle`. For kind (a), a hand-made file in the folder is not
+detected (only secret/database names keep it); the human and JSON evidence
+say "`<cmd>` also empties the whole folder... is not looked for" and a test
+says it is deleted by design. Real tools are exercised in `tests/real_tools.rs`
+(python `venv`, npm, pnpm, cargo; each skips when its tool is missing). For `build`/`dist`
+(`generic_names`), inside a git repository, files git neither tracks nor
+ignores (`GitCheck::check_unignored`, `ls-files --others --exclude-standard`,
+same hardened command, own hostile-repo test) keep the folder as
+`unknown_origin`: possible uncommitted work, also after `mv Build build`.
+Ignored by git is never evidence. Guard and its hooks (`20-deps`,
+`10-rust-targets`, ...) still decide by name and age: they do not use labels.
+
 **Git tracked** (`src/git_check.rs`, `src/cleanup.rs`): after the link checks
 and the exclusions, before the in-use check (git is far cheaper than the
 process table), a

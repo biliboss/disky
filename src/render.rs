@@ -379,6 +379,15 @@ pub fn cleanup(
         if let (Some(link), Some(real)) = (&h.link, &h.real_path) {
             println!("{:<14} via link {} -> {}", "", link, real);
         }
+        if let Some(rebuild) = &h.rebuild {
+            println!(
+                "{:<14} {}: `{}` puts it back ({})",
+                "",
+                rebuild.label.as_str(),
+                rebuild.rebuild_command,
+                rebuild.evidence
+            );
+        }
     }
     if !kept.is_empty() {
         println!();
@@ -390,6 +399,9 @@ pub fn cleanup(
         for k in kept {
             println!("{}  {}", k.reason.as_str(), k.path);
             println!("    {}", k.detail);
+            if let Some(label) = k.label {
+                println!("    label:     {}", label.as_str());
+            }
             if let Some(link) = &k.link {
                 println!("    link:      {link}");
             }
