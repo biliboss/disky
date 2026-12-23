@@ -130,6 +130,12 @@ pub fn should_skip(basename: &str, patterns: &[String]) -> bool {
 // file's folder in any known spelling (the over-keeping side). `--exclude`
 // flags have no folder: they look at the whole path.
 //
+// Case: names and paths are compared without case (`Cache` keeps `cache`),
+// on every platform: keeping too much is the safe side, and macOS volumes are
+// case-insensitive by default. Not done: Unicode normalisation (an `é` typed
+// as one character does not match `e` plus a combining accent) because it
+// needs a new dependency; write the pattern as a plain ASCII part of the name.
+//
 // Name rules look at folders only: a name pattern that happens to match a
 // FILE inside a candidate does not keep the candidate. A path rule naming a
 // file inside a candidate does keep it.
@@ -141,7 +147,7 @@ pub const FLAG_SOURCE: &str = "--exclude";
 
 #[derive(Debug, Clone)]
 enum RuleKind {
-    /// Substring of a directory basename.
+    /// Lowercased substring of a directory basename.
     Name(String),
     /// One folder or file, spelled as written and, when it exists, its real
     /// path (and its macOS data-volume twin).
@@ -153,7 +159,7 @@ struct Rule {
     text: String,
     source: String,
     kind: RuleKind,
-    /// The folder of the file the rule came from (each known
+    /// The folder of the file the rule came from (lowercased, each known
     /// spelling): the rule looks below it. Empty: the whole path.
     scope: Vec<PathBuf>,
 }
@@ -238,13 +244,13 @@ fn invalid_flag(detail: String) -> DiskyError {
     )
 }
 
-/// The path as compared (exactly as written).
+/// The path with every letter lowercased, for comparing without case.
 fn fold(path: &Path) -> PathBuf {
-    path.to_path_buf()
+    PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
 /// A folder and its other spellings (real path, macOS data-volume twin),
-/// as compared.
+/// lowercased.
 fn spellings_of(folder: &Path) -> Vec<PathBuf> {
     let mut all = vec![folder.to_path_buf()];
     all.extend(fs::canonicalize(folder).ok());
@@ -380,7 +386,7 @@ impl Exclusions {
             let folded_prefix = fold(&prefix);
             for (rule, skip) in self.rules.iter().zip(&skips) {
                 let hit = match &rule.kind {
-                    RuleKind::Name(p) => index >= *skip && name.contains(p.as_str()),
+                    RuleKind::Name(p) => index >= *skip && name.to_lowercase().contains(p),
                     RuleKind::Path(paths) => paths.iter().any(|q| fold(q) == folded_prefix),
                 };
                 if hit {
@@ -416,10 +422,10 @@ impl Exclusions {
     /// `dir`'s own basename matches a name rule (an excluded folder found
     /// while looking *inside* a candidate).
     pub fn name_rule_matches_dir(&self, dir: &Path) -> Option<ExcludeHit> {
-        let name = dir.file_name()?.to_string_lossy();
+        let name = dir.file_name()?.to_string_lossy().to_lowercase();
         let index = dir.components().count() - 1;
         self.rules.iter().find_map(|rule| match &rule.kind {
-            RuleKind::Name(p) if index >= rule.skip(dir) && name.contains(p.as_str()) => {
+            RuleKind::Name(p) if index >= rule.skip(dir) && name.contains(p) => {
                 Some(rule.hit(dir, Relation::Contains))
             }
             _ => None,
@@ -489,7 +495,7 @@ impl Rule {
             None => None,
         };
         let kind = match path {
-            None => RuleKind::Name(text.to_string()),
+            None => RuleKind::Name(text.to_lowercase()),
             Some(path) => {
                 if !path.is_absolute() {
                     return Err(format!(
@@ -1061,5 +1067,56 @@ mod tests {
         let none = Exclusions::default();
         let a = applicable(&none, &work.join("proj/node_modules")).unwrap();
         assert!(a.all.is_empty());
+    }
+
+    // --- case ---------------------------------------------------------------
+
+    #[test]
+    fn names_and_paths_match_without_case() {
+        let (_tmp, h, work) = work_tree();
+        let upper = load(&work, &h, &["CACHE"]).unwrap();
+        assert!(upper.covering(&work.join("proj/BrowserCache")).is_some());
+        assert!(upper.covering(&work.join("proj/browsercache")).is_some());
+        let lower = load(&work, &h, &["cache"]).unwrap();
+        assert!(lower.covering(&work.join("proj/Cache")).is_some());
+        // Not ASCII only.
+        let accent = load(&work, &h, &["Éclair"]).unwrap();
+        assert!(accent.covering(&work.join("proj/éclair-files")).is_some());
+
+        let path = load(&work, &h, &[&work.join("Proj").display().to_string()]).unwrap();
+        let hit = path.covering(&work.join("proj/node_modules"));
+        assert_eq!(hit.unwrap().relation, Relation::Inside);
+        assert!(path.path_rule_inside(&work).is_some());
+        assert!(path
+            .path_rule_inside(&work.join("PROJ/node_modules"))
+            .is_none());
+    }
+
+    #[test]
+    fn a_folder_inside_a_candidate_matches_without_case_too() {
+        let (_tmp, h, work) = work_tree();
+        fs::create_dir_all(work.join("proj/node_modules/x/PRECIOUS")).unwrap();
+        let rules = load(&work, &h, &["precious"]).unwrap();
+        let hit = rules
+            .name_rule_inside_on_disk(&work.join("proj/node_modules"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.relation, Relation::Contains);
+        assert!(rules
+            .name_rule_matches_dir(&work.join("proj/Precious"))
+            .is_some());
+    }
+
+    #[test]
+    fn a_files_folder_is_compared_without_case_for_its_scope() {
+        let (_tmp, h, work) = work_tree();
+        fs::write(work.join("proj/.diskyignore"), "NODE_MODULES\n").unwrap();
+        let rules = load(&work, &h, &[]).unwrap();
+        let path = work.join("proj/node_modules");
+        let a = applicable(&rules, &path).unwrap();
+        assert!(a.all.covering(&path).is_some());
+        // The folder's own name is still not looked at, in any case.
+        let own = work.join("PROJ");
+        assert!(a.all.covering(&own).is_none());
     }
 }

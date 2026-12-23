@@ -577,6 +577,32 @@ mod tests {
         }
 
         #[test]
+        fn listing_and_the_check_on_disk_agree_on_case() {
+            let (_tmp, root) = temp_root();
+            let a = root.join("proj/node_modules");
+            fs::create_dir_all(a.join("pkg/PRECIOUS")).unwrap();
+            let conn = snapshot_of(&[(&a, 10)]);
+            conn.execute(
+                "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'PRECIOUS', 0, true, 3)",
+                duckdb::params![a.join("pkg/PRECIOUS").display().to_string()],
+            )
+            .unwrap();
+            let r = rules(&root, &["Precious"]);
+            // The snapshot query keeps it ...
+            let listing = list_with(&conn, &targets(), 10, &r, &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert!(listing.hits.is_empty(), "{:?}", listing.hits);
+            assert_eq!(listing.kept[0].reason, KeepReason::Excluded);
+            // ... and so does the walk on disk, right before a delete.
+            let applied = apply(&[plain_hit(&a)], ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(a.join("pkg/PRECIOUS").exists());
+        }
+
+        #[test]
         fn listing_reads_a_file_between_the_root_and_the_candidate_once_and_looks_inside() {
             let (_tmp, root) = temp_root();
             let a = root.join("proj/node_modules");

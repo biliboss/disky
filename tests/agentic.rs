@@ -2257,6 +2257,45 @@ mod cleanup_exclude {
         }
     }
 
+    /// Names and paths match without case. A macOS volume is case-insensitive,
+    /// and keeping too much is the safe side.
+    #[test]
+    fn patterns_match_without_case_in_the_listing_and_on_disk() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules/pkg/PRECIOUS");
+            sb.filled("home/work/Other/node_modules");
+            sb.filled("home/work/third/node_modules");
+            sb.scan("home/work");
+            // A name (the snapshot says `PRECIOUS`, the pattern `Precious`) and
+            // a path spelled with other capitals than the folder on disk.
+            let v = sb.json(
+                mode,
+                &["--exclude", "Precious", "--exclude", "~/WORK/other"],
+            );
+            assert_eq!(kept_paths(&v).len(), 2, "{label}: {v}");
+            assert!(
+                record_paths(&v)
+                    == vec![sb
+                        .root
+                        .join("home/work/third/node_modules")
+                        .display()
+                        .to_string()],
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &[
+                    "home/work/proj/node_modules/pkg/PRECIOUS/big.js",
+                    "home/work/Other/node_modules",
+                ],
+                &["home/work/third/node_modules"],
+            );
+        }
+    }
+
     #[test]
     fn flag_keeps_a_candidate_that_matches_and_cleans_the_rest() {
         for (label, mode) in MODES {
