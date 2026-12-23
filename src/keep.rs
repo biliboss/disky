@@ -1,0 +1,510 @@
+//! Reasons `disky cleanup` keeps a path it would otherwise delete or move.
+//!
+//! Every check that can veto a cleanup candidate lives in [`check`]. Cleanup
+//! runs it twice: when it lists candidates, and again right before each
+//! delete or move (see [`crate::cleanup::apply`]), because the tree can change
+//! in between. A path that fails a check is *kept*: it is reported in a
+//! separate list with a machine-readable [`KeepReason`] and is never counted
+//! in the byte totals.
+//!
+//! Adding a reason means adding a [`KeepReason`] variant and one more test in
+//! [`check_with`]; the listing, the apply step, the JSON and the table pick it
+//! up from there.
+
+use serde::Serialize;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// Why a path was kept. Serialised as `snake_case`; agents dispatch on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepReason {
+    /// A symlink on the way to the path leads to a different volume than the
+    /// folder holding the link. Deleting would reach into that other volume.
+    LinkToOtherVolume,
+    /// The path, or a link on the way to it, could not be read or resolved
+    /// (missing, dangling link, permission denied, link loop). Kept because
+    /// nothing can be said about where a delete would land.
+    Unresolvable,
+    /// Between listing and delete the path started going through a different
+    /// link, or the same link now leads somewhere else.
+    ChangedSinceListing,
+}
+
+impl KeepReason {
+    /// Every reason, in the order `disky schema` lists them.
+    pub const ALL: [KeepReason; 3] = [
+        KeepReason::LinkToOtherVolume,
+        KeepReason::Unresolvable,
+        KeepReason::ChangedSinceListing,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeepReason::LinkToOtherVolume => "link_to_other_volume",
+            KeepReason::Unresolvable => "unresolvable",
+            KeepReason::ChangedSinceListing => "changed_since_listing",
+        }
+    }
+}
+
+/// A path cleanup left alone, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kept {
+    pub path: String,
+    pub reason: KeepReason,
+    /// One sentence for a human.
+    pub detail: String,
+    /// The symlink on the way to `path`, when the reason involves one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Where `path` really is, when it could be resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub real_path: Option<String>,
+    /// Mount point of the volume holding `real_path` (the best guess: the
+    /// topmost folder on the same device), or `real_path` itself if unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+}
+
+impl Kept {
+    fn new(path: &str, reason: KeepReason, detail: String) -> Self {
+        Kept {
+            path: path.to_string(),
+            reason,
+            detail,
+            link: None,
+            real_path: None,
+            volume: None,
+        }
+    }
+}
+
+/// A symlink on the way to a candidate that stays on the same volume.
+/// Allowed, but reported so nobody is surprised where the delete lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// The outermost symlink on the way to the path.
+    pub link: String,
+    /// Where the whole path really is.
+    pub real_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// Safe to delete or move. `via` is set when a same-volume link is involved.
+    Clear {
+        via: Option<Via>,
+    },
+    Keep(Kept),
+}
+
+/// Device number of the filesystem holding a path (`st_dev`, following links).
+pub type DeviceOf<'a> = dyn Fn(&Path) -> io::Result<u64> + 'a;
+
+#[cfg(unix)]
+pub fn os_device(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|m| m.dev())
+}
+
+/// Run every check on one candidate against the real filesystem.
+pub fn check(path: &str) -> Checked {
+    check_with(path, &os_device)
+}
+
+/// [`check`] with the device lookup supplied, so tests can pretend a folder
+/// is another volume.
+pub fn check_with(path: &str, device_of: &DeviceOf<'_>) -> Checked {
+    match check_links(path, device_of) {
+        Ok(via) => Checked::Clear { via },
+        Err(kept) => Checked::Keep(kept),
+    }
+}
+
+/// Walk every component of `path` (the path itself and each folder above it).
+/// A symlink whose real location is on another device than the folder holding
+/// the link keeps the path. A path with no links is never kept for this
+/// reason, even when it sits on an external volume: the user scanned it
+/// directly. Anything unreadable keeps the path too (fail closed).
+// `Kept` is the whole answer and is returned at most once per path: boxing it
+// would only add noise.
+#[allow(clippy::result_large_err)]
+fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept> {
+    let unresolvable = |detail: String| Kept::new(path, KeepReason::Unresolvable, detail);
+
+    let mut walked = if Path::new(path).is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| unresolvable(format!("cannot read the working directory: {e}")))?
+    };
+    let mut outermost_link: Option<PathBuf> = None;
+
+    for component in Path::new(path).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                // The OS resolves `..` on the real folder, not on the link.
+                // Every link before this point has been checked already.
+                let real = std::fs::canonicalize(&walked).map_err(|e| {
+                    unresolvable(format!("cannot resolve {}: {e}", walked.display()))
+                })?;
+                walked = real.parent().map(Path::to_path_buf).unwrap_or(real);
+                continue;
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                walked.push(component);
+            }
+        }
+
+        let meta = std::fs::symlink_metadata(&walked)
+            .map_err(|e| unresolvable(format!("cannot read {}: {e}", walked.display())))?;
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let link_real = std::fs::canonicalize(&walked).map_err(|e| {
+            let mut kept =
+                unresolvable(format!("link {} cannot be resolved: {e}", walked.display()));
+            kept.link = Some(walked.display().to_string());
+            kept
+        })?;
+        let holder = walked.parent().unwrap_or(&walked);
+        let (holder_dev, real_dev) = match (device_of(holder), device_of(&link_real)) {
+            (Ok(h), Ok(r)) => (h, r),
+            (Err(e), _) | (_, Err(e)) => {
+                let mut kept = unresolvable(format!(
+                    "cannot read the volume of link {}: {e}",
+                    walked.display()
+                ));
+                kept.link = Some(walked.display().to_string());
+                kept.real_path = Some(link_real.display().to_string());
+                return Err(kept);
+            }
+        };
+        if holder_dev != real_dev {
+            let real_path = std::fs::canonicalize(path)
+                .unwrap_or_else(|_| link_real.clone())
+                .display()
+                .to_string();
+            let volume = volume_root(&link_real, device_of).display().to_string();
+            let mut kept = Kept::new(
+                path,
+                KeepReason::LinkToOtherVolume,
+                format!(
+                    "{} is a link to another volume ({volume}); deleting would remove files there",
+                    walked.display()
+                ),
+            );
+            kept.link = Some(walked.display().to_string());
+            kept.real_path = Some(real_path);
+            kept.volume = Some(volume);
+            return Err(kept);
+        }
+        outermost_link.get_or_insert_with(|| walked.clone());
+    }
+
+    match outermost_link {
+        None => Ok(None),
+        Some(link) => {
+            let real_path = std::fs::canonicalize(path)
+                .map_err(|e| unresolvable(format!("cannot resolve {path}: {e}")))?;
+            Ok(Some(Via {
+                link: link.display().to_string(),
+                real_path: real_path.display().to_string(),
+            }))
+        }
+    }
+}
+
+/// The topmost folder on the same device as `real`: its mount point, or close
+/// enough to tell the user which volume it is.
+fn volume_root(real: &Path, device_of: &DeviceOf<'_>) -> PathBuf {
+    let Ok(dev) = device_of(real) else {
+        return real.to_path_buf();
+    };
+    let mut top = real;
+    while let Some(parent) = top.parent() {
+        match device_of(parent) {
+            Ok(d) if d == dev => top = parent,
+            _ => break,
+        }
+    }
+    top.to_path_buf()
+}
+
+/// What a candidate looked like when it was listed, to compare with what it
+/// looks like right before the delete.
+pub fn recheck(path: &str, listed_link: Option<&str>, listed_real: Option<&str>) -> Option<Kept> {
+    recheck_with(path, listed_link, listed_real, &os_device)
+}
+
+pub fn recheck_with(
+    path: &str,
+    listed_link: Option<&str>,
+    listed_real: Option<&str>,
+    device_of: &DeviceOf<'_>,
+) -> Option<Kept> {
+    match check_with(path, device_of) {
+        Checked::Keep(kept) => Some(kept),
+        Checked::Clear { via } => {
+            let now_link = via.as_ref().map(|v| v.link.as_str());
+            let now_real = via.as_ref().map(|v| v.real_path.as_str());
+            if now_link == listed_link && now_real == listed_real {
+                return None;
+            }
+            let mut kept = Kept::new(
+                path,
+                KeepReason::ChangedSinceListing,
+                match now_link {
+                    Some(link) => format!(
+                        "was listed {}, now goes through link {link}",
+                        match listed_link {
+                            Some(l) => format!("through link {l}"),
+                            None => "with no link".to_string(),
+                        }
+                    ),
+                    None => format!(
+                        "was listed through link {}, now has no link",
+                        listed_link.unwrap_or("?")
+                    ),
+                },
+            );
+            kept.link = via.as_ref().map(|v| v.link.clone());
+            kept.real_path = via.map(|v| v.real_path);
+            Some(kept)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A temp tree with two sibling folders: `home/` (the "main" volume) and
+    /// `vol2/` (a pretend second volume). Device numbers are faked: anything
+    /// under `vol2` is device 2, everything else device 1.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            std::fs::create_dir_all(root.join("home")).unwrap();
+            std::fs::create_dir_all(root.join("vol2/archive/proj/node_modules")).unwrap();
+            Tree { _tmp: tmp, root }
+        }
+
+        fn p(&self, rel: &str) -> PathBuf {
+            self.root.join(rel)
+        }
+
+        fn s(&self, rel: &str) -> String {
+            self.p(rel).display().to_string()
+        }
+
+        fn device_of(&self) -> impl Fn(&Path) -> io::Result<u64> + '_ {
+            move |p: &Path| {
+                std::fs::metadata(p)?;
+                Ok(if p.starts_with(self.p("vol2")) { 2 } else { 1 })
+            }
+        }
+    }
+
+    #[test]
+    fn link_at_the_path_itself_to_another_volume_is_kept() {
+        let t = Tree::new();
+        symlink(
+            t.p("vol2/archive/proj/node_modules"),
+            t.p("home/node_modules"),
+        )
+        .unwrap();
+        let dev = t.device_of();
+        let path = t.s("home/node_modules");
+        let Checked::Keep(kept) = check_with(&path, &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::LinkToOtherVolume);
+        assert_eq!(kept.link.as_deref(), Some(path.as_str()));
+        assert_eq!(kept.real_path, Some(t.s("vol2/archive/proj/node_modules")));
+        assert_eq!(kept.volume, Some(t.s("vol2")));
+    }
+
+    #[test]
+    fn link_in_a_folder_above_to_another_volume_is_kept() {
+        let t = Tree::new();
+        symlink(t.p("vol2/archive"), t.p("home/archive")).unwrap();
+        let dev = t.device_of();
+        let Checked::Keep(kept) = check_with(&t.s("home/archive/proj/node_modules"), &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::LinkToOtherVolume);
+        assert_eq!(kept.link, Some(t.s("home/archive")));
+        assert_eq!(kept.real_path, Some(t.s("vol2/archive/proj/node_modules")));
+    }
+
+    #[test]
+    fn same_volume_link_is_clear_and_reports_the_real_path() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/proj/node_modules")).unwrap();
+        symlink(t.p("home/real"), t.p("home/alias")).unwrap();
+        let dev = t.device_of();
+        let Checked::Clear { via: Some(via) } =
+            check_with(&t.s("home/alias/proj/node_modules"), &dev)
+        else {
+            panic!("expected clear with a link");
+        };
+        assert_eq!(via.link, t.s("home/alias"));
+        assert_eq!(via.real_path, t.s("home/real/proj/node_modules"));
+    }
+
+    #[test]
+    fn dangling_link_is_kept_as_unresolvable() {
+        let t = Tree::new();
+        symlink(t.p("home/nowhere"), t.p("home/node_modules")).unwrap();
+        let dev = t.device_of();
+        let Checked::Keep(kept) = check_with(&t.s("home/node_modules"), &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+        assert_eq!(kept.link, Some(t.s("home/node_modules")));
+    }
+
+    #[test]
+    fn missing_path_is_kept_as_unresolvable() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        let Checked::Keep(kept) = check_with(&t.s("home/gone/node_modules"), &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+    }
+
+    #[test]
+    fn device_lookup_failure_is_kept_as_unresolvable() {
+        let t = Tree::new();
+        symlink(t.p("home"), t.p("alias")).unwrap();
+        let broken = |_: &Path| -> io::Result<u64> { Err(io::Error::other("no device")) };
+        let Checked::Keep(kept) = check_with(&t.s("alias"), &broken) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+    }
+
+    #[test]
+    fn direct_path_on_another_volume_without_a_link_is_clear() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        assert_eq!(
+            check_with(&t.s("vol2/archive/proj/node_modules"), &dev),
+            Checked::Clear { via: None }
+        );
+    }
+
+    #[test]
+    fn link_inside_a_same_volume_link_is_judged_against_its_own_folder() {
+        // home/a -> home/b (same volume), home/b/c -> vol2 (other volume).
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/b")).unwrap();
+        symlink(t.p("home/b"), t.p("home/a")).unwrap();
+        symlink(t.p("vol2/archive"), t.p("home/b/c")).unwrap();
+        let dev = t.device_of();
+        let Checked::Keep(kept) = check_with(&t.s("home/a/c/proj/node_modules"), &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::LinkToOtherVolume);
+        assert_eq!(kept.link, Some(t.s("home/a/c")));
+    }
+
+    #[test]
+    fn parent_dir_components_are_resolved_on_the_real_folder() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/x/node_modules")).unwrap();
+        let dev = t.device_of();
+        let path = format!("{}/home/x/../x/node_modules", t.root.display());
+        assert_eq!(check_with(&path, &dev), Checked::Clear { via: None });
+    }
+
+    #[test]
+    fn recheck_passes_when_nothing_changed() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/node_modules")).unwrap();
+        symlink(t.p("home/real"), t.p("home/alias")).unwrap();
+        let dev = t.device_of();
+        let path = t.s("home/alias/node_modules");
+        let link = t.s("home/alias");
+        let real = t.s("home/real/node_modules");
+        assert_eq!(recheck_with(&path, Some(&link), Some(&real), &dev), None);
+        let plain = t.s("home/real/node_modules");
+        assert_eq!(recheck_with(&plain, None, None, &dev), None);
+    }
+
+    #[test]
+    fn recheck_reports_a_plain_folder_swapped_for_a_link_to_another_volume() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules")).unwrap();
+        let dev = t.device_of();
+        let path = t.s("home/proj/node_modules");
+        assert_eq!(recheck_with(&path, None, None, &dev), None);
+
+        std::fs::remove_dir_all(t.p("home/proj/node_modules")).unwrap();
+        symlink(t.p("vol2/archive/proj/node_modules"), &path).unwrap();
+        let kept = recheck_with(&path, None, None, &dev).expect("kept after the swap");
+        assert_eq!(kept.reason, KeepReason::LinkToOtherVolume);
+    }
+
+    #[test]
+    fn recheck_reports_a_same_volume_link_that_now_points_elsewhere() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/one/node_modules")).unwrap();
+        std::fs::create_dir_all(t.p("home/two/node_modules")).unwrap();
+        symlink(t.p("home/one"), t.p("home/alias")).unwrap();
+        let dev = t.device_of();
+        let path = t.s("home/alias/node_modules");
+        let link = t.s("home/alias");
+        let listed_real = t.s("home/one/node_modules");
+        assert_eq!(
+            recheck_with(&path, Some(&link), Some(&listed_real), &dev),
+            None
+        );
+
+        std::fs::remove_file(t.p("home/alias")).unwrap();
+        symlink(t.p("home/two"), t.p("home/alias")).unwrap();
+        let kept = recheck_with(&path, Some(&link), Some(&listed_real), &dev)
+            .expect("kept after the retarget");
+        assert_eq!(kept.reason, KeepReason::ChangedSinceListing);
+        assert_eq!(kept.real_path, Some(t.s("home/two/node_modules")));
+    }
+
+    #[test]
+    fn recheck_reports_a_link_that_appeared_on_the_same_volume() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/node_modules")).unwrap();
+        symlink(t.p("home/real"), t.p("home/alias")).unwrap();
+        let dev = t.device_of();
+        let kept = recheck_with(&t.s("home/alias/node_modules"), None, None, &dev)
+            .expect("a link that was not there at listing time");
+        assert_eq!(kept.reason, KeepReason::ChangedSinceListing);
+    }
+
+    #[test]
+    fn reasons_have_stable_machine_names() {
+        let names: Vec<&str> = KeepReason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "link_to_other_volume",
+                "unresolvable",
+                "changed_since_listing"
+            ]
+        );
+        for r in KeepReason::ALL {
+            assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
+        }
+    }
+}
