@@ -161,6 +161,24 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 - TUI name truncation keeps a name that fits its column exactly.
 
 ### Added
+- `disky cleanup` now respects `.diskyignore` (it never called the loader
+  before, so a folder you listed there could still be deleted). Patterns are
+  read from the scan root and every folder up to `$HOME`, plus
+  `$HOME/.diskyignore` even for a scan outside HOME. A pattern is a part of a
+  folder name, as before; a line with a `/` (`~/Library/Caches/Foo`, or an
+  absolute path) names one folder, with `~` meaning HOME. A candidate that
+  matches, is inside a match, or holds a match is kept, because deleting the
+  parent would delete the excluded child. Dry run, `--apply` and
+  `--apply --reversible` all honour it, at listing and again right before each
+  delete (the ignore files are read again then, so one added in between holds).
+- `disky cleanup --exclude <pattern>` (repeatable) adds patterns for one run.
+- New kept reason `excluded`, with `pattern` and `source` (the file, or
+  `--exclude`) fields and a `detail` sentence saying which pattern matched.
+- An ignore file that exists but cannot be read, or a line that cannot be
+  honoured (a glob `*`/`?`, a `!` negation, a relative path with `/`), stops
+  `cleanup` with an error before anything is listed or deleted: exit 3 for an
+  unreadable file, exit 2 for an unsupported line. The old loader dropped such
+  lines silently, which here would have deleted what you meant to keep.
 - `disky cleanup` reports what it left alone in a separate `kept` list (JSON
   envelope, `--format ndjson` lines after the candidates, and a KEPT section in
   the table). Each entry has a machine-readable `reason`

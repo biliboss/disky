@@ -63,6 +63,20 @@ Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
 counts candidates only. A folder scanned directly on an external volume, with
 no link, is still cleaned. New reasons to keep a path go in `keep::check`.
 
+**Exclusions** (`excluded`, `src/ignore.rs` `Exclusions` + `keep::check_excluded`):
+`cleanup` reads the `.diskyignore` files of the scan root and every folder up
+to `$HOME`, plus `$HOME/.diskyignore` even when the scan root is outside HOME,
+and the repeatable `--exclude <pattern>` flag (one run, same syntax). A
+candidate that matches, is **inside** a match, or **contains** a match is kept
+(deleting the parent would delete the excluded child). Both the path as given
+and the real path (same-volume links) are checked. Listing finds folders
+inside a candidate from the snapshot; before each delete cleanup reads the
+ignore files again and walks the candidate's folders on disk. A kept entry has
+`pattern` and `source` (the file, or `--exclude`) and a `detail` sentence.
+Fail closed: an ignore file that exists but cannot be read (exit 3), or a line
+that is a glob, a negation or a relative path with `/` (exit 2), stops the run
+before anything is listed or deleted. `guard` does not read exclusions yet.
+
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
 **79 s → < 1 s on a 1.77 M-row snapshot.** Integration test
@@ -138,7 +152,7 @@ Module `src/ignore.rs` (170 LOC, std-only) provides:
   `#` comments, blank lines skipped, no globs in v1).
 - `should_skip(basename, patterns)` — substring match.
 
-Module ships standalone in v0.11.0. Wiring into the live `src/scan.rs`
+`cleanup` is the first caller: it uses the strict reader described under Cleanup → Exclusions, not this lenient loader. The scan skip-list is still unwired. The lenient loader above ships standalone in v0.11.0. Wiring into the live `src/scan.rs`
 skip-list is a v0.11.1 deliverable (~10-line edit). 5 unit tests cover
 empty dir, single file, comments, ancestor chain, malformed lines.
 
