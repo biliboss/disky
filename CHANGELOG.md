@@ -199,6 +199,35 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   parent would delete the excluded child. Dry run, `--apply` and
   `--apply --reversible` all honour it, at listing and again right before each
   delete (the ignore files are read again then, so one added in between holds).
+- `disky cleanup` also reads the `.diskyignore` of every folder BETWEEN the
+  scan root and a candidate. With `work/proj/.diskyignore` saying
+  `node_modules`, a scan of `work` keeps the `node_modules` under `work/proj`
+  and still lists the ones elsewhere. The file is read from the candidate's own
+  folder up (the path as listed and its real path), when listing and again
+  right before each delete. If such a file cannot be read, or has a line that
+  cannot be honoured, the candidates under it are kept (with a detail naming
+  the file) and the run goes on; a broken file at the scan root or in HOME
+  still stops the run. A file's rules look at the folders BELOW the folder that
+  holds it, never at that folder's own name or the ones above it. That is the
+  same for the scan root and the folders above it up to HOME. Two exceptions:
+  `$HOME/.diskyignore` looks at the whole path of a scan outside HOME, and
+  `--exclude` has no folder, so it looks at the whole path. A `.diskyignore`
+  inside a candidate is not read (it goes with the candidate).
+- Patterns match without case, on every platform: `Cache` keeps `cache`, and
+  `~/Work/Proj` keeps `~/work/proj`. A macOS volume is case-insensitive by
+  default, and keeping too much is the safe side. Not done: Unicode
+  normalisation (an `é` typed as one character does not match `e` plus a
+  combining accent), because it needs a new dependency; use a plain ASCII part
+  of the name.
+- Every candidate is compared with its canonical path (links resolved), always,
+  not only when a link was reported, and on macOS with its other name on the
+  data volume (`/System/Volumes/Data/Users/x` is `/Users/x`). So an
+  `--exclude` written with the real folder holds for a path reached through
+  `/tmp`, `/var` or a link.
+- Name patterns look at folders only: a name that happens to match a FILE
+  inside a candidate does not keep it. A path pattern may name a file
+  (`~/work/proj/node_modules/pkg/secrets.env`) and then keeps the folder that
+  holds it.
 - `disky cleanup --exclude <pattern>` (repeatable) adds patterns for one run.
 - New kept reason `excluded`, with `pattern` and `source` (the file, or
   `--exclude`) fields and a `detail` sentence saying which pattern matched.
