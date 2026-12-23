@@ -54,7 +54,9 @@ JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHi
 when listed and `keep::recheck` right before each delete/move. A symlink on
 the way (the path itself or any folder above it) whose real location is on
 another device than the folder holding the link keeps the path
-(`link_to_other_volume`); anything unreadable is kept too (`unresolvable`);
+(`link_to_other_volume`); a candidate that is itself a link is kept
+(`path_is_link`: deleting it frees nothing); anything unreadable is kept too
+(`unresolvable`); macOS `/tmp`, `/var`, `/etc` pass;
 a path that changed after listing is skipped (`changed_since_listing`).
 Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
 `volume`; they are not in `records`, `summary` or `total_bytes`, and `--limit`

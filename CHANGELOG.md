@@ -141,6 +141,13 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   directly, with no link on the way, is still cleaned.
 - A candidate that cannot be read or resolved (missing, dangling link, link
   loop, permission denied) is kept, not deleted.
+- A candidate that is itself a symlink on the same volume is kept
+  (`path_is_link`): deleting it only removes the link, so the reported bytes
+  would not be freed. A link in a folder above the candidate is still fine.
+- macOS: `/tmp`, `/var` and `/etc` are links into `/private` on another
+  volume; those three exact links (and only when they resolve to
+  `/private/<same name>`) are let through, so paths under `/var/folders/…` are
+  still cleaned.
 - The check runs again right before each delete or move. A path that changed
   since it was listed (a folder swapped for a link, a link pointed somewhere
   else) is skipped and reported.
@@ -157,7 +164,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 - `disky cleanup` reports what it left alone in a separate `kept` list (JSON
   envelope, `--format ndjson` lines after the candidates, and a KEPT section in
   the table). Each entry has a machine-readable `reason`
-  (`link_to_other_volume`, `unresolvable`, `changed_since_listing`), a
+  (`link_to_other_volume`, `path_is_link`, `unresolvable`,
+  `changed_since_listing`), a
   `detail` sentence, and, when they apply, the `link`, the `real_path` and the
   `volume` (mount point). Kept paths are not in `records`, `summary` or
   `total_bytes`. Fields were only added; none were removed or renamed.
