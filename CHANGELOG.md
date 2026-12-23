@@ -130,6 +130,21 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ## [Unreleased]
 
 ### Fixed
+- `disky cleanup` no longer deletes or moves a folder that a symlink leads to
+  on another volume. With `~/archive` a link to an external drive,
+  `disky scan ~/archive/proj` followed by `disky cleanup --apply` used to
+  remove the real folder on the drive and say nothing. Now every candidate is
+  checked component by component (the path itself and every folder above it):
+  a symlink whose real location is on another device than the folder holding
+  the link keeps the path. This holds for the dry run, `--apply` and
+  `--apply --reversible`. A folder on an external volume that you scan
+  directly, with no link on the way, is still cleaned.
+- A candidate that cannot be read or resolved (missing, dangling link, link
+  loop, permission denied) is kept, not deleted.
+- The check runs again right before each delete or move. A path that changed
+  since it was listed (a folder swapped for a link, a link pointed somewhere
+  else) is skipped and reported.
+- `--limit` counts candidates only: a kept path never hides a valid one.
 - Read commands (`top`, `dirs`, `ext`, `stats`, `query`, `find`, `cleanup`,
   `predict`, `tui`, …) open snapshots read-only. A snapshot the current user
   cannot write, such as one created by `sudo disky scan /`, no longer fails
@@ -139,6 +154,16 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 - TUI name truncation keeps a name that fits its column exactly.
 
 ### Added
+- `disky cleanup` reports what it left alone in a separate `kept` list (JSON
+  envelope, `--format ndjson` lines after the candidates, and a KEPT section in
+  the table). Each entry has a machine-readable `reason`
+  (`link_to_other_volume`, `unresolvable`, `changed_since_listing`), a
+  `detail` sentence, and, when they apply, the `link`, the `real_path` and the
+  `volume` (mount point). Kept paths are not in `records`, `summary` or
+  `total_bytes`. Fields were only added; none were removed or renamed.
+- A candidate that goes through a symlink staying on the same volume is still
+  cleaned; its record now carries `link` and `real_path` so the real target is
+  visible. `disky schema` describes the new fields and lists `kept_reasons`.
 - `disky free [PATH]` — live `statvfs` probe of the volume holding `PATH`
   (default `$HOME`). Emits `{path, total_bytes, free_bytes, used_bytes,
   used_pct}` under `kind="volume"`. No snapshot and no scan required, so a

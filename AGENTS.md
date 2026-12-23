@@ -48,7 +48,18 @@ disky cleanup --target node_modules,target --apply            # rm -rf
 disky cleanup --target node_modules,target --apply --reversible  # → ~/.Trash
 ```
 
-JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], summary:[CategorySummary], total_bytes:N}`.
+JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], kept:[Kept], summary:[CategorySummary], total_bytes:N}`.
+
+**Kept paths** (`src/keep.rs`): every candidate goes through `keep::check`
+when listed and `keep::recheck` right before each delete/move. A symlink on
+the way (the path itself or any folder above it) whose real location is on
+another device than the folder holding the link keeps the path
+(`link_to_other_volume`); anything unreadable is kept too (`unresolvable`);
+a path that changed after listing is skipped (`changed_since_listing`).
+Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
+`volume`; they are not in `records`, `summary` or `total_bytes`, and `--limit`
+counts candidates only. A folder scanned directly on an external volume, with
+no link, is still cleaned. New reasons to keep a path go in `keep::check`.
 
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
