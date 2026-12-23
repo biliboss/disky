@@ -215,18 +215,25 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             } else {
                 target
             };
-            let hits = cleanup::scan(&conn, &targets, limit)?;
+            let listing = cleanup::list(&conn, &targets, limit)?;
+            let mut hits = listing.hits;
+            let mut kept = listing.kept;
             let removed = if apply {
                 let mode = if reversible {
                     cleanup::ApplyMode::Trash
                 } else {
                     cleanup::ApplyMode::Delete
                 };
-                Some(cleanup::apply(&hits, mode)?)
+                let applied = cleanup::apply(&hits, mode)?;
+                // A path skipped at delete time is reported as kept, not as a
+                // candidate: it must not count in the totals.
+                hits.retain(|h| !applied.kept.iter().any(|k| k.path == h.path));
+                kept.extend(applied.kept);
+                Some(applied.handled)
             } else {
                 None
             };
-            render::cleanup(&hits, removed.as_deref(), format)?;
+            render::cleanup(&hits, &kept, removed.as_deref(), format)?;
         }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;

@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cleanup::CleanupHit;
+use crate::keep::Kept;
 use crate::query::{DiffRow, DirRow, ExtRow, FileRow, Stats, SCHEMA_VERSION};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +306,12 @@ pub fn diff(rows: &[DiffRow], format: Format) -> Result<()> {
     Ok(())
 }
 
-pub fn cleanup(hits: &[CleanupHit], applied: Option<&[String]>, format: Format) -> Result<()> {
+pub fn cleanup(
+    hits: &[CleanupHit],
+    kept: &[Kept],
+    applied: Option<&[String]>,
+    format: Format,
+) -> Result<()> {
     let summary = crate::cleanup::summarise(hits);
     let total_bytes: u64 = summary.iter().map(|s| s.bytes).sum();
 
@@ -316,12 +322,18 @@ pub fn cleanup(hits: &[CleanupHit], applied: Option<&[String]>, format: Format) 
             "applied": applied.is_some(),
             "removed": applied.unwrap_or(&[]),
             "records": hits,
+            "kept": kept,
             "summary": summary,
             "total_bytes": total_bytes,
         });
         if matches!(format, Format::Ndjson) {
+            // Candidates first, then kept paths; a kept line is told apart by
+            // its `reason` field.
             for h in hits {
                 println!("{}", serde_json::to_string(h)?);
+            }
+            for k in kept {
+                println!("{}", serde_json::to_string(k)?);
             }
         } else {
             println!("{}", serde_json::to_string(&payload)?);
@@ -338,6 +350,30 @@ pub fn cleanup(hits: &[CleanupHit], applied: Option<&[String]>, format: Format) 
             h.files,
             h.path,
         );
+        if let (Some(link), Some(real)) = (&h.link, &h.real_path) {
+            println!("{:<14} via link {} -> {}", "", link, real);
+        }
+    }
+    if !kept.is_empty() {
+        println!();
+        println!(
+            "KEPT — {} path(s) left alone, not counted below:",
+            kept.len()
+        );
+        println!("{}", "-".repeat(80));
+        for k in kept {
+            println!("{}  {}", k.reason.as_str(), k.path);
+            println!("    {}", k.detail);
+            if let Some(link) = &k.link {
+                println!("    link:      {link}");
+            }
+            if let Some(real) = &k.real_path {
+                println!("    real path: {real}");
+            }
+            if let Some(volume) = &k.volume {
+                println!("    volume:    {volume}");
+            }
+        }
     }
     if !summary.is_empty() {
         println!();

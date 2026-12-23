@@ -1,6 +1,7 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
+use crate::keep::{self, Checked, Kept};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
@@ -65,6 +66,12 @@ pub struct CleanupHit {
     pub path: String,
     pub bytes: u64,
     pub files: u64,
+    /// Set when the path goes through a symlink that stays on the same
+    /// volume: the outermost such link. The delete lands on `real_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub real_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +128,8 @@ mod tests {
             path: format!("/tmp/{}-{}", category, bytes),
             bytes,
             files,
+            link: None,
+            real_path: None,
         }
     }
 
@@ -205,6 +214,125 @@ mod tests {
         ));
     }
 
+    /// Apply-time check: what is on disk right before the delete decides, not
+    /// what was true when the path was listed.
+    #[cfg(unix)]
+    mod apply_checks {
+        use super::*;
+        use crate::keep::KeepReason;
+        use std::fs;
+        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::path::Path;
+
+        fn plain_hit(path: &Path) -> CleanupHit {
+            CleanupHit {
+                path: path.display().to_string(),
+                ..hit("node_modules", 4096, 1)
+            }
+        }
+
+        fn temp_root() -> (tempfile::TempDir, std::path::PathBuf) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            (tmp, root)
+        }
+
+        #[test]
+        fn unchanged_path_is_deleted() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            fs::write(root.join("proj/node_modules/a.js"), b"x").unwrap();
+            let hits = [plain_hit(&root.join("proj/node_modules"))];
+            let applied = apply(&hits, ApplyMode::Delete).unwrap();
+            assert_eq!(applied.handled.len(), 1);
+            assert!(applied.kept.is_empty());
+            assert!(!root.join("proj/node_modules").exists());
+        }
+
+        #[test]
+        fn same_volume_link_retargeted_after_listing_is_skipped_and_reported() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            fs::create_dir_all(root.join("two/node_modules")).unwrap();
+            fs::write(root.join("one/node_modules/a.js"), b"x").unwrap();
+            fs::write(root.join("two/node_modules/b.js"), b"y").unwrap();
+            symlink(root.join("one"), root.join("alias")).unwrap();
+
+            let listed =
+                match crate::keep::check(&root.join("alias/node_modules").display().to_string()) {
+                    Checked::Clear { via: Some(via) } => via,
+                    other => panic!("expected a same-volume link, got {other:?}"),
+                };
+            let hit = CleanupHit {
+                link: Some(listed.link),
+                real_path: Some(listed.real_path),
+                ..plain_hit(&root.join("alias/node_modules"))
+            };
+
+            // The swap between listing and delete.
+            fs::remove_file(root.join("alias")).unwrap();
+            symlink(root.join("two"), root.join("alias")).unwrap();
+
+            let applied = apply(&[hit], ApplyMode::Delete).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept.len(), 1);
+            assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
+            assert!(root.join("one/node_modules/a.js").exists());
+            assert!(root.join("two/node_modules/b.js").exists());
+        }
+
+        #[test]
+        fn trash_mode_also_skips_a_swapped_path_without_touching_the_trash() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            symlink(root.join("one"), root.join("alias")).unwrap();
+            // Listed as a plain path, now behind a link: changed.
+            let hit = plain_hit(&root.join("alias/node_modules"));
+            let applied = apply(&[hit], ApplyMode::Trash).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
+            assert!(root.join("one/node_modules").exists());
+        }
+
+        /// A plain folder swapped for a link to another volume between listing
+        /// and delete (Linux: /dev/shm is a second device).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn plain_folder_swapped_for_a_link_to_another_volume_is_skipped() {
+            let (_tmp, root) = temp_root();
+            let shm = Path::new("/dev/shm");
+            let Some(vol2) = shm
+                .is_dir()
+                .then(|| tempfile::tempdir_in(shm).ok())
+                .flatten()
+            else {
+                eprintln!("SKIP: /dev/shm is not available");
+                return;
+            };
+            if fs::metadata(vol2.path()).unwrap().dev() == fs::metadata(&root).unwrap().dev() {
+                eprintln!("SKIP: /dev/shm and the temp dir are on the same device");
+                return;
+            }
+            fs::write(vol2.path().join("precious.txt"), b"keep me").unwrap();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            let hit = plain_hit(&root.join("proj/node_modules"));
+
+            fs::remove_dir_all(root.join("proj/node_modules")).unwrap();
+            symlink(vol2.path(), root.join("proj/node_modules")).unwrap();
+
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let applied = apply(std::slice::from_ref(&hit), mode).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(
+                    applied.kept[0].reason,
+                    KeepReason::LinkToOtherVolume,
+                    "{mode:?}"
+                );
+                assert!(vol2.path().join("precious.txt").exists(), "{mode:?}");
+            }
+        }
+    }
+
     #[test]
     fn is_protected_passes_real_dev_dirs() {
         // These are the common-case targets we DO want to clean.
@@ -216,7 +344,52 @@ mod tests {
     }
 }
 
+/// Candidates and kept paths for one cleanup listing.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    /// Paths cleanup would delete or move, biggest first, at most `limit`.
+    pub hits: Vec<CleanupHit>,
+    /// Paths skipped by [`keep::check`]. They do not count against `limit`.
+    pub kept: Vec<Kept>,
+}
+
+/// Matches in the snapshot, biggest first, cut at `limit`. Reads only the
+/// snapshot: it does not look at the filesystem, so it says nothing about
+/// whether a path is safe to delete. `disky cleanup` uses [`list`].
 pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<CleanupHit>> {
+    let mut out = find_all(conn, targets)?;
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Snapshot matches, biggest first, each run through [`keep::check`]. Kept
+/// paths go to `kept`; `limit` counts candidates only, so a kept path never
+/// hides a valid one. The walk stops once `limit` candidates are found, so
+/// `kept` holds the kept paths bigger than the smallest candidate listed.
+pub fn list(conn: &Connection, targets: &[String], limit: usize) -> Result<Listing> {
+    let mut listing = Listing {
+        hits: Vec::new(),
+        kept: Vec::new(),
+    };
+    for mut hit in find_all(conn, targets)? {
+        if listing.hits.len() >= limit {
+            break;
+        }
+        match keep::check(&hit.path) {
+            Checked::Clear { via } => {
+                if let Some(via) = via {
+                    hit.link = Some(via.link);
+                    hit.real_path = Some(via.real_path);
+                }
+                listing.hits.push(hit);
+            }
+            Checked::Keep(kept) => listing.kept.push(kept),
+        }
+    }
+    Ok(listing)
+}
+
+fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
     let pairs = basenames_for(targets);
     if pairs.is_empty() {
         return Ok(vec![]);
@@ -341,13 +514,14 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
             path,
             bytes: bytes as u64,
             files: files as u64,
+            link: None,
+            real_path: None,
         });
     }
     drop(grouped);
     let _ = conn.execute_batch("DROP TABLE IF EXISTS _cleanup_targets;");
 
     out.sort_by_key(|h| std::cmp::Reverse(h.bytes));
-    out.truncate(limit);
     Ok(out)
 }
 
@@ -360,18 +534,34 @@ pub enum ApplyMode {
     Trash,
 }
 
-/// Remove or trash the listed paths. Returns paths that were actually handled.
-pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Vec<String>> {
-    let mut handled = Vec::new();
+/// What `apply` did.
+#[derive(Debug, Clone, Default)]
+pub struct Applied {
+    /// Paths actually deleted or moved.
+    pub handled: Vec<String>,
+    /// Listed paths that failed [`keep::recheck`] right before the delete and
+    /// were left alone.
+    pub kept: Vec<Kept>,
+}
+
+/// Remove or trash the listed paths. Each path is checked again immediately
+/// before it is touched: the tree may have changed since it was listed. A path
+/// that fails the check is skipped and returned in [`Applied::kept`].
+pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Applied> {
+    let mut applied = Applied::default();
     for h in hits {
+        if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+            applied.kept.push(kept);
+            continue;
+        }
         match mode {
             ApplyMode::Delete => match std::fs::remove_dir_all(&h.path) {
-                Ok(()) => handled.push(h.path.clone()),
+                Ok(()) => applied.handled.push(h.path.clone()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             },
             ApplyMode::Trash => match move_to_trash(&h.path) {
-                Ok(_) => handled.push(h.path.clone()),
+                Ok(_) => applied.handled.push(h.path.clone()),
                 Err(_) => {
                     if !std::path::Path::new(&h.path).exists() {
                         continue;
@@ -382,7 +572,7 @@ pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Vec<String>> {
             },
         }
     }
-    Ok(handled)
+    Ok(applied)
 }
 
 fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {
