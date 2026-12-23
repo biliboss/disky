@@ -138,10 +138,6 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   it still works on a read-only snapshot.
 - TUI name truncation keeps a name that fits its column exactly.
 
-### Changed
-- `disky guard` reads free space through `volume::probe`, the same `statvfs`
-  reading as `disky free`.
-
 ### Added
 - `disky free [PATH]` — live `statvfs` probe of the volume holding `PATH`
   (default `$HOME`). Emits `{path, total_bytes, free_bytes, used_bytes,
@@ -155,6 +151,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   a full disk.
 
 ### Changed
+- `disky guard` reads free space through `volume::probe`, the same `statvfs`
+  reading as `disky free`.
 - `disky predict` defaults `--free-bytes` to the live `$HOME`-volume free
   space. Previously omitting the flag produced `fill_at: null` with reason
   "provide --free-bytes", which made the command useless by default and
