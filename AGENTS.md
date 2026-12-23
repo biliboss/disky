@@ -57,7 +57,11 @@ another device than the folder holding the link keeps the path
 (`link_to_other_volume`); a candidate that is itself a link is kept
 (`path_is_link`: deleting it frees nothing); anything unreadable is kept too
 (`unresolvable`); macOS `/tmp`, `/var`, `/etc` pass;
-a path that changed after listing is skipped (`changed_since_listing`).
+a path that changed after listing is skipped (`changed_since_listing`);
+a relative path in a snapshot (made by an old `disky scan .`) is kept as
+`relative_path`, never resolved against the working directory. `disky scan`
+now stores its root absolute (`scan::absolute_root`: lexical, links not
+resolved, `..` resolved on the real folder).
 Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
 `volume`; they are not in `records`, `summary` or `total_bytes`, and `--limit`
 counts candidates only. A folder scanned directly on an external volume, with

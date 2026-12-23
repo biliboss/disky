@@ -2500,3 +2500,162 @@ mod cleanup_exclude {
         assert!(v["records"]["Kept"]["source"].is_string());
     }
 }
+
+// --- relative paths in snapshots ----------------------------------------------
+//
+// Before this, `disky scan .` stored `./proj/node_modules`. `cleanup --apply`
+// run later from ANOTHER folder then deleted `other/proj/node_modules`, which
+// was never scanned.
+
+#[cfg(unix)]
+mod relative_paths {
+    use super::*;
+    use std::process::Output;
+
+    struct Two {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Two {
+        /// `scanned/proj/node_modules` and `other/proj/node_modules`.
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            for d in ["scanned", "other", "home"] {
+                let nm = root.join(d).join("proj/node_modules");
+                fs::create_dir_all(&nm).unwrap();
+                fs::write(nm.join("big.js"), vec![0u8; 4096]).unwrap();
+            }
+            Two { _tmp: tmp, root }
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan_from(&self, cwd: &str, arg: &str) {
+            let out = Command::new(disky_bin())
+                .current_dir(self.root.join(cwd))
+                .args(["scan", arg, "--db"])
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        fn cleanup_from(&self, cwd: &str, extra: &[&str]) -> Output {
+            Command::new(disky_bin())
+                .current_dir(self.root.join(cwd))
+                .env("HOME", self.root.join("home"))
+                .args(["cleanup", "--format", "json", "--snapshot"])
+                .arg(self.db())
+                .args(extra)
+                .output()
+                .unwrap()
+        }
+        fn exists(&self, rel: &str) -> bool {
+            self.root.join(rel).exists()
+        }
+    }
+
+    #[test]
+    fn scan_dot_stores_absolute_paths_so_cleanup_from_another_folder_hits_the_scanned_one() {
+        for apply in [&["--apply"][..], &["--apply", "--reversible"][..]] {
+            let t = Two::new();
+            t.scan_from("scanned", ".");
+            let out = t.cleanup_from("other", apply);
+            assert!(out.status.success(), "{out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                v["records"][0]["path"],
+                t.root
+                    .join("scanned/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str(),
+                "{v}"
+            );
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{v}");
+            assert!(
+                !t.exists("scanned/proj/node_modules"),
+                "the scanned one goes"
+            );
+            assert!(t.exists("other/proj/node_modules/big.js"), "never scanned");
+            assert!(t.exists("home/proj/node_modules/big.js"));
+        }
+    }
+
+    #[test]
+    fn scan_with_a_relative_folder_and_dot_dot_stores_the_real_absolute_path() {
+        let t = Two::new();
+        // From `other`, `../scanned/proj` and `proj/../../scanned/proj` both mean
+        // the same folder; neither may be stored relative or with `..`.
+        for arg in ["../scanned/proj", "proj/../../scanned/proj"] {
+            t.scan_from("other", arg);
+            let out = t.cleanup_from("home", &[]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                v["records"][0]["path"],
+                t.root
+                    .join("scanned/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str(),
+                "{arg}: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_stores_the_absolute_root_in_the_snapshot() {
+        let t = Two::new();
+        t.scan_from("scanned", ".");
+        let out = Command::new(disky_bin())
+            .args(["stats", "--format", "json", "--snapshot"])
+            .arg(t.db())
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["record"]["scan_root"],
+            t.root.join("scanned").display().to_string().as_str(),
+            "{v}"
+        );
+    }
+
+    /// An old snapshot, as `disky scan .` 0.12 wrote it: every path relative.
+    #[test]
+    fn a_relative_path_in_an_old_snapshot_is_kept_never_deleted_or_moved() {
+        for (label, mode) in [
+            ("dry-run", &[][..]),
+            ("apply", &["--apply"][..]),
+            ("apply --reversible", &["--apply", "--reversible"][..]),
+        ] {
+            let t = Two::new();
+            t.scan_from("scanned", ".");
+            let conn = duckdb::Connection::open(t.db()).unwrap();
+            let prefix = format!("{}/scanned", t.root.display());
+            conn.execute(
+                "UPDATE files SET path = '.' || substr(path, ?) WHERE starts_with(path, ?)",
+                duckdb::params![prefix.len() as i64 + 1, prefix],
+            )
+            .unwrap();
+            conn.execute("UPDATE scan_meta SET root = '.'", []).unwrap();
+            drop(conn);
+
+            let out = t.cleanup_from("other", mode);
+            assert!(out.status.success(), "{label}: {out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["total_bytes"], 0, "{label}: {v}");
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "relative_path", "{label}: {v}");
+            assert_eq!(k["path"], "./proj/node_modules", "{label}: {v}");
+            assert!(
+                k["detail"].as_str().unwrap().contains("Scan again"),
+                "{label}"
+            );
+            assert!(t.exists("other/proj/node_modules/big.js"), "{label}");
+            assert!(t.exists("scanned/proj/node_modules/big.js"), "{label}");
+            assert!(!t.exists("home/.Trash"), "{label}: nothing moved");
+        }
+    }
+}

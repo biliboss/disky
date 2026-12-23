@@ -210,7 +210,11 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let conn = open_snapshot(&snapshot)?;
             // Read the ignore files first: if one cannot be read, nothing is
             // listed and nothing is deleted.
-            let scan_root = db::read_scan_meta(&conn).map(|m| std::path::PathBuf::from(m.root));
+            // A relative root (an old snapshot) means nothing from here: the
+            // candidates are all kept as `relative_path`, so read only HOME's file.
+            let scan_root = db::read_scan_meta(&conn)
+                .map(|m| std::path::PathBuf::from(m.root))
+                .filter(|root| root.is_absolute());
             let rules = disky::ignore::Exclusions::load(scan_root.as_deref(), &exclude)?;
             let targets: Vec<String> = if target.is_empty() {
                 cleanup::default_target_names()

@@ -38,6 +38,10 @@ pub enum KeepReason {
     /// Between listing and delete the path started going through a different
     /// link, or the same link now leads somewhere else.
     ChangedSinceListing,
+    /// The snapshot holds a relative path (an old scan of `.` or `proj`), which
+    /// names a different folder depending on where cleanup runs. Never touched:
+    /// scan again.
+    RelativePath,
     /// The user asked to leave it alone: the path, a folder above it, or a
     /// folder inside it matches a `.diskyignore` pattern or an `--exclude`
     /// flag. (Deleting a folder that holds an excluded one would delete that
@@ -55,11 +59,12 @@ pub enum KeepReason {
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 7] = [
+    pub const ALL: [KeepReason; 8] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
         KeepReason::ChangedSinceListing,
+        KeepReason::RelativePath,
         KeepReason::Excluded,
         KeepReason::InUse,
         KeepReason::InUseUnknown,
@@ -71,6 +76,7 @@ impl KeepReason {
             KeepReason::PathIsLink => "path_is_link",
             KeepReason::Unresolvable => "unresolvable",
             KeepReason::ChangedSinceListing => "changed_since_listing",
+            KeepReason::RelativePath => "relative_path",
             KeepReason::Excluded => "excluded",
             KeepReason::InUse => "in_use",
             KeepReason::InUseUnknown => "in_use_unknown",
@@ -159,6 +165,15 @@ pub fn check(path: &str) -> Checked {
 /// [`check`] with the device lookup supplied, so tests can pretend a folder
 /// is another volume.
 pub fn check_with(path: &str, device_of: &DeviceOf<'_>) -> Checked {
+    if !Path::new(path).is_absolute() {
+        return Checked::Keep(Kept::new(
+            path,
+            KeepReason::RelativePath,
+            format!(
+                "{path} is a relative path from an old snapshot; cleanup cannot tell which folder it names (it depends on where disky runs). Scan again to get absolute paths"
+            ),
+        ));
+    }
     match check_links(path, device_of) {
         Ok(via) => Checked::Clear { via },
         Err(kept) => Checked::Keep(kept),
@@ -210,12 +225,8 @@ pub fn from_usage(path: &str, usage: Usage) -> Option<Kept> {
 fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept> {
     let unresolvable = |detail: String| Kept::new(path, KeepReason::Unresolvable, detail);
 
-    let mut walked = if Path::new(path).is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| unresolvable(format!("cannot read the working directory: {e}")))?
-    };
+    // `check_with` has already kept every relative path.
+    let mut walked = PathBuf::new();
     let mut outermost_link: Option<PathBuf> = None;
 
     for component in Path::new(path).components() {
@@ -737,6 +748,7 @@ mod tests {
                 "path_is_link",
                 "unresolvable",
                 "changed_since_listing",
+                "relative_path",
                 "excluded",
                 "in_use",
                 "in_use_unknown"
@@ -745,6 +757,33 @@ mod tests {
         for r in KeepReason::ALL {
             assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
         }
+    }
+
+    #[test]
+    fn relative_path_is_kept_whatever_exists_at_that_name_from_here() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        for rel in [
+            "./proj/node_modules",
+            "proj/node_modules",
+            "../proj/node_modules",
+            ".",
+        ] {
+            let Checked::Keep(kept) = check_with(rel, &dev) else {
+                panic!("{rel}: expected keep");
+            };
+            assert_eq!(kept.reason, KeepReason::RelativePath, "{rel}");
+            assert!(kept.detail.contains("Scan again"), "{}", kept.detail);
+            assert_eq!(kept.path, rel);
+        }
+    }
+
+    #[test]
+    fn recheck_keeps_a_relative_path_too() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        let kept = recheck_with("./proj/node_modules", None, None, &dev).unwrap();
+        assert_eq!(kept.reason, KeepReason::RelativePath);
     }
 
     // --- excluded -----------------------------------------------------------

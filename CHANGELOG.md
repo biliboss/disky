@@ -130,6 +130,20 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ## [Unreleased]
 
 ### Fixed
+- **Security:** `disky cleanup --apply` could delete a folder that was never
+  scanned. `disky scan .` stored paths such as `./proj/node_modules`, and a
+  later `disky cleanup --apply` run from ANOTHER folder removed
+  `other/proj/node_modules` instead. Now `disky scan` turns its folder into an
+  absolute path before it walks and stores that, so a snapshot means the same
+  thing wherever you use it. Links in the folder you give are not resolved
+  (the cleanup link checks need the path as you typed it); `.` is dropped, and
+  `..` is resolved the way the operating system does, on the real folder, so
+  no `..` is ever stored. And `cleanup` never deletes or moves a relative path
+  that an old snapshot still holds: it keeps it as `relative_path`, with a
+  detail that says to scan again. Snapshots made by older versions with a
+  relative folder need one new scan. `disky diff` of an old relative snapshot
+  against a new one lists everything as added and removed, because the paths
+  no longer match.
 - `disky cleanup` no longer deletes or moves a folder that a running program
   is using. A `node_modules` with a process working inside it, or a cache
   folder (such as uv's `archive-v0`) with a program running from an
