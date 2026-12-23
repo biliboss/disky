@@ -195,8 +195,12 @@ pub enum Command {
             conflicts_with_all = ["target", "snapshot", "limit", "reversible"]
         )]
         paths_stdin0: bool,
-        /// The folders are the whole cache of this tool, which fills it again
-        /// by itself (no lockfile to look for); every other check still
+        /// The folders are the whole cache of this tool. `bun` and `sccache`:
+        /// only the tool's documented default folder under $HOME is accepted
+        /// (bun: ~/.bun/install/cache; sccache: ~/.cache/sccache or
+        /// ~/Library/Caches/Mozilla.sccache), compared as real paths. `uv` and
+        /// `pnpm` prune their own cache: with them disky only checks and
+        /// measures, and `--apply` is a usage error. Every other check
         /// applies. Needs `--path` or `--paths-stdin0`.
         #[arg(long, value_enum, value_name = "TOOL")]
         tool_cache: Option<ToolCacheArg>,

@@ -33,24 +33,35 @@ fn disky_bin() -> PathBuf {
 struct World {
     _tmp: tempfile::TempDir,
     root: PathBuf,
+    home_name: &'static str,
 }
 
 impl World {
     fn new() -> World {
+        World::with_home_named("home")
+    }
+
+    /// HOME is a folder with this name inside the throwaway folder (`ubuntu`
+    /// contains `bun`: a name in the path must never count as evidence).
+    fn with_home_named(home_name: &'static str) -> World {
         let tmp = tempfile::Builder::new()
             .prefix("disky-starters-")
             .tempdir()
             .unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
-        for d in ["home", "conf", "bin", "tmp"] {
+        for d in [home_name, "conf", "bin", "tmp"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        fs::write(root.join("home/.disky-test-home"), "").unwrap();
-        World { _tmp: tmp, root }
+        fs::write(root.join(home_name).join(".disky-test-home"), "").unwrap();
+        World {
+            _tmp: tmp,
+            root,
+            home_name,
+        }
     }
 
     fn home(&self) -> PathBuf {
-        self.root.join("home")
+        self.root.join(self.home_name)
     }
 
     fn dev(&self) -> PathBuf {
@@ -355,7 +366,7 @@ fn rust_hook_frees_only_idle_targets_with_evidence_and_reports_what_went() {
 }
 
 #[test]
-fn rust_hook_spares_a_target_a_process_has_open_and_says_so() {
+fn rust_hook_keeps_a_target_whose_cargo_lock_is_held_open() {
     let w = World::new();
     w.init_hooks(&["10-rust-targets"]);
     rust_project(&w.dev(), "idle", 1 << 20);
@@ -380,6 +391,12 @@ fn rust_hook_spares_a_target_a_process_has_open_and_says_so() {
     assert_eq!(v["records"][0]["hook"], "10-rust-targets");
     assert_eq!(v["records"][0]["status"], "skipped", "{v}");
     assert!(w.dev().join("idle/target/debug/a.bin").exists());
+    assert!(w.dev().join("idle/target/debug/.cargo-lock").exists());
+
+    // Only the open lock kept it: once nothing holds it, the target goes.
+    w.hook_with_disky("10-rust-targets", true)
+        .assert_freed((1 << 20) + 1);
+    assert!(!w.dev().join("idle/target").exists());
 }
 
 #[test]
@@ -763,7 +780,7 @@ fn uv_hook_skips_while_any_process_uses_anything_in_the_cache() {
 }
 
 #[test]
-fn uv_hook_respects_diskyignore_and_a_cache_that_is_not_uvs() {
+fn uv_hook_respects_diskyignore() {
     if !have("uv", "--version") {
         return;
     }
@@ -777,12 +794,206 @@ fn uv_hook_respects_diskyignore_and_a_cache_that_is_not_uvs() {
         .assert_nothing_freed();
     assert!(orphan.exists(), "an ignored cache is not pruned");
     fs::remove_file(w.home().join(".diskyignore")).unwrap();
+}
 
-    // Without uv's own tag the folder is not known to be uv's.
-    fs::remove_file(cache.join("CACHEDIR.TAG")).unwrap();
-    w.tool_hook("40-uv", true, Some(&disky_bin()))
-        .assert_nothing_freed();
-    assert!(orphan.exists());
+// ──────────────────────────── --tool-cache evidence ─────────────────────────
+
+/// `disky cleanup --path … --tool-cache TOOL [--apply] --format json`.
+fn tool_cache(w: &World, tool: &str, apply: bool, paths: &[&Path]) -> (i32, Value, String) {
+    let mut c = w.disky();
+    c.args(["cleanup", "--tool-cache", tool, "--format", "json"]);
+    if apply {
+        c.arg("--apply");
+    }
+    for p in paths {
+        c.arg("--path").arg(p);
+    }
+    let out = c.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let v = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.code().unwrap(), v, stderr)
+}
+
+fn kept_reasons(v: &Value) -> Vec<(String, String)> {
+    v["kept"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            (
+                k["path"].as_str().unwrap().to_string(),
+                k["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// HOME is `…/ubuntu` (it contains `bun`) with things a name in the path used
+/// to make deletable.
+fn ubuntu_world() -> World {
+    let w = World::with_home_named("ubuntu");
+    let home = w.home();
+    put(&home, "Documents/t.txt", 100_000);
+    put(&home, "Developer/pnpm-notes/a.md", 1000);
+    put(&home, "Developer/sccache-fork/src/lib.rs", 1000);
+    put(&home, "Developer/bun-notes/a.md", 1000);
+    put(&home, ".bun/install/cache/pkg/x.tgz", 1 << 20);
+    put(&home, ".bun/other/keep.txt", 100);
+    put(&home, ".cache/sccache/a/obj.o", 1 << 20);
+    put(&home, ".cache/other/keep.txt", 100);
+    age_tree(&home);
+    w
+}
+
+#[test]
+fn bun_and_sccache_cache_must_be_the_exact_default_folder_not_a_name_in_the_path() {
+    let w = ubuntu_world();
+    let home = w.home();
+    let not_the_cache: Vec<PathBuf> = vec![
+        home.join("Documents"),
+        home.join("Developer/pnpm-notes"),
+        home.join("Developer/sccache-fork"),
+        home.join("Developer/bun-notes"),
+        home.clone(),
+        w.root.clone(),
+        home.join(".bun"),
+        home.join(".bun/install"),
+        home.join(".bun/other"),
+        home.join(".cache"),
+        home.join(".cache/other"),
+        PathBuf::from("/"),
+    ];
+    let refs: Vec<&Path> = not_the_cache.iter().map(|p| p.as_path()).collect();
+    for tool in ["bun", "sccache"] {
+        for apply in [false, true] {
+            let (code, v, stderr) = tool_cache(&w, tool, apply, &refs);
+            assert_eq!(code, 0, "{tool} apply={apply}: {stderr}");
+            assert!(
+                v["records"].as_array().unwrap().is_empty(),
+                "{tool} apply={apply}: {v}"
+            );
+            let kept = kept_reasons(&v);
+            assert_eq!(kept.len(), refs.len(), "{tool}: {v}");
+            // Every one is kept: for `unknown_origin`, or for a reason that
+            // comes first (a link, a path that is not a folder to remove).
+            for (path, reason) in kept {
+                assert!(!reason.is_empty(), "{path}");
+                if path.contains("Documents") || path.contains("-notes") || path.ends_with("-fork")
+                {
+                    assert_eq!(reason, "unknown_origin", "{tool} {path}");
+                }
+            }
+        }
+    }
+    for p in &not_the_cache {
+        assert!(p.exists(), "{} was removed", p.display());
+    }
+    assert!(home.join("Documents/t.txt").exists());
+    assert!(home.join(".bun/install/cache/pkg/x.tgz").exists());
+    assert!(home.join(".cache/sccache/a/obj.o").exists());
+    // Each tool's own default is what is accepted, and the detail says why.
+    for (tool, dir, other) in [
+        ("bun", ".bun/install/cache", ".cache/sccache"),
+        ("sccache", ".cache/sccache", ".bun/install/cache"),
+    ] {
+        let (_, v, _) = tool_cache(&w, tool, false, &[&home.join(dir), &home.join(other)]);
+        let records = v["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{tool}: {v}");
+        assert_eq!(records[0]["path"], home.join(dir).to_str().unwrap());
+        let evidence = records[0]["evidence"].as_str().unwrap();
+        assert!(evidence.contains("default cache folder"), "{evidence}");
+        assert!(!evidence.contains("names"), "{evidence}");
+        assert_eq!(kept_reasons(&v)[0].1, "unknown_origin", "{v}");
+    }
+}
+
+#[test]
+fn a_link_at_the_bun_default_place_to_another_folder_is_kept() {
+    let w = ubuntu_world();
+    let home = w.home();
+    fs::remove_dir_all(home.join(".bun")).unwrap();
+    // The cache itself is a link to Documents.
+    fs::create_dir_all(home.join(".bun/install")).unwrap();
+    symlink(home.join("Documents"), home.join(".bun/install/cache")).unwrap();
+    // …and a second layout: .bun is a link to a folder on the same volume.
+    let w2 = ubuntu_world();
+    let home2 = w2.home();
+    fs::remove_dir_all(home2.join(".bun")).unwrap();
+    put(&home2, "Documents/install/cache/t.txt", 1000);
+    symlink(home2.join("Documents"), home2.join(".bun")).unwrap();
+
+    for (w, home) in [(&w, &home), (&w2, &home2)] {
+        let path = home.join(".bun/install/cache");
+        for apply in [false, true] {
+            let (code, v, stderr) = tool_cache(w, "bun", apply, &[&path]);
+            assert_eq!(code, 0, "{stderr}");
+            assert!(v["records"].as_array().unwrap().is_empty(), "{v}");
+            assert_eq!(kept_reasons(&v).len(), 1, "{v}");
+            assert!(home.join("Documents/t.txt").exists());
+        }
+    }
+    assert!(home2.join("Documents/install/cache/t.txt").exists());
+    // Through the hook, too.
+    for w in [&w, &w2] {
+        w.init_hooks(&["50-caches"]);
+        let run = w.hook_with_disky("50-caches", true);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert!(w.home().join("Documents/t.txt").exists());
+        assert!(w.home().join("Documents").exists());
+    }
+}
+
+#[test]
+fn uv_and_pnpm_caches_are_never_removed_by_disky() {
+    let w = ubuntu_world();
+    let home = w.home();
+    // A cargo target handed over as uv's cache, a folder of the person's.
+    rust_project(&home.join("Developer"), "app", 1 << 20);
+    age_tree(&home);
+    let target = home.join("Developer/app/target");
+    let docs = home.join("Documents");
+    for tool in ["uv", "pnpm"] {
+        for folder in [&target, &docs, &home] {
+            let (code, v, stderr) = tool_cache(&w, tool, true, &[folder]);
+            assert_eq!(code, 2, "{tool} {}: {v}", folder.display());
+            assert!(
+                stderr.contains("removes its own cache") && stderr.contains("--apply"),
+                "{stderr}"
+            );
+            assert!(folder.exists() && target.join("debug/a.bin").exists());
+            assert!(docs.join("t.txt").exists());
+        }
+        // Without --apply: a measurement that says so, and says what it is
+        // worth.
+        let (code, v, _) = tool_cache(&w, tool, false, &[&docs]);
+        assert_eq!(code, 0);
+        assert_eq!(v["measure_only"], tool);
+        assert_eq!(v["applied"], false);
+        let evidence = v["records"][0]["evidence"].as_str().unwrap();
+        assert!(evidence.starts_with("no evidence"), "{evidence}");
+        assert!(evidence.contains("never removes it"), "{evidence}");
+        assert!(!evidence.contains("CACHEDIR"), "{evidence}");
+        let text = w
+            .disky()
+            .args([
+                "cleanup",
+                "--tool-cache",
+                tool,
+                "--format",
+                "text",
+                "--path",
+            ])
+            .arg(&docs)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("measured only"), "{text}");
+        assert!(!text.contains("re-run with --apply to delete"), "{text}");
+        assert!(!text.contains("puts it back"), "{text}");
+    }
+    // Another run kind does not get the --apply refusal.
+    let (code, _, _) = tool_cache(&w, "bun", true, &[&docs]);
+    assert_eq!(code, 0);
 }
 
 // ───────────────────────────────── 50-caches ────────────────────────────────

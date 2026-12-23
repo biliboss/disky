@@ -6,11 +6,15 @@
 # to skip because the tool is in use. A hook you edit is yours: disky never
 # rewrites it.
 #
-# Both are whole tool caches that the tool fills again by itself. Whether one
-# may go is decided by disky, with the checks of `disky cleanup` (a link to
-# another volume, .diskyignore, a process using a file in it), asked again
-# right before the delete; a running sccache server or `bun install` also makes
-# this hook skip it. A browser's cache is NOT here: the browser is not a tool
+# Both are whole tool caches that the tool fills again by itself. Only each
+# tool's DEFAULT folder under $HOME is named here, as its documentation gives it
+# (bun: ~/.bun/install/cache; sccache: ~/.cache/sccache on Linux,
+# ~/Library/Caches/Mozilla.sccache on macOS), and disky accepts nothing else:
+# a cache moved with BUN_INSTALL_CACHE_DIR or SCCACHE_DIR is left alone. Whether
+# the folder may go is decided by disky, with the checks of `disky cleanup` (a
+# link, .diskyignore, git, a process using a file in it), asked again right
+# before the delete; a running sccache server or `bun install` also makes this
+# hook skip it. A browser's cache is NOT here: the browser is not a tool
 # that rebuilds it on request, and no check can tell it is idle.
 # DISKY_BIN is the disky that runs the guard; without it this hook deletes
 # nothing.
@@ -55,6 +59,7 @@ free_cache() {
 }
 
 free_cache sccache "$HOME/Library/Caches/Mozilla.sccache" -x sccache
+free_cache sccache "$HOME/.cache/sccache" -x sccache
 free_cache bun "$HOME/.bun/install/cache" -f 'bun (install|add|update)'
 
 if [ -n "$failure" ]; then

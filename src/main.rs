@@ -98,6 +98,20 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
         )
         .into());
     }
+    if let (Some(tool), true) = (args.tool_cache, args.apply) {
+        if tool.removed_by_the_tool() {
+            return Err(DiskyError::new(
+                ExitCode::Usage,
+                "usage error",
+                format!(
+                    "--tool-cache {0} cannot be used with --apply: {0} removes its own cache and disky never does. Without --apply disky checks and measures the folder; then run {0}'s own command ({1})",
+                    tool.name(),
+                    if tool == disky::cleanup_paths::ToolCache::Uv { "`uv cache prune`" } else { "`pnpm store prune`" }
+                ),
+            )
+            .into());
+        }
+    }
     let mut paths = args.paths;
     let mut kept: Vec<Kept> = Vec::new();
     if args.stdin0 {
@@ -176,6 +190,9 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
             listing.not_inspected,
             removed.as_deref(),
             Some(&failed),
+            args.tool_cache
+                .filter(|t| t.removed_by_the_tool())
+                .map(|t| t.name()),
             args.format,
         )?;
     }
@@ -392,6 +409,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 &kept,
                 not_inspected,
                 removed.as_deref(),
+                None,
                 None,
                 format,
             )?;

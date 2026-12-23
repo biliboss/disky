@@ -33,8 +33,19 @@ use std::path::Path;
 
 /// The whole cache of a tool that fills it again by itself. These folders have
 /// no lockfile beside them for [`crate::rebuild`] to find, so the caller names
-/// the tool and the folder must still look like that tool's (see
-/// [`ToolCache::judge`]). Every other check still applies.
+/// the tool and [`ToolCache::judge`] decides what that is worth. Every other
+/// check still applies.
+///
+/// Two kinds, because the evidence differs:
+/// - **bun and sccache** are removed by disky, so only the tool's exact default
+///   cache folder under `$HOME` is accepted (see [`ToolCache::default_folders`]).
+///   Nothing else is: not a folder with the tool's name in its path, not a
+///   parent of the cache, not `$HOME`.
+/// - **uv and pnpm** remove their own cache (`uv cache prune`, `pnpm store
+///   prune`: the tool knows what is unused, and uv's documentation says it is
+///   "never safe to modify the cache directly"). disky never removes these
+///   folders: `--apply` with them is a usage error, and without it disky only
+///   runs the checks and measures the folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCache {
     Uv,
@@ -53,81 +64,102 @@ impl ToolCache {
         }
     }
 
+    /// uv and pnpm prune their own cache; disky only checks and measures it.
+    pub fn removed_by_the_tool(self) -> bool {
+        matches!(self, ToolCache::Uv | ToolCache::Pnpm)
+    }
+
     /// Text for people, never run by disky.
     fn command(self) -> &'static str {
         match self {
-            ToolCache::Uv => "uv sync",
-            ToolCache::Pnpm => "pnpm install",
+            ToolCache::Uv => "uv cache prune",
+            ToolCache::Pnpm => "pnpm store prune",
             ToolCache::Sccache => "cargo build",
             ToolCache::Bun => "bun install",
         }
     }
 
-    /// uv writes this signature in the `CACHEDIR.TAG` of its cache folder.
-    const UV_TAG_SIGNATURE: &'static [u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    /// The default cache folder of the tool, relative to `$HOME`, as its
+    /// documentation gives it (bun: bun.com/docs/pm/global-cache; sccache:
+    /// docs/Local.md, "`~/.cache/sccache` on Linux ... `~/Library/Caches/
+    /// Mozilla.sccache` on MacOS"). A folder the tool is told to use through
+    /// `BUN_INSTALL_CACHE_DIR` or `SCCACHE_DIR` is not one of these.
+    fn default_folders(self) -> &'static [&'static str] {
+        match self {
+            ToolCache::Bun => &[".bun/install/cache"],
+            ToolCache::Sccache => &[".cache/sccache", "Library/Caches/Mozilla.sccache"],
+            ToolCache::Uv | ToolCache::Pnpm => &[],
+        }
+    }
 
-    /// Is this folder the cache of the tool? uv: its `CACHEDIR.TAG` (a plain
-    /// file) carries uv's signature. The others write no file of their own
-    /// that is known to be stable, so the only evidence is the name of the
-    /// tool in the path; the starter hooks pass the folder the tool itself
-    /// reports or documents.
+    /// Is this the folder the caller says it is? `checked` is the real folder
+    /// (the listed path, or where a same-volume link leads). `$HOME` is read
+    /// from the environment.
     pub fn judge(self, listed: &str, checked: &Path) -> Verdict {
-        let found = match self {
-            ToolCache::Uv => {
-                Self::has_uv_tag(checked).then(|| "uv's own CACHEDIR.TAG is inside".to_string())
-            }
-            tool => {
-                let name = tool.name();
-                checked
-                    .components()
-                    .any(|c| {
-                        c.as_os_str()
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(name)
-                    })
-                    .then(|| {
-                        format!("its path names {name}; no file inside identifies a {name} cache")
-                    })
-            }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        self.judge_in(home.as_deref(), listed, checked)
+    }
+
+    /// [`ToolCache::judge`] with `$HOME` given.
+    pub fn judge_in(self, home: Option<&Path>, listed: &str, checked: &Path) -> Verdict {
+        let evidence = if self.removed_by_the_tool() {
+            Ok(format!(
+                "no evidence: the caller named this folder as {0}'s cache (the folder `{0}` reports). disky does not check that it is, and never removes it: {0} does, with `{1}`",
+                self.name(),
+                self.command()
+            ))
+        } else {
+            self.exact_default_folder(home, checked)
         };
-        match found {
-            Some(evidence) => Verdict::Rebuilt(Rebuild {
+        match evidence {
+            Ok(evidence) => Verdict::Rebuilt(Rebuild {
                 label: Label::Rebuilt,
                 rebuild_command: self.command().to_string(),
                 evidence,
             }),
-            None => {
-                let detail = match self {
-                    ToolCache::Uv => format!(
-                        "{listed} has no CACHEDIR.TAG written by uv, so it does not look like uv's cache"
-                    ),
-                    tool => format!(
-                        "{listed} does not have {} in its path, so it does not look like that tool's cache",
-                        tool.name()
-                    ),
-                };
-                let mut kept = Kept::new(listed, KeepReason::UnknownOrigin, detail);
+            Err(why) => {
+                let mut kept = Kept::new(
+                    listed,
+                    KeepReason::UnknownOrigin,
+                    format!("{listed} is not {}'s cache folder: {why}", self.name()),
+                );
                 kept.label = Some(Label::Unknown);
                 Verdict::Keep(kept)
             }
         }
     }
 
-    fn has_uv_tag(folder: &Path) -> bool {
-        use std::io::Read;
-        let tag = folder.join("CACHEDIR.TAG");
-        let is_plain_file = std::fs::symlink_metadata(&tag)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
-        if !is_plain_file {
-            return false;
+    /// `Ok(evidence)` when the real folder IS one of the tool's default cache
+    /// folders under the real `$HOME`, the comparison made on canonical paths:
+    /// a link at the default place that leads somewhere else is not the cache,
+    /// and neither is a parent of it or `$HOME`.
+    fn exact_default_folder(self, home: Option<&Path>, checked: &Path) -> Result<String, String> {
+        let defaults = self.default_folders();
+        let shown = defaults
+            .iter()
+            .map(|d| format!("$HOME/{d}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+            return Err(format!(
+                "HOME is not set, so {shown} cannot be told apart from any other folder"
+            ));
+        };
+        let real_home = std::fs::canonicalize(home)
+            .map_err(|e| format!("cannot resolve HOME {}: {e}", home.display()))?;
+        let real = std::fs::canonicalize(checked)
+            .map_err(|e| format!("cannot resolve {}: {e}", checked.display()))?;
+        match defaults.iter().find(|d| real == real_home.join(d)) {
+            Some(d) => Ok(format!(
+                "it is exactly {}'s default cache folder, $HOME/{d} (the tool's documentation); no file inside identifies it",
+                self.name()
+            )),
+            None => Err(format!(
+                "disky only accepts the default folder of {}, {shown}, and the real folder is {}",
+                self.name(),
+                real.display()
+            )),
         }
-        let mut head = [0u8; 64];
-        let read = std::fs::File::open(&tag)
-            .and_then(|mut f| f.read(&mut head))
-            .unwrap_or(0);
-        head[..read].starts_with(Self::UV_TAG_SIGNATURE)
     }
 }
 
@@ -314,6 +346,21 @@ pub fn apply_paths(
     git: &GitCheck,
 ) -> PathsApplied {
     let mut applied = PathsApplied::default();
+    if matches!(origin, Origin::ToolCache(tool) if tool.removed_by_the_tool()) {
+        // The command line refuses this first; this keeps the library from
+        // ever removing a folder that only the tool may prune.
+        for h in hits {
+            applied.kept.push(Kept::new(
+                &h.path,
+                KeepReason::UnknownOrigin,
+                format!(
+                    "{} removes its own cache; disky never removes this folder",
+                    category_of(Path::new(&h.path), origin)
+                ),
+            ));
+        }
+        return applied;
+    }
     for h in hits {
         if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
             applied.kept.push(kept);
@@ -621,57 +668,149 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_tool_cache_must_look_like_the_tool_s_cache() {
-        let w = World::new();
-        let uv = w.root.join("cache/uv");
-        std::fs::create_dir_all(&uv).unwrap();
-        let judge = |tool: ToolCache, path: &Path| tool.judge(&path.display().to_string(), path);
-        // No tag, a tag of somebody else, a tag that is a link: not uv's.
-        assert!(matches!(judge(ToolCache::Uv, &uv), Verdict::Keep(_)));
-        std::fs::write(
-            uv.join("CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
-        assert!(matches!(judge(ToolCache::Uv, &uv), Verdict::Rebuilt(_)));
-        std::fs::write(uv.join("CACHEDIR.TAG"), "Signature: 0000\n").unwrap();
-        assert!(matches!(judge(ToolCache::Uv, &uv), Verdict::Keep(_)));
-        std::fs::remove_file(uv.join("CACHEDIR.TAG")).unwrap();
-        std::fs::write(
-            w.root.join("tag"),
-            "Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
-        symlink(w.root.join("tag"), uv.join("CACHEDIR.TAG")).unwrap();
-        assert!(matches!(judge(ToolCache::Uv, &uv), Verdict::Keep(_)));
+    /// `$HOME` ends in `ubuntu` (which contains `bun`), with the kinds of
+    /// folder that used to pass because a name was in the path.
+    fn home_named(w: &World, name: &str) -> PathBuf {
+        let home = w.root.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
 
-        // The others: the tool's name in the path, nothing else.
-        let bun = w.home().join(".bun/install/cache");
-        let docs = w.home().join("Documents");
-        for dir in [&bun, &docs] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        assert!(matches!(judge(ToolCache::Bun, &bun), Verdict::Rebuilt(_)));
-        let Verdict::Keep(kept) = judge(ToolCache::Bun, &docs) else {
-            panic!("Documents is not a bun cache");
-        };
-        assert_eq!(kept.reason, KeepReason::UnknownOrigin);
-        assert_eq!(kept.label, Some(Label::Unknown));
+    fn accepted(tool: ToolCache, home: &Path, folder: &Path) -> bool {
+        matches!(
+            tool.judge_in(Some(home), &folder.display().to_string(), folder),
+            Verdict::Rebuilt(_)
+        )
     }
 
     #[test]
-    fn a_repository_inside_a_tool_cache_is_the_tool_s_own_but_one_above_it_still_counts() {
+    fn bun_and_sccache_accept_only_their_exact_default_folder_under_home() {
+        let w = World::new();
+        let home = home_named(&w, "ubuntu");
+        let bun = home.join(".bun/install/cache");
+        let linux_sccache = home.join(".cache/sccache");
+        let mac_sccache = home.join("Library/Caches/Mozilla.sccache");
+        for dir in [&bun, &linux_sccache, &mac_sccache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(accepted(ToolCache::Bun, &home, &bun));
+        assert!(accepted(ToolCache::Sccache, &home, &linux_sccache));
+        assert!(accepted(ToolCache::Sccache, &home, &mac_sccache));
+        // The other tool's folder is not this tool's.
+        assert!(!accepted(ToolCache::Bun, &home, &linux_sccache));
+        assert!(!accepted(ToolCache::Sccache, &home, &bun));
+
+        // Everything else is unknown, the name of the tool in the path or not.
+        let docs = home.join("Documents");
+        let notes = home.join("Developer/pnpm-notes");
+        let project = home.join("Developer/sccache-fork");
+        let other_home = w.root.join("home-of-bun");
+        for dir in [&docs, &notes, &project, &other_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let wrong: Vec<&Path> = vec![
+            &docs,
+            &notes,
+            &project,
+            &other_home,
+            &home,          // HOME itself
+            &w.root,        // a parent of HOME
+            Path::new("/"), // the root
+        ];
+        for tool in [ToolCache::Bun, ToolCache::Sccache] {
+            for folder in &wrong {
+                assert!(!accepted(tool, &home, folder), "{tool:?} {folder:?}");
+            }
+        }
+        // A parent of the cache.
+        for parent in [bun.parent().unwrap(), home.join(".bun").as_path()] {
+            assert!(!accepted(ToolCache::Bun, &home, parent), "{parent:?}");
+        }
+        assert!(!accepted(
+            ToolCache::Sccache,
+            &home,
+            home.join(".cache").as_path()
+        ));
+        // No HOME: nothing can be told apart.
+        assert!(!matches!(
+            ToolCache::Bun.judge_in(None, "x", &bun),
+            Verdict::Rebuilt(_)
+        ));
+    }
+
+    #[test]
+    fn a_link_at_the_default_place_is_not_the_cache_it_points_to() {
+        let w = World::new();
+        let home = home_named(&w, "ubuntu");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("t.txt"), "mine").unwrap();
+        std::fs::create_dir_all(home.join(".bun/install")).unwrap();
+        symlink(&docs, home.join(".bun/install/cache")).unwrap();
+        // The listed path is the link, and the real folder it leads to.
+        for folder in [home.join(".bun/install/cache"), docs.clone()] {
+            let shown = folder.display().to_string();
+            let Verdict::Keep(kept) = ToolCache::Bun.judge_in(Some(&home), &shown, &folder) else {
+                panic!("{folder:?} was accepted");
+            };
+            assert_eq!(kept.reason, KeepReason::UnknownOrigin);
+            assert_eq!(kept.label, Some(Label::Unknown));
+        }
+    }
+
+    #[test]
+    fn uv_and_pnpm_are_measured_never_removed_and_no_evidence_is_claimed() {
+        let w = World::new();
+        let folder = w.home().join("Documents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("t.txt"), "mine").unwrap();
+        for tool in [ToolCache::Uv, ToolCache::Pnpm] {
+            assert!(tool.removed_by_the_tool());
+            let Verdict::Rebuilt(r) = tool.judge_in(Some(&w.home()), "x", &folder) else {
+                panic!("{tool:?} is only measured");
+            };
+            assert!(r.evidence.starts_with("no evidence"), "{}", r.evidence);
+            assert!(r.evidence.contains("never removes it"), "{}", r.evidence);
+            assert!(!r.evidence.contains("CACHEDIR"), "{}", r.evidence);
+            assert!(
+                r.rebuild_command.ends_with("prune"),
+                "{}",
+                r.rebuild_command
+            );
+
+            // Even if a caller gets a listing, the library removes nothing.
+            let rules = w.rules(&[]);
+            let git = GitCheck::new();
+            let path = folder.display().to_string();
+            let listing = list_paths(
+                std::slice::from_ref(&path),
+                Origin::ToolCache(tool),
+                &rules,
+                &free,
+                &git,
+            );
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            let applied = apply_paths(
+                &listing.hits,
+                Origin::ToolCache(tool),
+                &rules,
+                &|_| Usage::Free,
+                &git,
+            );
+            assert!(applied.removed.is_empty() && applied.failed.is_empty());
+            assert_eq!(applied.kept.len(), 1);
+            assert!(folder.join("t.txt").exists());
+        }
+        assert!(!ToolCache::Bun.removed_by_the_tool() && !ToolCache::Sccache.removed_by_the_tool());
+    }
+
+    #[test]
+    fn a_repository_inside_uv_s_cache_is_uv_s_own_but_one_above_it_still_counts() {
         let w = World::new();
         // uv writes an empty `.git` file in sdists-v* (and clones git
         // dependencies into git-v0): that is its cache, not somebody's work.
         let cache = w.root.join("cache/uv");
         std::fs::create_dir_all(cache.join("sdists-v11")).unwrap();
-        std::fs::write(
-            cache.join("CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55",
-        )
-        .unwrap();
         std::fs::write(cache.join("sdists-v11/.git"), "").unwrap();
         let path = cache.display().to_string();
         let origin = Origin::ToolCache(ToolCache::Uv);
@@ -697,11 +836,7 @@ mod tests {
         let repo = w.root.join("repo");
         let inner = repo.join("cache/uv");
         std::fs::create_dir_all(&inner).unwrap();
-        std::fs::write(
-            inner.join("CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55",
-        )
-        .unwrap();
+        std::fs::write(inner.join("tracked.bin"), "x").unwrap();
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .current_dir(&repo)
@@ -713,7 +848,7 @@ mod tests {
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q"]);
-        git(&["add", "-f", "cache/uv/CACHEDIR.TAG"]);
+        git(&["add", "-f", "cache/uv/tracked.bin"]);
         let listing = list_paths(
             &[inner.display().to_string()],
             origin,

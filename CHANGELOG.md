@@ -150,11 +150,15 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   documentation calls it "safe to run periodically") instead of `uv cache
   clean`, and skips the whole cache, saying why, when any process has a file
   open, a mapped file or its working directory anywhere inside it, or when
-  disky cannot tell.
+  disky cannot tell. disky itself never removes uv's or pnpm's cache: it checks
+  and measures, then the tool's own `prune` runs.
 - `30-pnpm` also asks disky about the store folder before `pnpm store prune`,
   and skips when a process uses it. Its `pgrep` check is kept as an extra
   guess, now matching `pnpm.cjs` and `pnpm.mjs` too.
-- `50-caches` frees only the sccache and bun download caches. **It no longer
+- `50-caches` frees only the sccache and bun download caches, and only at each
+  tool's default folder under `$HOME` (`~/.bun/install/cache`,
+  `~/.cache/sccache`, `~/Library/Caches/Mozilla.sccache`); a cache moved with
+  `BUN_INSTALL_CACHE_DIR` or `SCCACHE_DIR` is left alone. **It no longer
   touches Chrome or GoogleUpdater**: nothing can tell that a browser is not
   using its cache.
 - What a hook reports is what really went: disky's measurement of the disk
@@ -173,8 +177,12 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   separated by NUL bytes on stdin) checks, and with `--apply` removes, the
   folders you name instead of a snapshot's matches. Same checks, same JSON as
   a snapshot run, plus a `failed` list for removals that did not finish.
-  `--tool-cache uv|pnpm|sccache|bun` says a folder is that tool's whole cache;
-  `--raw` prints only the bytes freed, for scripts. A failed removal exits 3.
+  `--tool-cache uv|pnpm|sccache|bun` says a folder is that tool's whole cache:
+  bun and sccache are accepted only at their exact default folder under
+  `$HOME` (real paths; a name in the path is not evidence), and uv and pnpm,
+  which prune their own cache, are only checked and measured: `--apply` with
+  them is a usage error and disky never removes them. `--raw` prints only the
+  bytes freed, for scripts. A failed removal exits 3.
   The guard's starter hooks use it.
 
 ### Changed (behaviour)

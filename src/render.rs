@@ -337,6 +337,7 @@ pub fn cleanup(
     not_inspected: NotInspectedCount,
     applied: Option<&[String]>,
     failed: Option<&[RemoveFailure]>,
+    measure_only: Option<&str>,
     format: Format,
 ) -> Result<()> {
     let summary = crate::cleanup::summarise(hits);
@@ -357,6 +358,10 @@ pub fn cleanup(
         // Only `cleanup --path` can fail part-way and say so.
         if let Some(failed) = failed {
             payload["failed"] = json!(failed);
+        }
+        // uv and pnpm prune their own cache: the records are a measurement.
+        if let Some(tool) = measure_only {
+            payload["measure_only"] = json!(tool);
         }
         if matches!(format, Format::Ndjson) {
             // Candidates first, then kept paths; a kept line is told apart by
@@ -388,7 +393,12 @@ pub fn cleanup(
         if let (Some(link), Some(real)) = (&h.link, &h.real_path) {
             println!("{:<14} via link {} -> {}", "", link, real);
         }
-        if let Some(rebuild) = &h.rebuild {
+        if let (Some(rebuild), Some(tool)) = (&h.rebuild, measure_only) {
+            println!(
+                "{:<14} measured only; {tool} removes this folder itself with `{}`: {}",
+                "", rebuild.rebuild_command, rebuild.evidence
+            );
+        } else if let Some(rebuild) = &h.rebuild {
             println!(
                 "{:<14} {}: `{}` puts it back ({})",
                 "",
@@ -456,6 +466,11 @@ pub fn cleanup(
     if let Some(rm) = applied {
         println!();
         println!("Removed {} path(s).", rm.len());
+    } else if let Some(tool) = measure_only {
+        println!();
+        println!(
+            "(measured only: disky never removes {tool}'s cache and --apply is refused; {tool} removes only what nothing uses, so it frees at most the size above)"
+        );
     } else {
         println!();
         println!("(dry-run — re-run with --apply to delete)");

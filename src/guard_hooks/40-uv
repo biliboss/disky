@@ -13,7 +13,10 @@
 # read. Before it starts, disky applies the checks of `disky cleanup` to the
 # cache folder (a link to another volume, .diskyignore, a process with ANY file
 # open, mapped or as working directory inside it, not only uv's own lock) and
-# this hook skips the cache if any keeps it. `uv cache prune` has no dry run,
+# this hook skips the cache if any keeps it. disky only checks and measures
+# here (`--tool-cache uv` without `--apply`, which it refuses): it never removes
+# uv's cache and does not verify that the folder is uv's, it is the one
+# `uv cache dir` reports. `uv cache prune` has no dry run,
 # so a dry run only checks and prints nothing (the size is unknown).
 # DISKY_BIN is the disky that runs the guard; without it this hook does nothing.
 command -v uv >/dev/null 2>&1 || { echo 0; exit 0; }

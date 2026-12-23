@@ -10,7 +10,10 @@
 # nothing, and disky shows the size as unknown. pnpm does the pruning; before
 # it starts, disky applies the checks of `disky cleanup` to the store folder
 # (a link to another volume, .diskyignore, a process using a file in it) and
-# this hook skips the store if any keeps it. A pnpm that is running is also
+# this hook skips the store if any keeps it. disky only checks and measures
+# here (`--tool-cache pnpm` without `--apply`, which it refuses): it never
+# removes the store and does not verify that the folder is pnpm's, it is the one
+# `pnpm store path` reports. A pnpm that is running is also
 # looked for in the process list, because an install opens store files only
 # now and then. To prune a project-local store, cd into that project first
 # (for example: cd "$HOME/src"). DISKY_BIN is the disky that runs the guard;

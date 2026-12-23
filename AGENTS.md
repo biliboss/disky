@@ -273,12 +273,25 @@ to save or with `--reset` it is a usage error. Precedence: `--threshold` →
   `total_bytes`) plus `failed` ([{path, error, bytes_removed}]). `--raw` prints
   only the bytes freed (or that would be) for shell: kept folders go to stderr
   as `kept <reason> <path>: <detail>`. `--tool-cache uv|pnpm|sccache|bun` says
-  the folder is that tool's whole cache (no lockfile to look for): uv's must
-  hold uv's own `CACHEDIR.TAG`; the others only need the tool's name in the
-  path (weak evidence: the in-use check, links, `.diskyignore` and git do the
-  rest). A repository inside such a cache is the tool's own (uv keeps an empty
-  `.git` file in `sdists-v*` and clones of git dependencies) and does not keep
-  it; files a repository ABOVE it tracks still do. Code: `src/cleanup_paths.rs`,
+  the folder is that tool's whole cache (no lockfile to look for), and it
+  decides what disky may do: **bun and sccache** are removed by disky, so ONLY
+  the tool's exact default folder under `$HOME` is accepted, compared as real
+  paths (bun `~/.bun/install/cache`; sccache `~/.cache/sccache` on Linux,
+  `~/Library/Caches/Mozilla.sccache` on macOS, from its docs/Local.md). A name
+  in the path is never evidence (`/home/ubuntu` contains `bun`), nor is a
+  parent of the cache, `$HOME`, `/`, or a link at the default place that leads
+  elsewhere: all `unknown_origin`. A cache moved with `BUN_INSTALL_CACHE_DIR` or
+  `SCCACHE_DIR` is not accepted. The normal git check applies to them, repository
+  inside included. **uv and pnpm** prune their own cache: disky NEVER removes
+  these folders. `--tool-cache uv|pnpm` with `--apply` is a usage error (exit 2,
+  nothing deleted); without it disky runs the checks (links, `.diskyignore`,
+  git above, processes) and measures the folder, the JSON carries
+  `measure_only`, and the evidence says "no evidence: the caller named this
+  folder": disky does not check that it is the tool's cache (a repository inside
+  is the tool's own: uv keeps an empty `.git` file in `sdists-v*`). The hooks
+  run the tool's own `prune` after that. `CACHEDIR.TAG`'s signature is the
+  generic Cache Directory Tagging one (cargo and many tools write it), not uv's,
+  and is not used here. Code: `src/cleanup_paths.rs`,
   `cleanup::check_before_delete`.
 - **Bytes are measured, not guessed:** what a hook reports is what disky
   measured on disk (blocks, hard links to files outside the folder not counted)

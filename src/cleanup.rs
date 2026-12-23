@@ -1761,7 +1761,12 @@ pub(crate) fn check_before_delete(
     };
     let finding = match origin {
         Origin::Rules => git.check(checked, git_check::DEFAULT_TIMEOUT),
-        Origin::ToolCache(_) => git.check_whole_cache(checked, git_check::DEFAULT_TIMEOUT),
+        // uv and pnpm prune their own cache and put a repository of their own
+        // inside it; disky only measures those folders (see `ToolCache`).
+        Origin::ToolCache(tool) if tool.removed_by_the_tool() => {
+            git.check_whole_cache(checked, git_check::DEFAULT_TIMEOUT)
+        }
+        Origin::ToolCache(_) => git.check(checked, git_check::DEFAULT_TIMEOUT),
     };
     if let Some(kept) = keep::from_git(&h.path, finding) {
         return Err(kept);
