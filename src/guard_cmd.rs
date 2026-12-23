@@ -216,6 +216,7 @@ fn hooks(format: Format) -> anyhow::Result<()> {
         let note = match (h.status, h.detail.as_deref()) {
             ("ok", _) => "ok".to_string(),
             ("not-executable", d) => format!("not executable: {}", d.unwrap_or("")),
+            ("old-starter", d) => format!("old starter, not run: {}", d.unwrap_or("")),
             (_, d) => format!("missing interpreter: {}", d.unwrap_or("")),
         };
         println!("{}  {}", h.name, note);
@@ -226,10 +227,22 @@ fn hooks(format: Format) -> anyhow::Result<()> {
 fn hooks_init(format: Format) -> anyhow::Result<()> {
     let dir = config_dir()?;
     let written = guard::init_hooks(&dir)?;
+    // A file `init` kept may be an old starter: say so, `init` never rewrites it.
+    let old: Vec<String> = guard::list_hooks(&dir)?
+        .into_iter()
+        .filter(|h| h.status == "old-starter")
+        .map(|h| h.name)
+        .collect();
     if format.is_machine() {
         let records: Vec<Value> = written
             .iter()
-            .map(|(hook, created)| json!({ "hook": hook, "created": created }))
+            .map(|(hook, created)| {
+                let mut record = json!({ "hook": hook, "created": created });
+                if old.contains(hook) {
+                    record["old_starter"] = json!(true);
+                }
+                record
+            })
             .collect();
         emit(format, "guard-hooks-init", json!(records), &[]);
         return Ok(());
@@ -240,6 +253,8 @@ fn hooks_init(format: Format) -> anyhow::Result<()> {
             name,
             if *created {
                 "created"
+            } else if old.contains(name) {
+                "kept: an OLD starter that guard will not run; rm it and run `disky guard hooks init` again"
             } else {
                 "kept (already there)"
             }

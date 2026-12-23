@@ -1,0 +1,51 @@
+#!/bin/sh
+# disky guard hook: node_modules and .venv of projects idle for 14 days.
+#
+# Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
+# Print the bytes freed (or that would be freed) as the last line. Exit 75
+# to skip because the tool is in use. Edit freely: disky never rewrites it.
+IDLE_DAYS=14
+set -- "$HOME/Developer"   # roots to look under; add more paths here
+
+# The outermost node_modules/.venv that any process has open.
+INUSE=$(lsof -n 2>/dev/null | awk '{
+  if (match($0, /\/(node_modules|\.venv)(\/|$)/)) {
+    p = substr($0, 1, RSTART + RLENGTH - 1); sub(/\/$/, "", p)
+    sub(/^.* \//, "/", p); print p
+  }
+}' | sort -u)
+
+# Any edit touches a top-level file; any git operation touches the index.
+recent() {
+  [ -n "$(find "$1" -mindepth 1 -maxdepth 1 -mtime -$IDLE_DAYS ! -name node_modules ! -name .venv -print -quit 2>/dev/null)" ] && return 0
+  idx=$(git -C "$1" rev-parse --path-format=absolute --git-path index 2>/dev/null)
+  [ -n "$idx" ] && [ -n "$(find "$idx" -mtime -$IDLE_DAYS 2>/dev/null)" ] && return 0
+  return 1
+}
+
+results=$(
+  for root in "$@"; do
+    [ -d "$root" ] || continue
+    find "$root" -xdev -type d \( -name node_modules -o -name .venv \) -prune -print 2>/dev/null
+  done | while IFS= read -r d; do
+    parent=$(dirname "$d")
+    # lsof prints real paths (/private/tmp), find prints the path it walked
+    # (/tmp): compare the real one, or a link would hide an open directory.
+    real=$(cd "$d" 2>/dev/null && pwd -P) || continue
+    if printf '%s\n' "$INUSE" | grep -qxF -- "$real" || recent "$parent"; then
+      continue
+    fi
+    # A workspace member: judge by the repo root too.
+    top=$(git -C "$parent" rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$top" ] && recent "$top"; then
+      continue
+    fi
+    kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+    if [ "${DISKY_APPLY:-0}" = 1 ]; then
+      rm -rf -- "$d" || continue
+    fi
+    echo "$kb"
+  done
+)
+
+printf '%s\n' "$results" | awk '/^[0-9]+$/ {s += $1} END {printf "%d\n", s * 1024}'

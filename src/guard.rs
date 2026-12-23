@@ -31,6 +31,8 @@ const GIB: u64 = 1024 * MIB;
 pub const DEFAULT_THRESHOLD_BYTES: u64 = 15 * GIB;
 /// A hook still running after this long is stopped and reported.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+/// The environment variable that names the disky running the guard.
+pub const DISKY_BIN_VAR: &str = "DISKY_BIN";
 /// Exit status a hook uses to say "skipped, tool in use" (EX_TEMPFAIL).
 pub const HOOK_SKIPPED_EXIT: i32 = 75;
 
@@ -44,6 +46,52 @@ pub const STARTER_HOOKS: [(&str, &str); 5] = [
     ("30-pnpm", include_str!("guard_hooks/30-pnpm")),
     ("40-uv", include_str!("guard_hooks/40-uv")),
     ("50-caches", include_str!("guard_hooks/50-caches")),
+];
+
+/// SHA-256 of every EARLIER version of a starter hook, with the commit that
+/// introduced it. Those versions delete by folder name (`rm -rf`) with checks
+/// of their own, not the ones `disky cleanup` runs; disky never rewrites a hook
+/// file, so a person who ran `guard hooks init` on such a build still has one.
+/// A hook file identical to one of these is refused (see
+/// [`Hook::status`] `old-starter`). **When you change a starter hook, add the
+/// hash of the version you replace** (`git show <commit>:src/guard_hooks/<name>
+/// | sha256sum`); a test checks the versions up to `ecd9175`.
+pub const OLD_STARTERS: [(&str, &str, &str); 7] = [
+    (
+        "10-rust-targets",
+        "deba464c06273b2674621871ec0dd2a27c55796ee5cff8db9fb9850c50b2c4c2",
+        "0456f0d",
+    ),
+    (
+        "20-deps",
+        "3f0c3e7e99f987742f9f9ce354b52bcd47b87c60a75b19492c182ad6abaaaeae",
+        "0456f0d",
+    ),
+    (
+        "20-deps",
+        "b0c61e6efc0cb536d1a1432363d9718497efce207896a67aefbc7aa0ae6e24cb",
+        "3921f34",
+    ),
+    (
+        "30-pnpm",
+        "905e177e5c11e4e9587b3fee1a5923db41554f923d0202744cdea30d3cb4a3c2",
+        "0456f0d",
+    ),
+    (
+        "30-pnpm",
+        "d6fc179f98f34436d24304237d99adbf908b2830b7ca8b55007aee8edc1bbc07",
+        "3505ec9",
+    ),
+    (
+        "40-uv",
+        "03912c7865550c3413dd06d48cf8b206993492d3808e2eb670a54ede18c8eb10",
+        "0456f0d",
+    ),
+    (
+        "50-caches",
+        "9d23879412b204d1d4fdfad78ad409b431716a3d08dd0f7a19c2b794864dd302",
+        "0456f0d",
+    ),
 ];
 
 // ---------------------------------------------------------------- sizes
@@ -315,13 +363,15 @@ pub fn check_dir(dir: &Path, create: bool) -> Result<(), DiskyError> {
 pub enum HookProblem {
     NotExecutable,
     MissingInterpreter,
+    OldStarter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hook {
     pub name: String,
     pub path: PathBuf,
-    /// `ok`, `not-executable` or `missing-interpreter`.
+    /// `ok`, `not-executable`, `missing-interpreter` or `old-starter` (the file
+    /// is an unedited copy of an earlier starter, see [`OLD_STARTERS`]).
     pub status: &'static str,
     /// Why it cannot run, when `status` is not `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,6 +409,7 @@ pub fn list_hooks(config_dir: &Path) -> Result<Vec<Hook>, DiskyError> {
             None => ("ok", None),
             Some((HookProblem::NotExecutable, d)) => ("not-executable", Some(d)),
             Some((HookProblem::MissingInterpreter, d)) => ("missing-interpreter", Some(d)),
+            Some((HookProblem::OldStarter, d)) => ("old-starter", Some(d)),
         };
         hooks.push(Hook {
             name,
@@ -372,6 +423,15 @@ pub fn list_hooks(config_dir: &Path) -> Result<Vec<Hook>, DiskyError> {
 }
 
 fn inspect(path: &Path) -> Option<(HookProblem, String)> {
+    if let Some(name) = old_starter_name(path) {
+        return Some((
+            HookProblem::OldStarter,
+            format!(
+                "this is an old copy of the {name} starter, which deletes by folder name without the checks `disky cleanup` runs; replace it: rm '{}' && disky guard hooks init (a hook you edited is yours and still runs)",
+                path.display()
+            ),
+        ));
+    }
     let mode = fs::metadata(path).ok()?.permissions().mode();
     if mode & 0o111 == 0 {
         return Some((HookProblem::NotExecutable, "chmod +x to enable it".into()));
@@ -405,6 +465,91 @@ fn inspect(path: &Path) -> Option<(HookProblem, String)> {
         ));
     }
     None
+}
+
+/// SHA-256 as 64 lowercase hex digits (FIPS 180-4). Only used to recognise
+/// the earlier starter hooks; written out because nothing else in disky needs
+/// a hash crate.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [
+                t1.wrapping_add(t2),
+                v[0],
+                v[1],
+                v[2],
+                v[3].wrapping_add(t1),
+                v[4],
+                v[5],
+                v[6],
+            ];
+        }
+        for (slot, add) in h.iter_mut().zip(v) {
+            *slot = slot.wrapping_add(add);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+/// The starter this file is an unedited copy of, when it is an earlier one.
+fn old_starter_name(path: &Path) -> Option<&'static str> {
+    // The starters are a few KB; a bigger file is not one.
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(1 << 20)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let hash = sha256_hex(&bytes);
+    OLD_STARTERS
+        .iter()
+        .find(|(_, old, _)| *old == hash)
+        .map(|(name, _, _)| *name)
 }
 
 fn interpreter_exists(name: &str) -> bool {
@@ -495,6 +640,9 @@ pub enum HookStatus {
     /// Dry run: bytes it would free (`bytes` is null when the hook cannot say).
     WouldFree,
     Skipped,
+    /// An unedited copy of an earlier starter: not run, in a dry run or with
+    /// `--apply`. The detail says how to replace it.
+    Refused,
     Failed,
     TimedOut,
     /// Free space was already above the threshold; the hook did not run.
@@ -523,6 +671,7 @@ impl HookOutcome {
             HookStatus::Freed => format!("{}  freed {}", self.hook, size(self.bytes)),
             HookStatus::WouldFree => format!("{}  would free {}", self.hook, size(self.bytes)),
             HookStatus::Skipped => format!("{}  skipped: {}", self.hook, self.reason()),
+            HookStatus::Refused => format!("{}  refused: {}", self.hook, self.reason()),
             HookStatus::Failed => format!("{}  failed: {}", self.hook, self.reason()),
             HookStatus::TimedOut => format!("{}  timed out: {}", self.hook, self.reason()),
             HookStatus::NotNeeded => format!("{}  not needed{}", self.hook, detail),
@@ -574,7 +723,11 @@ pub fn run_hooks(
         if !hook.runnable() {
             records.push(HookOutcome {
                 hook: hook.name.clone(),
-                status: HookStatus::Skipped,
+                status: if hook.status == "old-starter" {
+                    HookStatus::Refused
+                } else {
+                    HookStatus::Skipped
+                },
                 bytes: None,
                 detail: hook.detail.clone(),
             });
@@ -685,6 +838,13 @@ fn run_hook(hook: &Hook, apply: bool, timeout: Duration) -> HookResult {
         .stderr(Stdio::piped())
         // Own process group, so a timeout stops the hook's children too.
         .process_group(0);
+    // The disky that runs the guard, so a hook asks THIS build's checks and
+    // never a `disky` found in PATH. Unset when it cannot be told, and an
+    // inherited value is dropped: a hook that needs it then stops by itself.
+    match std::env::current_exe() {
+        Ok(exe) => cmd.env(DISKY_BIN_VAR, exe),
+        Err(_) => cmd.env_remove(DISKY_BIN_VAR),
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return HookResult::Failed(format!("cannot start: {}", e)),
@@ -1228,5 +1388,122 @@ mod tests {
                 Err(e) => panic!("lock not released after drop: {}", e),
             }
         }
+    }
+
+    #[test]
+    fn sha256_matches_the_published_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Two blocks (the padding spills into a second one).
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    fn old_starter_fixture(commit: &str, name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/old-starters")
+            .join(format!("{commit}-{name}"));
+        fs::read(&path).unwrap_or_else(|e| panic!("{}: {}", path.display(), e))
+    }
+
+    #[test]
+    fn every_old_starter_in_the_table_is_the_file_from_its_commit() {
+        for (name, hash, commit) in OLD_STARTERS {
+            assert_eq!(
+                sha256_hex(&old_starter_fixture(commit, name)),
+                hash,
+                "{commit}:{name}"
+            );
+        }
+        let mut hashes: Vec<_> = OLD_STARTERS.iter().map(|(_, h, _)| *h).collect();
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(hashes.len(), OLD_STARTERS.len(), "a hash listed twice");
+    }
+
+    #[test]
+    fn the_current_starters_are_not_old_ones() {
+        for (name, body) in STARTER_HOOKS {
+            let hash = sha256_hex(body.as_bytes());
+            assert!(
+                OLD_STARTERS.iter().all(|(_, old, _)| *old != hash),
+                "{name} is listed as an old starter"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unedited_old_starter_is_refused_and_an_edited_one_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for (name, _, commit) in OLD_STARTERS {
+            let path = dir.join(format!("{commit}-{name}"));
+            fs::write(&path, old_starter_fixture(commit, name)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (problem, detail) = inspect(&path).expect("refused");
+            assert_eq!(problem, HookProblem::OldStarter);
+            assert!(detail.contains("rm '"), "{detail}");
+            assert!(detail.contains("disky guard hooks init"), "{detail}");
+            // One more line and it is the person's own.
+            let mut edited = old_starter_fixture(commit, name);
+            edited.extend_from_slice(b"# mine\n");
+            fs::write(&path, edited).unwrap();
+            assert_eq!(inspect(&path), None, "{commit}:{name} edited");
+        }
+    }
+
+    #[test]
+    fn a_refused_hook_does_not_run_in_a_dry_run_or_with_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let mut old = write_hook(tmp.path(), "10-old", &format!("touch {}", marker.display()));
+        old.status = "old-starter";
+        old.detail = Some("replace it".into());
+        for apply in [false, true] {
+            let mut probe = || Ok(space(GIB));
+            let r = run_hooks(
+                std::slice::from_ref(&old),
+                apply,
+                15 * GIB,
+                Duration::from_secs(5),
+                &mut probe,
+            )
+            .unwrap();
+            assert_eq!(r.records[0].status, HookStatus::Refused);
+            assert_eq!(r.records[0].line(), "10-old  refused: replace it");
+            assert!(!marker.exists(), "apply={apply}");
+        }
+    }
+
+    #[test]
+    fn the_hook_is_given_the_disky_that_runs_it_whatever_the_environment_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("bin");
+        let hook = write_hook(
+            tmp.path(),
+            "10-bin",
+            &format!("printf '%s' \"$DISKY_BIN\" > {}\necho 1", out.display()),
+        );
+        // A DISKY_BIN already in the environment is replaced, not trusted.
+        std::env::set_var(DISKY_BIN_VAR, "/somewhere/else/disky");
+        let mut probe = || Ok(space(GIB));
+        run_hooks(&[hook], true, 15 * GIB, Duration::from_secs(5), &mut probe).unwrap();
+        std::env::remove_var(DISKY_BIN_VAR);
+        assert_eq!(
+            PathBuf::from(fs::read_to_string(&out).unwrap()),
+            std::env::current_exe().unwrap()
+        );
     }
 }
