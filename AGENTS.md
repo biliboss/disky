@@ -48,7 +48,7 @@ disky cleanup --target node_modules,target --apply            # rm -rf
 disky cleanup --target node_modules,target --apply --reversible  # → ~/.Trash
 ```
 
-JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], kept:[Kept], summary:[CategorySummary], total_bytes:N}`.
+JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], kept:[Kept], not_inspected:{own,other}, summary:[CategorySummary], total_bytes:N}`.
 
 **Kept paths** (`src/keep.rs`): every candidate goes through `keep::check`
 when listed and `keep::recheck` right before each delete/move. A symlink on
@@ -61,7 +61,28 @@ a path that changed after listing is skipped (`changed_since_listing`).
 Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
 `volume`; they are not in `records`, `summary` or `total_bytes`, and `--limit`
 counts candidates only. A folder scanned directly on an external volume, with
-no link, is still cleaned. New reasons to keep a path go in `keep::check`.
+no link, is still cleaned. New reasons to keep a path go in `keep::check`
+(about the path) or `keep::from_usage` (about who uses it).
+
+**In use** (`src/in_use.rs`, `src/cleanup.rs`): after the link checks, a
+candidate is kept as `in_use` when a process has, inside it, an open file, its
+working directory, its executable or a mapped file; the detail names up to 3
+processes with pid, then "and N more". `in_use_unknown` when that cannot be
+determined (process table unreadable or timed out, path unresolvable): kept,
+never free. `cleanup::list` reads the process table ONCE
+(`ProcessSnapshot::take`), lazily, only when a candidate passed the link
+checks; `cleanup::apply` runs `in_use::check_now` on each path right before it
+is deleted or moved, in both `--apply` modes (about 130 ms per path on Linux;
+on macOS expect more). The path checked is the real path when the candidate
+goes through a same-volume link. Processes that refuse inspection (permission)
+do not make paths unknown: they are counted in `not_inspected` (`own` = the
+current user's, which earns one warning line in the table; `other` = other
+users', only counted). A directory used only by such a process looks free;
+run as root to see everything. Linux reads `/proc`; macOS calls libproc via
+`libc` (no `lsof`). `cargo run --example in_use_probe [PATH…]` takes one
+read-only snapshot on a real machine and prints time, processes seen, refused
+counts or the error; it never deletes. Unit tests inject failures through
+`cleanup::list_with` / `cleanup::apply_with`.
 
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
