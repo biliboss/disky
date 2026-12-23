@@ -134,6 +134,13 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   `predict`, `tui`, …) open snapshots read-only. A snapshot the current user
   cannot write, such as one created by `sudo disky scan /`, no longer fails
   with "Permission denied".
+- `disky cleanup` stages its target list with INSERT instead of an Appender, so
+  it still works on a read-only snapshot.
+- TUI name truncation keeps a name that fits its column exactly.
+
+### Changed
+- `disky guard` reads free space through `volume::probe`, the same `statvfs`
+  reading as `disky free`.
 
 ### Added
 - `disky free [PATH]` — live `statvfs` probe of the volume holding `PATH`
