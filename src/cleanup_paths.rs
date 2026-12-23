@@ -581,12 +581,21 @@ mod tests {
         // The folder holds a file, which the label allows: the listing is a candidate.
         assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
         let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &|_| Usage::Free, &git);
+        // What is left, measured the way the listing measured the whole.
+        let left = disk_usage(Path::new(&path)).unwrap().bytes;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(applied.removed.is_empty());
         assert_eq!(applied.failed.len(), 1);
         assert_eq!(applied.failed[0].path, path);
-        assert!(applied.failed[0].bytes_removed > 0, "{:?}", applied.failed);
-        assert!(applied.failed[0].bytes_removed < listing.hits[0].bytes);
+        assert!(left > 0, "the locked folder is still there");
+        // How much went before it stopped depends on the order the system lists
+        // the entries in (the locked folder may be first): it is whatever is gone.
+        assert_eq!(
+            applied.failed[0].bytes_removed,
+            listing.hits[0].bytes - left,
+            "{:?}",
+            applied.failed
+        );
     }
 
     #[test]
