@@ -900,6 +900,18 @@ fn run_starter(
     )
 }
 
+/// A starter hook reports `du -sk` of what it frees. `du` counts the folders
+/// themselves too (4 KiB each on ext4, 0 on tmpfs and APFS), so compare the
+/// file bytes written by the test with a little room for folder blocks.
+fn assert_freed(code: i32, reported: &str, file_bytes: u64) {
+    assert_eq!(code, 0, "hook exit code");
+    let freed: u64 = reported.parse().expect("hook prints bytes");
+    assert!(
+        (file_bytes..=file_bytes + (64 << 10)).contains(&freed),
+        "expected about {file_bytes} bytes freed, hook reported {freed}"
+    );
+}
+
 #[test]
 fn starter_hooks_free_idle_work_and_spare_what_is_in_use() {
     if Command::new("lsof").arg("-v").output().is_err() {
@@ -931,14 +943,14 @@ fn starter_hooks_free_idle_work_and_spare_what_is_in_use() {
 
     // Dry run measures and deletes nothing.
     let (code, bytes) = run_starter(&conf, "10-rust-targets", &home, false);
-    assert_eq!((code, bytes.as_str()), (0, "2097152"));
+    assert_freed(code, &bytes, 2097152);
     let (code, bytes) = run_starter(&conf, "20-deps", &home, false);
-    assert_eq!((code, bytes.as_str()), (0, "4194304"));
+    assert_freed(code, &bytes, 4194304);
     assert!(dev.join("idle/target").exists() && dev.join("jsold/node_modules").exists());
 
     // Apply: idle goes, recent and non-Rust stay.
     let (code, bytes) = run_starter(&conf, "10-rust-targets", &home, true);
-    assert_eq!((code, bytes.as_str()), (0, "2097152"));
+    assert_freed(code, &bytes, 2097152);
     assert!(!dev.join("idle/target").exists());
     assert!(dev.join("fresh/target").exists(), "built recently: kept");
     assert!(dev.join("notrust/target").exists(), "no Cargo.toml: kept");
@@ -955,7 +967,8 @@ fn starter_hooks_free_idle_work_and_spare_what_is_in_use() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
     let _ = (holder.kill(), holder.wait());
-    assert_eq!((code, bytes.as_str()), (0, "1048576"), "only the .venv");
+    // only the .venv
+    assert_freed(code, &bytes, 1048576);
     assert!(dev.join("jsold/node_modules").exists(), "open files: kept");
     assert!(!dev.join("jsold/.venv").exists());
     assert!(
@@ -965,7 +978,7 @@ fn starter_hooks_free_idle_work_and_spare_what_is_in_use() {
 
     // Nothing in use any more: it goes.
     let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
-    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert_freed(code, &bytes, 3145728);
     assert!(!dev.join("jsold/node_modules").exists());
     assert!(dev.join("jsnew/node_modules").exists());
 }
@@ -1124,7 +1137,7 @@ fn starter_deps_hook_counts_an_uncommitted_edit_deep_in_the_project_as_activity(
 
     // Idle for real: it would go.
     let (code, bytes) = run_starter(&conf, "20-deps", &home, false);
-    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert_freed(code, &bytes, 3145728);
 
     // An in-place edit of src/a.ts changes that file's mtime only: not src/,
     // not the project root, and there is no commit to touch the git index.
@@ -1160,7 +1173,7 @@ fn starter_deps_hook_spares_a_project_that_is_a_process_working_directory() {
 
     // Stopped: now it is idle and goes.
     let (code, bytes) = run_starter(&conf, "20-deps", &home, true);
-    assert_eq!((code, bytes.as_str()), (0, "3145728"));
+    assert_freed(code, &bytes, 3145728);
     assert!(!dev.join("daemon/node_modules").exists());
 }
 
