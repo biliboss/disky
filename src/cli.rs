@@ -38,6 +38,26 @@ impl From<FormatArg> for Format {
     }
 }
 
+/// Tools whose whole cache `disky cleanup --tool-cache` accepts.
+#[derive(Copy, Clone, Debug, ValueEnum)]
+pub enum ToolCacheArg {
+    Uv,
+    Pnpm,
+    Sccache,
+    Bun,
+}
+
+impl From<ToolCacheArg> for disky::cleanup_paths::ToolCache {
+    fn from(t: ToolCacheArg) -> Self {
+        match t {
+            ToolCacheArg::Uv => Self::Uv,
+            ToolCacheArg::Pnpm => Self::Pnpm,
+            ToolCacheArg::Sccache => Self::Sccache,
+            ToolCacheArg::Bun => Self::Bun,
+        }
+    }
+}
+
 /// Snapshot reference accepted by every query subcommand: `@latest`, a
 /// snapshot ID (`2026-05-15_11-56`), or a filesystem path.
 const SNAPSHOT_HELP: &str = "Snapshot to query: @latest, an ID, or a path";
@@ -158,6 +178,33 @@ pub enum Command {
         /// syntax as a `.diskyignore` line. Repeat the flag for more.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+        /// Check (and with `--apply` remove) this folder instead of a
+        /// snapshot's matches. Repeat for more. Same checks, same order, same
+        /// JSON as a snapshot run; `.diskyignore` is read from each folder up
+        /// to $HOME. Used by the `disky guard` starter hooks.
+        #[arg(
+            long = "path",
+            value_name = "PATH",
+            conflicts_with_all = ["target", "snapshot", "limit", "reversible"]
+        )]
+        path: Vec<String>,
+        /// With `--path` style input: read the folders from stdin, separated
+        /// by NUL bytes (`find -print0`, `printf '%s\0'`).
+        #[arg(
+            long,
+            conflicts_with_all = ["target", "snapshot", "limit", "reversible"]
+        )]
+        paths_stdin0: bool,
+        /// The folders are the whole cache of this tool, which fills it again
+        /// by itself (no lockfile to look for); every other check still
+        /// applies. Needs `--path` or `--paths-stdin0`.
+        #[arg(long, value_enum, value_name = "TOOL")]
+        tool_cache: Option<ToolCacheArg>,
+        /// Print only the bytes freed (or that would be) as an integer; each
+        /// kept folder goes to stderr as `kept <reason> <path>: <detail>`.
+        /// For shell scripts. Needs `--path` or `--paths-stdin0`.
+        #[arg(long)]
+        raw: bool,
     },
 
     /// Keep free disk space above a threshold. With no subcommand, show the

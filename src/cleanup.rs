@@ -1,6 +1,7 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
+use crate::cleanup_paths::ToolCache;
 use crate::git_check::{self, GitCheck, Lookahead};
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
@@ -1244,7 +1245,7 @@ pub struct NotInspectedCount {
 }
 
 impl NotInspectedCount {
-    fn of(snapshot: &ProcessSnapshot) -> Self {
+    pub(crate) fn of(snapshot: &ProcessSnapshot) -> Self {
         let own = snapshot.not_inspected.iter().filter(|n| n.own).count();
         NotInspectedCount {
             own,
@@ -1685,39 +1686,7 @@ pub fn apply_with_git(
             applied.kept.push(kept);
             continue;
         }
-        let fresh_rules = match rules.reload() {
-            Ok(fresh_rules) => fresh_rules,
-            Err(e) => {
-                applied
-                    .kept
-                    .push(Kept::unresolvable(&h.path, e.to_string()));
-                continue;
-            }
-        };
-        if let Some(kept) =
-            keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh_rules, Below::OnDisk)
-        {
-            applied.kept.push(kept);
-            continue;
-        }
-        // Evidence can vanish and a hand-made file can appear after listing:
-        // judge again, on disk, at the real path.
-        if let Verdict::Keep(kept) =
-            rebuild::judge(&h.path, Path::new(checked_path(h)), UserData::Disk)
-        {
-            applied.kept.push(kept);
-            continue;
-        }
-        let finding = git.check(Path::new(checked_path(h)), git_check::DEFAULT_TIMEOUT);
-        if let Some(kept) = keep::from_git(&h.path, finding) {
-            applied.kept.push(kept);
-            continue;
-        }
-        if let Some(kept) = unfinished_work(h, git) {
-            applied.kept.push(kept);
-            continue;
-        }
-        if let Some(kept) = keep::from_usage(&h.path, fresh(Path::new(checked_path(h)))) {
+        if let Err(kept) = check_before_delete(h, Origin::Rules, rules, fresh, git) {
             applied.kept.push(kept);
             continue;
         }
@@ -1740,6 +1709,70 @@ pub fn apply_with_git(
         }
     }
     Ok(applied)
+}
+
+/// Which "does a tool put it back?" check a candidate gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The folder-by-folder rules of [`crate::rebuild`] (lockfile, marker).
+    Rules,
+    /// A whole cache of one tool, named by the caller (see
+    /// [`crate::cleanup_paths::ToolCache`]).
+    ToolCache(ToolCache),
+}
+
+/// Every check that runs on a candidate right before it is deleted or moved,
+/// after the links ([`keep::recheck`]): `.diskyignore` and `--exclude` (read
+/// afresh, folders inside the candidate walked on disk), the label
+/// ([`Origin`]), git, then a fresh look at the processes. The first that keeps
+/// the path ends the run for it. `Ok` carries how the folder comes back.
+///
+/// `disky cleanup` runs this before each delete, and `disky cleanup --path`
+/// (hooks of `disky guard`) runs it both when it lists and before each delete,
+/// so the two commands cannot disagree about what may go.
+// `Kept` is the whole answer and is returned at most once per path: boxing it
+// would only add noise.
+#[allow(clippy::result_large_err)]
+pub(crate) fn check_before_delete(
+    h: &CleanupHit,
+    origin: Origin,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
+) -> Result<Option<Rebuild>, Kept> {
+    let fresh_rules = rules
+        .reload()
+        .map_err(|e| Kept::unresolvable(&h.path, e.to_string()))?;
+    if let Some(kept) =
+        keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh_rules, Below::OnDisk)
+    {
+        return Err(kept);
+    }
+    // Evidence can vanish and a hand-made file can appear after listing:
+    // judge again, on disk, at the real path.
+    let checked = Path::new(checked_path(h));
+    let verdict = match origin {
+        Origin::Rules => rebuild::judge(&h.path, checked, UserData::Disk),
+        Origin::ToolCache(tool) => tool.judge(&h.path, checked),
+    };
+    let rebuilt = match verdict {
+        Verdict::Rebuilt(rebuilt) => Some(rebuilt),
+        Verdict::Keep(kept) => return Err(kept),
+    };
+    let finding = match origin {
+        Origin::Rules => git.check(checked, git_check::DEFAULT_TIMEOUT),
+        Origin::ToolCache(_) => git.check_whole_cache(checked, git_check::DEFAULT_TIMEOUT),
+    };
+    if let Some(kept) = keep::from_git(&h.path, finding) {
+        return Err(kept);
+    }
+    if let Some(kept) = unfinished_work(h, git) {
+        return Err(kept);
+    }
+    if let Some(kept) = keep::from_usage(&h.path, fresh(checked)) {
+        return Err(kept);
+    }
+    Ok(rebuilt)
 }
 
 fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {

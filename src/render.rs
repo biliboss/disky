@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cleanup::{CleanupHit, NotInspectedCount};
+use crate::cleanup_paths::RemoveFailure;
 use crate::keep::Kept;
 use crate::query::{DiffRow, DirRow, ExtRow, FileRow, Stats, SCHEMA_VERSION};
 
@@ -335,13 +336,14 @@ pub fn cleanup(
     kept: &[Kept],
     not_inspected: NotInspectedCount,
     applied: Option<&[String]>,
+    failed: Option<&[RemoveFailure]>,
     format: Format,
 ) -> Result<()> {
     let summary = crate::cleanup::summarise(hits);
     let total_bytes: u64 = summary.iter().map(|s| s.bytes).sum();
 
     if format.is_machine() {
-        let payload = json!({
+        let mut payload = json!({
             "schema_version": SCHEMA_VERSION,
             "kind": "cleanup",
             "applied": applied.is_some(),
@@ -352,6 +354,10 @@ pub fn cleanup(
             "summary": summary,
             "total_bytes": total_bytes,
         });
+        // Only `cleanup --path` can fail part-way and say so.
+        if let Some(failed) = failed {
+            payload["failed"] = json!(failed);
+        }
         if matches!(format, Format::Ndjson) {
             // Candidates first, then kept paths; a kept line is told apart by
             // its `reason` field.
@@ -360,6 +366,9 @@ pub fn cleanup(
             }
             for k in kept {
                 println!("{}", serde_json::to_string(k)?);
+            }
+            for f in failed.unwrap_or(&[]) {
+                println!("{}", serde_json::to_string(f)?);
             }
         } else {
             println!("{}", serde_json::to_string(&payload)?);
@@ -412,6 +421,15 @@ pub fn cleanup(
                 println!("    volume:    {volume}");
             }
         }
+    }
+    for f in failed.unwrap_or(&[]) {
+        println!();
+        println!(
+            "FAILED  {}: {} ({} removed before it stopped)",
+            f.path,
+            f.error,
+            format_size(f.bytes_removed, BINARY)
+        );
     }
     if let Some(warning) = not_inspected_warning(not_inspected) {
         println!();

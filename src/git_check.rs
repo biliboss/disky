@@ -210,9 +210,31 @@ impl GitCheck {
             .expect("one answer per path")
     }
 
+    /// [`GitCheck::check`] for the whole cache of a tool (see
+    /// `cleanup_paths::ToolCache`): the tool put any repository inside it
+    /// there (uv writes an empty `.git` file in `sdists-v*` and keeps clones
+    /// of git dependencies), so one inside is not a reason to keep the folder.
+    /// Files a repository ABOVE the folder tracks still are.
+    pub fn check_whole_cache(&self, path: &Path, timeout: Duration) -> Finding {
+        self.check_many_with(&[path.to_path_buf()], timeout, false)
+            .pop()
+            .expect("one answer per path")
+    }
+
     /// Many folders: the answers come in the same order. Folders in the same
     /// repository are asked in one git call.
     pub fn check_many(&self, paths: &[PathBuf], timeout: Duration) -> Vec<Finding> {
+        self.check_many_with(paths, timeout, true)
+    }
+
+    /// [`GitCheck::check_many`], looking for repositories inside the folders
+    /// only when `repos_inside` (a repository inside is then `NestedRepo`).
+    fn check_many_with(
+        &self,
+        paths: &[PathBuf],
+        timeout: Duration,
+        repos_inside: bool,
+    ) -> Vec<Finding> {
         let deadline = Instant::now() + timeout;
         let mut findings: Vec<Option<Finding>> = vec![None; paths.len()];
 
@@ -240,6 +262,7 @@ impl GitCheck {
             .enumerate()
             .filter_map(|(i, r)| {
                 r.as_ref()
+                    .filter(|_| repos_inside)
                     .map(|(real, _)| (i, find_nested_repo(real, deadline)))
             })
             .collect();

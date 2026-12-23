@@ -70,6 +70,127 @@ fn emit_error(err: &DiskyError, format: Format) {
     }
 }
 
+struct CleanupPathsArgs {
+    paths: Vec<String>,
+    stdin0: bool,
+    tool_cache: Option<disky::cleanup_paths::ToolCache>,
+    apply: bool,
+    raw: bool,
+    exclude: Vec<String>,
+    format: Format,
+}
+
+/// `disky cleanup --path / --paths-stdin0`: the cleanup checks for folders the
+/// caller names (see `disky::cleanup_paths`).
+fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
+    use disky::cleanup::Origin;
+    use disky::cleanup_paths as by_path;
+    use disky::git_check::GitCheck;
+    use disky::in_use::{self, ProcessSnapshot};
+    use disky::keep::Kept;
+    use std::io::Read;
+
+    // `.diskyignore` is read from each folder up to $HOME: without HOME that
+    // cannot be done, and not reading them would delete what they protect.
+    if !matches!(std::env::var_os("HOME"), Some(h) if !h.is_empty()) {
+        return Err(DiskyError::io(
+            "HOME is not set, so the .diskyignore files cannot be read; nothing was deleted",
+        )
+        .into());
+    }
+    let mut paths = args.paths;
+    let mut kept: Vec<Kept> = Vec::new();
+    if args.stdin0 {
+        let mut input = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut input)
+            .map_err(|e| DiskyError::io(format!("read stdin: {e}")))?;
+        for raw in input.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            match std::str::from_utf8(raw) {
+                Ok(text) => paths.push(text.to_string()),
+                Err(_) => kept.push(Kept::unresolvable(
+                    &String::from_utf8_lossy(raw),
+                    "the path is not valid text, so disky cannot name it safely; left alone"
+                        .to_string(),
+                )),
+            }
+        }
+    }
+    // A trailing slash names the same folder; keep `/` itself as it is.
+    for p in &mut paths {
+        while p.len() > 1 && p.ends_with('/') {
+            p.pop();
+        }
+    }
+    let rules = disky::ignore::Exclusions::load(None, &args.exclude)?;
+    let origin = match args.tool_cache {
+        Some(tool) => Origin::ToolCache(tool),
+        None => Origin::Rules,
+    };
+    let git = GitCheck::new();
+    let listing = by_path::list_paths(
+        &paths,
+        origin,
+        &rules,
+        &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+        &git,
+    );
+    let mut hits = listing.hits;
+    kept.extend(listing.kept);
+    let mut failed = Vec::new();
+    let removed = if args.apply {
+        let applied = by_path::apply_paths(
+            &hits,
+            origin,
+            &rules,
+            &|path| in_use::check_now(path, in_use::DEFAULT_TIMEOUT),
+            &git,
+        );
+        failed = applied.failed;
+        kept.extend(applied.kept);
+        hits = applied.removed;
+        Some(hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>())
+    } else {
+        None
+    };
+    if args.raw {
+        let total: u64 = hits.iter().map(|h| h.bytes).sum::<u64>()
+            + failed.iter().map(|f| f.bytes_removed).sum::<u64>();
+        println!("{total}");
+        let one_line = |text: &str| text.replace(['\n', '\r'], " ");
+        for k in &kept {
+            eprintln!(
+                "kept {} {}: {}",
+                k.reason.as_str(),
+                one_line(&k.path),
+                one_line(&k.detail)
+            );
+        }
+        for f in &failed {
+            eprintln!("failed {}: {}", one_line(&f.path), one_line(&f.error));
+        }
+    } else {
+        render::cleanup(
+            &hits,
+            &kept,
+            listing.not_inspected,
+            removed.as_deref(),
+            Some(&failed),
+            args.format,
+        )?;
+    }
+    if let Some(first) = failed.first() {
+        return Err(DiskyError::io(format!(
+            "{} folder(s) could not be removed, the first: {}: {}",
+            failed.len(),
+            first.path,
+            first.error
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn open_snapshot(spec: &str) -> anyhow::Result<duckdb::Connection> {
     let path = snapshots::resolve(spec)?;
     db::open_read_only(&path)
@@ -206,7 +327,30 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             apply,
             reversible,
             exclude,
+            path,
+            paths_stdin0,
+            tool_cache,
+            raw,
         } => {
+            if !path.is_empty() || paths_stdin0 {
+                return cleanup_paths(CleanupPathsArgs {
+                    paths: path,
+                    stdin0: paths_stdin0,
+                    tool_cache: tool_cache.map(Into::into),
+                    apply,
+                    raw,
+                    exclude,
+                    format,
+                });
+            }
+            if tool_cache.is_some() || raw {
+                return Err(DiskyError::new(
+                    ExitCode::Usage,
+                    "usage error",
+                    "--tool-cache and --raw need --path or --paths-stdin0",
+                )
+                .into());
+            }
             let conn = open_snapshot(&snapshot)?;
             // Read the ignore files first: if one cannot be read, nothing is
             // listed and nothing is deleted.
@@ -243,7 +387,14 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             } else {
                 None
             };
-            render::cleanup(&hits, &kept, not_inspected, removed.as_deref(), format)?;
+            render::cleanup(
+                &hits,
+                &kept,
+                not_inspected,
+                removed.as_deref(),
+                None,
+                format,
+            )?;
         }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;
