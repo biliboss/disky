@@ -3,36 +3,51 @@
 #
 # Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
 # Print the bytes freed (or that would be freed) as the last line. Exit 75
-# to skip because the tool is in use. Edit freely: disky never rewrites it.
+# to skip because the tool is in use. A hook you edit is yours: disky never
+# rewrites it.
+#
+# This hook only CHOOSES candidates: a Cargo.toml beside the folder and nothing
+# built for IDLE_DAYS. Whether a folder may go is decided by disky, with the
+# same checks as `disky cleanup` (a link to another volume, .diskyignore, files
+# git tracks, evidence that cargo rebuilds it, a process using it), asked again
+# right before each delete. DISKY_BIN is the disky that runs the guard; without
+# it this hook deletes nothing.
 IDLE_DAYS=7
 set -- "$HOME/Developer"   # roots to look under; add more paths here
 
-results=$(
+[ -n "${DISKY_BIN:-}" ] && [ -x "$DISKY_BIN" ] || {
+  echo "DISKY_BIN does not name the disky that runs the guard; nothing was deleted" >&2
+  exit 1
+}
+err=$(mktemp "${TMPDIR:-/tmp}/disky-hook.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
+apply=
+[ "${DISKY_APPLY:-0}" = 1 ] && apply=--apply
+NL='
+'
+
+bytes=$(
   for root in "$@"; do
     [ -d "$root" ] || continue
-    find "$root" -xdev \( -name node_modules -o -name .git \) -prune -o \
+    # A path with a newline in it cannot be told apart from two lines: skip it.
+    find "$root" -xdev \( -name node_modules -o -name .git -o -path "*$NL*" \) -prune -o \
       -type d -name target -print -prune 2>/dev/null
   done | while IFS= read -r t; do
     [ -f "$(dirname "$t")/Cargo.toml" ] || continue
     # Built recently: leave it.
     [ -z "$(find "$t" -type f -mtime -$IDLE_DAYS -print -quit 2>/dev/null)" ] || continue
-    # cargo holds .cargo-lock open while it builds.
-    if [ -n "$(find "$t" -maxdepth 3 -name .cargo-lock -exec lsof -t -- {} + 2>/dev/null)" ]; then
-      echo busy
-      continue
-    fi
-    kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
-    if [ "${DISKY_APPLY:-0}" = 1 ]; then
-      rm -rf -- "$t" || continue
-    fi
-    echo "$kb"
-  done
+    printf '%s\0' "$t"
+  done | "$DISKY_BIN" cleanup --paths-stdin0 $apply --raw --format text 2>"$err"
 )
-
-bytes=$(printf '%s\n' "$results" | awk '/^[0-9]+$/ {s += $1} END {printf "%d", s * 1024}')
-busy=$(printf '%s\n' "$results" | grep -c '^busy$')
-if [ "$bytes" -eq 0 ] && [ "$busy" -gt 0 ]; then
-  echo "cargo holds a build lock in $busy target dir(s)" >&2
+status=$?
+if [ "$status" -ne 0 ]; then
+  msg=$(grep -m 1 '^error' "$err") || msg=$(tail -n 1 "$err")
+  echo "disky cleanup failed (exit $status): $msg" >&2
+  exit 1
+fi
+# Nothing freed and a process uses something: the tool is in use.
+if [ "${bytes:-0}" -eq 0 ] && grep -q '^kept in_use' "$err"; then
+  grep -m 1 '^kept in_use' "$err" | sed 's/^kept //' >&2
   exit 75
 fi
-echo "$bytes"
+echo "${bytes:-0}"

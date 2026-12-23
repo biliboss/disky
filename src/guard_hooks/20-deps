@@ -3,17 +3,36 @@
 #
 # Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
 # Print the bytes freed (or that would be freed) as the last line. Exit 75
-# to skip because the tool is in use. Edit freely: disky never rewrites it.
+# to skip because the tool is in use. A hook you edit is yours: disky never
+# rewrites it.
+#
+# This hook only CHOOSES candidates: projects with no edit, git activity or
+# running process for IDLE_DAYS. Whether a folder may go is decided by disky,
+# with the same checks as `disky cleanup` (a link to another volume,
+# .diskyignore, files git tracks, evidence that npm or python rebuilds it, a
+# process using it), asked again right before each delete. Folders that
+# cleanup does not recognise (a pnpm or yarn node_modules, a venv with a script
+# somebody wrote) are kept. DISKY_BIN is the disky that runs the guard; without
+# it this hook deletes nothing.
 IDLE_DAYS=14
 set -- "$HOME/Developer"   # roots to look under; add more paths here
 
-# The outermost node_modules/.venv that any process has open.
-INUSE=$(lsof -n 2>/dev/null | awk '{
-  if (match($0, /\/(node_modules|\.venv)(\/|$)/)) {
-    p = substr($0, 1, RSTART + RLENGTH - 1); sub(/\/$/, "", p)
-    sub(/^.* \//, "/", p); print p
-  }
-}' | sort -u)
+[ -n "${DISKY_BIN:-}" ] && [ -x "$DISKY_BIN" ] || {
+  echo "DISKY_BIN does not name the disky that runs the guard; nothing was deleted" >&2
+  exit 1
+}
+# Only ever skips a project, never frees one: disky looks inside node_modules
+# and .venv, this looks at the whole project.
+command -v lsof >/dev/null 2>&1 || {
+  echo "lsof is needed to see which projects a running process works in; nothing was deleted" >&2
+  exit 1
+}
+err=$(mktemp "${TMPDIR:-/tmp}/disky-hook.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
+apply=
+[ "${DISKY_APPLY:-0}" = 1 ] && apply=--apply
+NL='
+'
 
 # The working directory of every running process: a daemon started inside a
 # project holds no file open under node_modules, only its cwd.
@@ -34,17 +53,16 @@ recent() {
   return 1
 }
 
-results=$(
+bytes=$(
   for root in "$@"; do
     [ -d "$root" ] || continue
-    find "$root" -xdev -type d \( -name node_modules -o -name .venv \) -prune -print 2>/dev/null
+    # A path with a newline in it cannot be told apart from two lines: skip it.
+    find "$root" -xdev \( -path "*$NL*" \) -prune -o \
+      -type d \( -name node_modules -o -name .venv \) -prune -print 2>/dev/null
   done | while IFS= read -r d; do
     parent=$(dirname "$d")
-    # lsof prints real paths (/private/tmp), find prints the path it walked
-    # (/tmp): compare the real one, or a link would hide an open directory.
-    real=$(cd "$d" 2>/dev/null && pwd -P) || continue
     realparent=$(cd "$parent" 2>/dev/null && pwd -P) || continue
-    if printf '%s\n' "$INUSE" | grep -qxF -- "$real" || running_in "$realparent" || recent "$parent"; then
+    if running_in "$realparent" || recent "$parent"; then
       continue
     fi
     # A workspace member: judge by the repo root too.
@@ -52,12 +70,17 @@ results=$(
     if [ -n "$top" ] && recent "$top"; then
       continue
     fi
-    kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
-    if [ "${DISKY_APPLY:-0}" = 1 ]; then
-      rm -rf -- "$d" || continue
-    fi
-    echo "$kb"
-  done
+    printf '%s\0' "$d"
+  done | "$DISKY_BIN" cleanup --paths-stdin0 $apply --raw --format text 2>"$err"
 )
-
-printf '%s\n' "$results" | awk '/^[0-9]+$/ {s += $1} END {printf "%d\n", s * 1024}'
+status=$?
+if [ "$status" -ne 0 ]; then
+  msg=$(grep -m 1 '^error' "$err") || msg=$(tail -n 1 "$err")
+  echo "disky cleanup failed (exit $status): $msg" >&2
+  exit 1
+fi
+if [ "${bytes:-0}" -eq 0 ] && grep -q '^kept in_use' "$err"; then
+  grep -m 1 '^kept in_use' "$err" | sed 's/^kept //' >&2
+  exit 75
+fi
+echo "${bytes:-0}"

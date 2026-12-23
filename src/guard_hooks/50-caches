@@ -1,35 +1,68 @@
 #!/bin/sh
-# disky guard hook: Chrome, GoogleUpdater, sccache and bun download caches.
+# disky guard hook: sccache and bun download caches.
 #
 # Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
 # Print the bytes freed (or that would be freed) as the last line. Exit 75
-# to skip because the tool is in use. Edit freely: disky never rewrites it.
+# to skip because the tool is in use. A hook you edit is yours: disky never
+# rewrites it.
+#
+# Both are whole tool caches that the tool fills again by itself. Whether one
+# may go is decided by disky, with the checks of `disky cleanup` (a link to
+# another volume, .diskyignore, a process using a file in it), asked again
+# right before the delete; a running sccache server or `bun install` also makes
+# this hook skip it. A browser's cache is NOT here: the browser is not a tool
+# that rebuilds it on request, and no check can tell it is idle.
+# DISKY_BIN is the disky that runs the guard; without it this hook deletes
+# nothing.
+[ -n "${DISKY_BIN:-}" ] && [ -x "$DISKY_BIN" ] || {
+  echo "DISKY_BIN does not name the disky that runs the guard; nothing was deleted" >&2
+  exit 1
+}
+err=$(mktemp "${TMPDIR:-/tmp}/disky-hook.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
+apply=
+[ "${DISKY_APPLY:-0}" = 1 ] && apply=--apply
+
 bytes=0
 skipped=0
+reason=
+failure=
 
-# free_dir DIR [pgrep args]: skip DIR while a matching process runs.
-free_dir() {
-  dir=$1
-  shift
+# free_cache TOOL DIR [pgrep args]: skip DIR while a matching process runs.
+free_cache() {
+  tool=$1
+  dir=$2
+  shift 2
   [ -d "$dir" ] || return 0
   if [ $# -gt 0 ] && pgrep "$@" >/dev/null 2>&1; then
     skipped=$((skipped + 1))
+    [ -n "$reason" ] || reason="$tool is running"
     return 0
   fi
-  kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
-  if [ "${DISKY_APPLY:-0}" = 1 ]; then
-    rm -rf -- "$dir" || return 0
+  out=$("$DISKY_BIN" cleanup --path "$dir" --tool-cache "$tool" $apply --raw --format text 2>"$err")
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    msg=$(grep -m 1 '^error' "$err") || msg=$(tail -n 1 "$err")
+    failure="disky cleanup failed (exit $status): $msg"
+    return 0
   fi
-  bytes=$((bytes + ${kb:-0} * 1024))
+  if grep -q '^kept in_use' "$err"; then
+    skipped=$((skipped + 1))
+    [ -n "$reason" ] || reason=$(grep -m 1 '^kept in_use' "$err" | sed 's/^kept //')
+    return 0
+  fi
+  bytes=$((bytes + ${out:-0}))
 }
 
-free_dir "$HOME/Library/Caches/Google/Chrome" -x "Google Chrome"
-free_dir "$HOME/Library/Application Support/Google/GoogleUpdater/crx_cache" -x GoogleUpdater
-free_dir "$HOME/Library/Caches/Mozilla.sccache" -x sccache
-free_dir "$HOME/.bun/install/cache" -f 'bun (install|add|update)'
+free_cache sccache "$HOME/Library/Caches/Mozilla.sccache" -x sccache
+free_cache bun "$HOME/.bun/install/cache" -f 'bun (install|add|update)'
 
+if [ -n "$failure" ]; then
+  echo "$failure" >&2
+  exit 1
+fi
 if [ "$bytes" -eq 0 ] && [ "$skipped" -gt 0 ]; then
-  echo "$skipped cache(s) belong to a running tool" >&2
+  echo "$reason" >&2
   exit 75
 fi
 echo "$bytes"
