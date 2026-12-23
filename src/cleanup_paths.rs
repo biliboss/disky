@@ -12,13 +12,16 @@
 //! path's folder up to `$HOME`, plus `$HOME/.diskyignore`.
 //!
 //! A snapshot run sizes a folder from the snapshot. Here the folder is
-//! measured on disk, as the bytes that removing it frees (see [`disk_usage`]),
-//! and measured again right before it is removed, so the number a hook prints
-//! is what was removed.
+//! measured on disk (see [`crate::disk_use`]): `bytes` is the blocks it takes,
+//! `expected_freed_bytes` what removing it is expected to free (a clone shared
+//! with a file that stays frees nothing). It is measured again right before the
+//! folder is removed, so the number a hook prints is what was freed.
 
 use crate::cleanup::{
-    check_before_delete, CleanupHit, FreshCheck, Listing, NotInspectedCount, Origin, TARGETS,
+    check_before_delete, check_before_delete_measuring, measure_hits, sort_hits, CleanupHit,
+    Expected, FreshCheck, Listing, NotInspectedCount, Origin, TARGETS,
 };
+use crate::disk_use::{self, FolderUse};
 use crate::git_check::GitCheck;
 use crate::ignore::Exclusions;
 use crate::in_use::{ProcessSnapshot, SnapshotError, Usage};
@@ -26,9 +29,7 @@ use crate::keep::{self, Checked, KeepReason, Kept};
 use crate::rebuild::{Label, Rebuild, Verdict};
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// The whole cache of a tool that fills it again by itself. These folders have
@@ -163,52 +164,6 @@ impl ToolCache {
     }
 }
 
-/// What removing a folder frees, measured on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DiskUse {
-    pub bytes: u64,
-    pub files: u64,
-}
-
-/// Bytes a removal of `path` frees and the number of files, read from the
-/// disk: blocks actually allocated (`st_blocks`, so a sparse file counts what
-/// it takes), the folders themselves, links not followed. A file with several
-/// hard links frees its blocks only when every link is inside `path`, so it
-/// counts once, when its last link is seen. An unreadable folder is an error:
-/// the number would be a guess.
-pub fn disk_usage(path: &Path) -> io::Result<DiskUse> {
-    let mut usage = DiskUse::default();
-    // (device, inode) -> (links not seen yet, blocks in bytes)
-    let mut shared: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
-    let mut stack = vec![path.to_path_buf()];
-    usage.bytes += std::fs::symlink_metadata(path)?.blocks() * 512;
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            let bytes = meta.blocks() * 512;
-            if meta.is_dir() {
-                usage.bytes += bytes;
-                stack.push(entry.path());
-                continue;
-            }
-            usage.files += 1;
-            if meta.nlink() <= 1 || !meta.is_file() {
-                usage.bytes += bytes;
-                continue;
-            }
-            let slot = shared
-                .entry((meta.dev(), meta.ino()))
-                .or_insert((meta.nlink(), bytes));
-            slot.0 -= 1;
-            if slot.0 == 0 {
-                usage.bytes += slot.1;
-            }
-        }
-    }
-    Ok(usage)
-}
-
 /// The category a path is listed under: the cleanup target its name belongs to
 /// (`node_modules`, `venv`, …), the tool for a tool cache, else its own name.
 fn category_of(path: &Path, origin: Origin) -> String {
@@ -229,7 +184,7 @@ fn category_of(path: &Path, origin: Origin) -> String {
 // `Kept` is the whole answer and is returned at most once per path: boxing it
 // would only add noise.
 #[allow(clippy::result_large_err)]
-fn measured(path: &str, usage: io::Result<DiskUse>) -> Result<DiskUse, Kept> {
+fn measured(path: &str, usage: io::Result<FolderUse>) -> Result<FolderUse, Kept> {
     usage.map_err(|e| {
         Kept::unresolvable(
             path,
@@ -253,6 +208,7 @@ pub fn list_paths(
         hits: Vec::new(),
         kept: Vec::new(),
         not_inspected: NotInspectedCount::default(),
+        expected: Expected::default(),
     };
     let taken: RefCell<Option<Result<ProcessSnapshot, SnapshotError>>> = RefCell::new(None);
     let usage = |dir: &Path| -> Usage {
@@ -263,6 +219,7 @@ pub fn list_paths(
         }
     };
     let mut seen: Vec<&str> = Vec::new();
+    let mut candidates: Vec<CleanupHit> = Vec::new();
     for path in paths {
         let path = path.as_str();
         if seen.contains(&path) {
@@ -274,6 +231,7 @@ pub fn list_paths(
             path: path.to_string(),
             bytes: 0,
             files: 0,
+            expected_freed_bytes: None,
             link: None,
             real_path: None,
             rebuild: None,
@@ -297,20 +255,30 @@ pub fn list_paths(
             }
             Ok(rebuilt) => hit.rebuild = rebuilt,
         }
-        let checked = hit.real_path.clone().unwrap_or_else(|| hit.path.clone());
-        match measured(path, disk_usage(Path::new(&checked))) {
+        candidates.push(hit);
+    }
+    // Measured once, as one set, after the checks: a folder that was kept is
+    // never measured, and a clone or hard link shared by two candidates is
+    // seen as shared.
+    let measure = measure_hits(&candidates);
+    let mut position = Vec::new();
+    for (i, mut hit) in candidates.into_iter().enumerate() {
+        match measured(&hit.path, measure.alone(i)) {
             Ok(u) => {
-                hit.bytes = u.bytes;
+                hit.bytes = u.allocated;
                 hit.files = u.files;
+                hit.expected_freed_bytes = u.freed;
                 listing.hits.push(hit);
+                position.push(i);
             }
             Err(kept) => listing.kept.push(kept),
         }
     }
+    listing.expected = Expected::together(&listing.hits, &measure, &position);
     if let Some(Ok(snapshot)) = taken.borrow().as_ref() {
         listing.not_inspected = NotInspectedCount::of(snapshot);
     }
-    listing.hits.sort_by_key(|h| std::cmp::Reverse(h.bytes));
+    sort_hits(&mut listing.hits);
     listing
 }
 
@@ -319,8 +287,11 @@ pub fn list_paths(
 pub struct RemoveFailure {
     pub path: String,
     pub error: String,
-    /// What was removed before it stopped.
+    /// What was removed before it stopped, in disk blocks (like `bytes`).
     pub bytes_removed: u64,
+    /// What that freed, as measured before and after (like
+    /// `expected_freed_bytes`); `None` when either could not be measured.
+    pub expected_freed_bytes: Option<u64>,
 }
 
 /// What [`apply_paths`] did.
@@ -366,12 +337,20 @@ pub fn apply_paths(
             applied.kept.push(kept);
             continue;
         }
-        if let Err(kept) = check_before_delete(h, origin, rules, fresh, git) {
-            applied.kept.push(kept);
-            continue;
-        }
         let checked = h.real_path.as_deref().unwrap_or(&h.path);
-        let before = match measured(&h.path, disk_usage(Path::new(checked))) {
+        // The measuring (slow on a big folder) goes before the look at the
+        // processes, which stays the last check before the removal. It reads the
+        // folder as it is now, so it leaves out what this run already removed.
+        let before = match check_before_delete_measuring(h, origin, rules, fresh, git, || {
+            disk_use::measure_folder(Path::new(checked))
+        }) {
+            Ok((_, before)) => before,
+            Err(kept) => {
+                applied.kept.push(kept);
+                continue;
+            }
+        };
+        let before = match measured(&h.path, before) {
             Ok(u) => u,
             Err(kept) => {
                 applied.kept.push(kept);
@@ -381,21 +360,32 @@ pub fn apply_paths(
         match std::fs::remove_dir_all(&h.path) {
             Ok(()) => {
                 let mut done = h.clone();
-                done.bytes = before.bytes;
+                done.bytes = before.allocated;
                 done.files = before.files;
+                done.expected_freed_bytes = before.freed;
                 applied.removed.push(done);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && !Path::new(checked).exists() => {}
             Err(e) => {
-                let left = match disk_usage(Path::new(checked)) {
-                    Ok(u) => u.bytes,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-                    Err(_) => before.bytes,
+                let left = match disk_use::measure_folder(Path::new(checked)) {
+                    Ok(u) => Some(u),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Some(FolderUse {
+                        files: 0,
+                        allocated: 0,
+                        freed: Some(0),
+                    }),
+                    Err(_) => None,
                 };
                 applied.failed.push(RemoveFailure {
                     path: h.path.clone(),
                     error: e.to_string(),
-                    bytes_removed: before.bytes.saturating_sub(left),
+                    bytes_removed: before
+                        .allocated
+                        .saturating_sub(left.map_or(before.allocated, |u| u.allocated)),
+                    expected_freed_bytes: match (before.freed, left.and_then(|u| u.freed)) {
+                        (Some(before), Some(left)) => Some(before.saturating_sub(left)),
+                        _ => None,
+                    },
                 });
             }
         }
@@ -474,7 +464,7 @@ mod tests {
         assert_eq!(hit.rebuild.as_ref().unwrap().rebuild_command, "npm ci");
         assert_eq!(hit.files, 2);
         assert!(hit.bytes >= 100_000, "{}", hit.bytes);
-        assert_eq!(hit.bytes, disk_usage(Path::new(&path)).unwrap().bytes);
+        assert_eq!(hit.bytes, disk_use::measure_folder(Path::new(&path)).unwrap().allocated);
     }
 
     #[test]
@@ -629,7 +619,7 @@ mod tests {
         assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
         let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &|_| Usage::Free, &git);
         // What is left, measured the way the listing measured the whole.
-        let left = disk_usage(Path::new(&path)).unwrap().bytes;
+        let left = disk_use::measure_folder(Path::new(&path)).unwrap().allocated;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(applied.removed.is_empty());
         assert_eq!(applied.failed.len(), 1);
@@ -642,29 +632,6 @@ mod tests {
             listing.hits[0].bytes - left,
             "{:?}",
             applied.failed
-        );
-    }
-
-    #[test]
-    fn disk_usage_counts_a_hard_linked_file_only_when_every_link_is_inside() {
-        let w = World::new();
-        let inside = w.home().join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::write(inside.join("a"), vec![1u8; 1 << 20]).unwrap();
-        std::fs::hard_link(inside.join("a"), inside.join("b")).unwrap();
-        // The same data linked from outside is not freed by removing `shared`.
-        let shared = w.home().join("shared");
-        std::fs::create_dir_all(&shared).unwrap();
-        std::fs::write(shared.join("c"), vec![1u8; 1 << 20]).unwrap();
-        std::fs::hard_link(shared.join("c"), w.home().join("outside")).unwrap();
-
-        let both = disk_usage(&inside).unwrap();
-        let one = disk_usage(&shared).unwrap();
-        assert_eq!(both.files, 2);
-        assert!(both.bytes >= 1 << 20, "{both:?}");
-        assert!(
-            one.bytes < 1 << 20,
-            "its data stays through the other link: {one:?}"
         );
     }
 

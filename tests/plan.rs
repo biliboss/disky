@@ -496,7 +496,10 @@ fn an_empty_plan_is_a_valid_plan() {
     let (plan, value) = assert_plan_is_sound(&Validator::new(), &plan_file);
     assert!(plan.steps.is_empty() && plan.kept.is_empty());
     assert_eq!(value["steps"], json!([]));
-    assert_eq!(value["totals"], json!({"steps": 0, "files": 0, "bytes": 0}));
+    assert_eq!(
+        value["totals"],
+        json!({"steps": 0, "files": 0, "bytes": 0, "expected_freed_bytes": 0})
+    );
     assert_eq!(value["not_inspected"], json!({"own": 0, "other": 0}));
 }
 
@@ -838,6 +841,7 @@ fn build_and_the_schema_agree_on_every_reason_with_and_without_the_replacement_c
                     },
                     exclusions: vec![],
                     hits: &[],
+                    expected_freed_bytes: Some(0),
                     kept: &[kept],
                     not_inspected: NotInspectedCount::default(),
                 })
@@ -1102,16 +1106,18 @@ fn base_plan_value() -> Value {
             "exclusions": [{"pattern": "keepme", "source": "--exclude"}],
             "steps": [
                 {"category": "node_modules", "path": "/h/a/node_modules", "bytes": 10, "files": 2,
+                 "expected_freed_bytes": 8,
                  "label": "rebuilt", "rebuild_command": "npm ci", "evidence": "lockfile",
                  "why": "matches"},
                 {"category": "node_modules", "path": "/h/l/node_modules", "bytes": 5, "files": 1,
+                 "expected_freed_bytes": null,
                  "link": "/h/l", "real_path": "/h/r/node_modules",
                  "label": "rebuilt", "rebuild_command": "npm ci", "evidence": "lockfile",
                  "why": "matches"}
             ],
             "kept": [{"path": "/h/k/node_modules", "reason": "in_use", "detail": "in use by node"}],
             "not_inspected": {"own": 0, "other": 1},
-            "totals": {"steps": 2, "files": 3, "bytes": 15}
+            "totals": {"steps": 2, "files": 3, "bytes": 15, "expected_freed_bytes": null}
         })
         .to_string()
         .as_bytes(),

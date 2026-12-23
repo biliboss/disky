@@ -199,6 +199,12 @@ pub struct PlanTotals {
     pub steps: u64,
     pub files: u64,
     pub bytes: u64,
+    /// What is expected to be freed if ALL the steps are removed, measured on
+    /// the disk when the plan was made. Not the sum of the steps' own
+    /// `expected_freed_bytes` (a clone or hard link shared by two steps is
+    /// counted once, when the last of them goes), but never less than the
+    /// biggest one. `null` when it could not be measured.
+    pub expected_freed_bytes: Option<u64>,
 }
 
 /// A plan. See the module docs; the contract is `schema/plan.schema.json`.
@@ -229,6 +235,9 @@ pub struct PlanParts<'a> {
     pub exclusions: Vec<(String, String)>,
     /// The candidates that passed every check, as listed.
     pub hits: &'a [CleanupHit],
+    /// What `hits` are expected to free together
+    /// ([`crate::cleanup::Expected::total`]).
+    pub expected_freed_bytes: Option<u64>,
     pub kept: &'a [Kept],
     pub not_inspected: NotInspectedCount,
 }
@@ -350,17 +359,22 @@ impl Plan {
                 });
             }
         }
+        let left_out_any = !left_out.is_empty();
         kept.extend(left_out);
         // The listing breaks ties between equal sizes in no fixed order; a plan
         // is the same text every time for the same findings.
-        steps.sort_by(|a, b| {
-            (std::cmp::Reverse(a.hit.bytes), &a.hit.path)
-                .cmp(&(std::cmp::Reverse(b.hit.bytes), &b.hit.path))
-        });
+        steps.sort_by(|a, b| crate::cleanup::hit_order(&a.hit, &b.hit));
         kept.sort_by(|a, b| {
             (&a.kept.path, a.kept.reason.as_str()).cmp(&(&b.kept.path, b.kept.reason.as_str()))
         });
-        let totals = totals_of(&steps)?;
+        // The total was measured for all the candidates; a plan without the
+        // ones left out for their name cannot say what the rest frees together.
+        let expected_freed_bytes = if left_out_any {
+            None
+        } else {
+            parts.expected_freed_bytes
+        };
+        let totals = totals_of(&steps, expected_freed_bytes)?;
         let plan = Plan {
             kind: "plan".to_string(),
             format_version: FORMAT_VERSION.to_string(),
@@ -398,6 +412,7 @@ impl Plan {
         })?;
         check_version_and_kind(&value)?;
         check_fields(&value, schema(), schema(), "")?;
+        check_expected_freed_present(&value)?;
         let plan: Plan =
             serde_json::from_value(value).map_err(|e| PlanError::Malformed(e.to_string()))?;
         plan.validate()?;
@@ -461,8 +476,9 @@ impl Plan {
             ));
         }
         self.check_steps()?;
+        self.check_expected_freed()?;
         self.check_kept()?;
-        let expected = totals_of(&self.steps)?;
+        let expected = totals_of(&self.steps, self.totals.expected_freed_bytes)?;
         if self.totals != expected {
             return Err(invalid(
                 "/totals",
@@ -503,6 +519,51 @@ impl Plan {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The relations of `expected_freed_bytes` that need no disk: a step cannot
+    /// free more than the blocks it takes (when `bytes` are blocks), and a total
+    /// that is a number needs a number from every step and is at least the
+    /// biggest of them (removing more never frees less). It is not the sum:
+    /// shared clones and hard links are counted once.
+    fn check_expected_freed(&self) -> Result<(), PlanError> {
+        if self.bytes_basis == BytesBasis::MeasuredOnDisk {
+            for (i, step) in self.steps.iter().enumerate() {
+                if let Some(freed) = step.hit.expected_freed_bytes {
+                    if freed > step.hit.bytes {
+                        return Err(invalid(
+                            format!("/steps/{i}/expected_freed_bytes"),
+                            format!(
+                                "{freed} is more than the {} bytes of blocks the folder takes",
+                                step.hit.bytes
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(total) = self.totals.expected_freed_bytes else {
+            return Ok(());
+        };
+        let mut biggest = 0;
+        for (i, step) in self.steps.iter().enumerate() {
+            match step.hit.expected_freed_bytes {
+                Some(freed) => biggest = biggest.max(freed),
+                None => {
+                    return Err(invalid(
+                        "/totals/expected_freed_bytes",
+                        format!("is a number but step {i} has none: the total of a part that is unknown is unknown"),
+                    ))
+                }
+            }
+        }
+        if total < biggest {
+            return Err(invalid(
+                "/totals/expected_freed_bytes",
+                format!("{total} is less than the {biggest} that one step alone frees"),
+            ));
         }
         Ok(())
     }
@@ -604,11 +665,15 @@ fn plan_kept(kept: Kept) -> PlanKept {
     PlanKept { kept, path_lossy }
 }
 
-fn totals_of(steps: &[PlanStep]) -> Result<PlanTotals, PlanError> {
+fn totals_of(
+    steps: &[PlanStep],
+    expected_freed_bytes: Option<u64>,
+) -> Result<PlanTotals, PlanError> {
     let mut totals = PlanTotals {
         steps: steps.len() as u64,
         files: 0,
         bytes: 0,
+        expected_freed_bytes,
     };
     for step in steps {
         totals.files = totals
@@ -638,6 +703,27 @@ fn why(source: &PlanSource, hit: &CleanupHit) -> String {
         ),
         PlanSource::Paths { .. } => "named by the caller (--path or --paths-stdin0); a tool rebuilds it (see evidence); no check kept it when the plan was made".to_string(),
     }
+}
+
+/// `expected_freed_bytes` is required (a number or `null`): serde reads a
+/// missing one as `null`, which would say "could not be measured" for a plan
+/// that never said so.
+fn check_expected_freed_present(value: &Value) -> Result<(), PlanError> {
+    let missing = |at: String| invalid(at, "is missing (a number, or null when it could not be measured)");
+    if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+        for (i, step) in steps.iter().enumerate() {
+            if step.get("expected_freed_bytes").is_none() {
+                return Err(missing(format!("/steps/{i}/expected_freed_bytes")));
+            }
+        }
+    }
+    if value
+        .get("totals")
+        .is_some_and(|t| t.get("expected_freed_bytes").is_none())
+    {
+        return Err(missing("/totals/expected_freed_bytes".to_string()));
+    }
+    Ok(())
 }
 
 fn check_time(at: &str, text: &str) -> Result<(), PlanError> {
@@ -849,6 +935,7 @@ mod tests {
             path: path.to_string(),
             bytes,
             files,
+            expected_freed_bytes: Some(0),
             link: None,
             real_path: None,
             rebuild: Some(Rebuild {
@@ -876,6 +963,7 @@ mod tests {
             source: snapshot_source(),
             exclusions: vec![("keepme".to_string(), "--exclude".to_string())],
             hits,
+            expected_freed_bytes: Some(0),
             kept,
             not_inspected: NotInspectedCount { own: 1, other: 2 },
         })
@@ -927,7 +1015,8 @@ mod tests {
             PlanTotals {
                 steps: 0,
                 files: 0,
-                bytes: 0
+                bytes: 0,
+                expected_freed_bytes: Some(0)
             }
         );
         assert_eq!(Plan::parse(plan.to_json_pretty().as_bytes()).unwrap(), plan);
@@ -943,6 +1032,7 @@ mod tests {
             },
             exclusions: vec![],
             hits: &[hit("/p/node_modules", 1, 1)],
+            expected_freed_bytes: Some(0),
             kept: &[],
             not_inspected: NotInspectedCount::default(),
         })
@@ -1239,6 +1329,7 @@ mod tests {
             },
             exclusions: vec![],
             hits: &[],
+            expected_freed_bytes: Some(0),
             kept: &[],
             not_inspected: NotInspectedCount::default(),
         })
@@ -1334,6 +1425,7 @@ mod tests {
             source: snapshot_source(),
             exclusions: vec![],
             hits: &[hit("/a/../b/node_modules", 1, 1)],
+            expected_freed_bytes: Some(0),
             kept: &[],
             not_inspected: NotInspectedCount::default(),
         })
@@ -1422,6 +1514,7 @@ mod tests {
             source,
             exclusions: vec![("keepme".to_string(), "--exclude".to_string())],
             hits: &[linked],
+            expected_freed_bytes: Some(0),
             kept: &[kept],
             not_inspected: NotInspectedCount { own: 1, other: 1 },
         })
