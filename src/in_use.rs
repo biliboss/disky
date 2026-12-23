@@ -1198,6 +1198,23 @@ mod tests {
         }
     }
 
+    /// `spawn`, trying again while the file is "text busy": another test thread
+    /// that forked while this one still had the freshly copied file open for
+    /// writing holds a write handle until its own exec, and the kernel refuses to
+    /// run the file meanwhile.
+    fn spawn_retrying(command: &mut Command) -> std::io::Result<std::process::Child> {
+        let mut tries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn quiet(mut command: Command) -> Command {
         command
             .stdin(Stdio::null())
@@ -1229,7 +1246,7 @@ mod tests {
         if std::fs::copy("/bin/sleep", &copy).is_ok() {
             let mut command = quiet(Command::new(&copy));
             command.arg("120");
-            if let Ok(child) = command.spawn() {
+            if let Ok(child) = spawn_retrying(&mut command) {
                 let mut running = Running(child);
                 sleep(Duration::from_millis(300));
                 if matches!(running.0.try_wait(), Ok(None)) {
@@ -1247,7 +1264,7 @@ mod tests {
         command
             .args(["--exact", "in_use::tests::sleeping_helper", "--nocapture"])
             .env("DISKY_IN_USE_HELPER", "1");
-        Running(command.spawn().expect("spawn copied test binary"))
+        Running(spawn_retrying(&mut command).expect("spawn copied test binary"))
     }
 
     /// Not a test: the body the copied test binary runs. Without the variable
