@@ -88,6 +88,53 @@ read-only snapshot on a real machine and prints time, processes seen, refused
 counts or the error; it never deletes. Unit tests inject failures through
 `cleanup::list_with` / `cleanup::apply_with`.
 
+**Git tracked** (`src/git_check.rs`, `src/cleanup.rs`): after the link checks
+and the exclusions, before the in-use check (git is far cheaper than the
+process table), a
+candidate is kept as `git_tracked` when at least one file under it is in the
+index of the repository that CONTAINS it (nearest folder above with a `.git`,
+folder or file; a submodule or linked worktree is its own repository) and is
+still on disk. Staged-but-never-committed counts; an index entry whose file is
+gone from the disk does not. A repository INSIDE the candidate (`.git` folder
+or file anywhere in the tree, or a bare repository) is also `git_tracked`
+(detail names it): blunt on purpose, because telling "everything pushed"
+needs `git status`, which runs clean filters from the repo's own config.
+Measured on one server: 1 of 597 candidate folders had a repo inside (80 held
+tracked files). `git_unknown` when git cannot tell (git missing while a `.git`
+exists above, broken or refused repository, timeout 30 s, path inside a `.git`
+directory or bare repository, unreadable folder): kept, never free. No `.git`
+above and none inside: git is not even run. The detail carries count, one
+example and the repo. Git is run (no crate: `git2` needs a C build, `gix` is
+huge) as `git --no-pager --no-optional-locks -c core.fsmonitor=false -c
+core.hooksPath=/dev/null -c protocol.allow=never ls-files -z --cached --
+:(literal,icase)<path>…` in the repo folder, stdin null, own process group
+killed on timeout, all `GIT_*` variables removed. **Names are matched by the
+disk, not by text:** a git pathspec is case SENSITIVE even with
+`core.ignorecase=true` (index `Build/a.js`, disk `build` → plain
+`-- build` prints nothing → the folder looked free and was deleted; after a
+case-only rename, or with any parent folder whose case differs, on the macOS
+default volume). So the pathspec is `:(literal,icase)` (`literal` keeps `*`,
+`[`, `?`, leading `:` plain; the global `--literal-pathspecs` would turn all
+magic off, so it is NOT used), and each returned entry is assigned to an asked
+folder by following its folders on the disk and comparing device + inode
+(`Ownership`), so a case-sensitive disk with a tracked `Build` and an
+untracked `build` keeps both answers. `icase` folds ASCII only and Unicode has
+NFC/NFD: when any asked folder has a non-ASCII relative path the whole index
+of that repo is read (no pathspec) and decided the same way by the disk
+(about +30 ms per call on a 60 000-file repo). Residual: an ASCII folder
+name that the volume equates with a non-ASCII index spelling (Kelvin sign for
+`k`) is not found. **Security: the
+scanned repo is untrusted.** Plain `git ls-files` runs `core.fsmonitor` from
+`.git/config` (verified on git 2.53; `git status` also runs `filter.*.clean`),
+so never add `status`/`diff` here. Tests prove it with a hostile config and
+mutation-check the guard. `cleanup::list` asks git once per repository for a
+batch of up to 64 candidates (`Lookahead`); `cleanup::apply` asks again per
+path right before the delete. Cost on Linux (dev build): 50 candidates in one
+60 000-file repo: dry run 0.19 s, `--apply` +1 s over the in-use cost (about
+20 ms/path); 50 repos: dry run 0.31 s. Tests inject failures through
+`cleanup::list_with_git` / `cleanup::apply_with_git` and
+`GitCheck::with_program`.
+
 **Exclusions** (`excluded`, `src/ignore.rs` `Exclusions` + `keep::check_excluded`):
 `cleanup` reads the `.diskyignore` files of the scan root and every folder up
 to `$HOME`, plus `$HOME/.diskyignore` even when the scan root is outside HOME,

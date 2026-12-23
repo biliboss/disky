@@ -130,6 +130,40 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ## [Unreleased]
 
 ### Fixed
+- `disky cleanup` no longer deletes or moves a folder that holds files git
+  tracks. A folder called `build`, `dist`, `vendor` or `target` can be source
+  that is committed, and a copy that skipped such folders by name lost tracked
+  files. Now a candidate is kept as `git_tracked` when at least one file under
+  it is in the index of the repository that contains it and is still on disk.
+  Files that were staged and never committed count; an index entry whose file
+  is already gone from the disk does not (there is nothing left to lose). The
+  detail says how many tracked files, gives one example and names the
+  repository. For a submodule or a linked worktree, its own index is the one
+  that counts. A repository *inside* the candidate (a clone, a `.git` file, a
+  bare repository) also keeps it as `git_tracked`, because its commits and
+  changes may exist nowhere else; the detail names that repository. A folder
+  that git ignores, or that lies outside any repository, is cleaned as before.
+  If git cannot tell (git is not installed while a `.git` exists above, the
+  repository is broken or refused as "dubious ownership", git did not answer
+  in 30 s, the folder is inside a `.git` directory or a bare repository) the
+  folder is kept as `git_unknown`; it is never treated as free. This holds for
+  the dry run and for both `--apply` modes: git is asked when listing (once per
+  repository for all the candidates in it) and again, fresh, right before each
+  delete or move. A candidate that goes through a same-volume link is checked
+  at its real path. The checks run in this order: links, exclusions,
+  git, then the process table, because git is much cheaper; `--limit` still counts
+  candidates only. The folder name is matched by the disk, not by text: git's
+  pathspec is case sensitive, so on a case-insensitive volume (the macOS
+  default) a folder tracked as `Build/a.js` but called `build` on the disk
+  (after a case-only rename, or with a parent folder whose case differs) would
+  look free. Git is asked ignoring case, and each entry is assigned to a
+  candidate by the folder it really is on the disk (device and inode); a
+  case-sensitive disk with a tracked `Build` and an untracked `build` keeps
+  both answers. When a candidate's path is not plain ASCII (Unicode forms NFC
+  and NFD differ) the whole index of that repository is read and decided the
+  same way. Git is run with its own safety options and without the
+  `GIT_*` variables of the environment, so a hostile repository's `.git/config`
+  (for example `core.fsmonitor`) cannot run a program during the check.
 - **Security:** `disky cleanup --apply` could delete a folder that was never
   scanned. `disky scan .` stored paths such as `./proj/node_modules`, and a
   later `disky cleanup --apply` run from ANOTHER folder removed

@@ -12,6 +12,7 @@ pub mod duration;
 pub mod envelope;
 pub mod exit;
 pub mod filter;
+pub mod git_check;
 pub mod guard;
 pub mod ignore;
 pub mod in_use;
