@@ -1033,6 +1033,23 @@ mod tests {
     }
 
     #[test]
+    fn a_path_rule_naming_a_file_inside_the_candidate_keeps_it_but_a_name_rule_does_not() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules/pkg")).unwrap();
+        std::fs::write(t.p("home/proj/node_modules/pkg/secrets.env"), "k=v").unwrap();
+        let path = t.s("home/proj/node_modules");
+        let file = t.s("home/proj/node_modules/pkg/secrets.env");
+        let by_path = rules(&t, &[&file]);
+        let kept = check_excluded(&path, None, &by_path, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(kept.detail.contains("secrets.env"), "{}", kept.detail);
+        // Name rules look at folders only: a file called `secrets.env` is not
+        // a folder the pattern names.
+        let by_name = rules(&t, &["secrets.env"]);
+        assert!(check_excluded(&path, None, &by_name, Below::OnDisk).is_none());
+    }
+
+    #[test]
     fn no_rules_means_nothing_is_excluded() {
         let t = Tree::new();
         let none = Exclusions::default();

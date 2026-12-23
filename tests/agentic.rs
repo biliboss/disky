@@ -2296,6 +2296,60 @@ mod cleanup_exclude {
         }
     }
 
+    /// A path pattern may name a FILE. Deleting the folder would delete it, so
+    /// the folder is kept. A plain name looks at folders only.
+    #[test]
+    fn a_path_pattern_naming_a_file_inside_a_candidate_keeps_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/proj/node_modules/pkg/secrets.env", "k=v");
+            sb.filled("home/work/other/node_modules");
+            sb.scan("home/work");
+            let v = sb.json(
+                mode,
+                &["--exclude", "~/work/proj/node_modules/pkg/secrets.env"],
+            );
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("secrets.env"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules/pkg/secrets.env"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_pattern_that_matches_only_a_file_inside_a_candidate_does_not_keep_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/proj/node_modules/pkg/secrets.env", "k=v");
+            sb.scan("home/work");
+            let v = sb.json(mode, &["--exclude", "secrets.env"]);
+            assert!(kept_paths(&v).is_empty(), "{label}: {v}");
+            assert_effect(&sb, label, mode, &[], &["home/work/proj/node_modules"]);
+        }
+    }
+
     #[test]
     fn flag_keeps_a_candidate_that_matches_and_cleans_the_rest() {
         for (label, mode) in MODES {
