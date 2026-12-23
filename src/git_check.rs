@@ -1293,6 +1293,10 @@ mod tests {
         let repo = lab.repo("unicode");
         track_then_rename(&lab, &repo, "Ünï/build/a.js", "Ünï", "ünï");
         assert_eq!(tracked(&git.check(&repo.join("ünï/build"), T)).0, 1);
+        lab.file(&repo.join("öther/build/x"), "1");
+        let found = git.check_many(&[repo.join("öther/build"), repo.join("ünï/build")], T);
+        assert_eq!(found[0], Finding::Clear);
+        assert_eq!(tracked(&found[1]).0, 1);
     }
 
     /// The same two situations on a case-sensitive volume: `Build` tracked and
@@ -1341,11 +1345,13 @@ mod tests {
         assert_eq!(kinds, [false, true, false, true]);
     }
 
-    /// Stands in for a volume that ignores case: `Build` in the index, the
+    /// Stands in for a volume that ignores case (on macOS the volume itself
+    /// does this, and the macOS test above covers it; there `Build` and
+    /// `build` cannot both exist as entries): `Build` in the index, the
     /// real folder is `build`, and `Build` on the disk is a second name for it
     /// (a link). The disk says they are one folder, so the files in
     /// `Build/a.js` are lost with it.
-    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_second_name_for_the_same_folder_on_the_disk_is_the_same_folder() {
         let lab = Lab::new();
@@ -1391,7 +1397,7 @@ mod tests {
 
     /// Non-ASCII names: `icase` cannot fold them, so the whole index is read
     /// and each entry is decided by the disk.
-    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_second_name_for_a_folder_with_a_non_ascii_name_is_the_same_folder() {
         let lab = Lab::new();

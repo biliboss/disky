@@ -2405,10 +2405,12 @@ mod cleanup_git {
         }
     }
 
-    /// The same, on a volume that does not ignore case: the disk says whether
+    /// The same, on a volume that does not ignore case (on macOS the volume
+    /// does it by itself and the test above covers it): the disk says whether
     /// two spellings are one folder. Here `Proj` is a second name (a link) for
     /// the real `proj`, which is what a case-insensitive volume does for
     /// every folder.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_second_name_for_the_folder_keeps_it_in_every_mode() {
         for (label, mode) in MODES {
