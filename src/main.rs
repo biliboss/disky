@@ -223,6 +223,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let listing = cleanup::list(&conn, &targets, limit, &rules)?;
             let mut hits = listing.hits;
             let mut kept = listing.kept;
+            let not_inspected = listing.not_inspected;
             let removed = if apply {
                 let mode = if reversible {
                     cleanup::ApplyMode::Trash
@@ -238,7 +239,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             } else {
                 None
             };
-            render::cleanup(&hits, &kept, removed.as_deref(), format)?;
+            render::cleanup(&hits, &kept, not_inspected, removed.as_deref(), format)?;
         }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;

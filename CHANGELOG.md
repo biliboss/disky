@@ -130,6 +130,20 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ## [Unreleased]
 
 ### Fixed
+- `disky cleanup` no longer deletes or moves a folder that a running program
+  is using. A `node_modules` with a process working inside it, or a cache
+  folder (such as uv's `archive-v0`) with a program running from an
+  executable in it and nothing else open, used to be removed under the
+  program. Now a folder is kept as `in_use` when some process has, inside it,
+  an open file, its working directory, its executable or a mapped file (a
+  shared library). The detail names up to three processes with their pid and
+  says how many more. If that cannot be determined (the process table could
+  not be read in time, the path cannot be resolved) the folder is kept as
+  `in_use_unknown`; it is never treated as free. The process table is read
+  once for all candidates when listing, and again for each path right before
+  it is deleted or moved, in both `--apply` modes. A candidate that goes
+  through a same-volume link is checked at its real path. The link checks run
+  first, then this one; `--limit` still counts candidates only.
 - `disky cleanup` no longer deletes or moves a folder that a symlink leads to
   on another volume. With `~/archive` a link to an external drive,
   `disky scan ~/archive/proj` followed by `disky cleanup --apply` used to
@@ -179,11 +193,25 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   `cleanup` with an error before anything is listed or deleted: exit 3 for an
   unreadable file, exit 2 for an unsupported line. The old loader dropped such
   lines silently, which here would have deleted what you meant to keep.
+- `disky cleanup` JSON has a new field `not_inspected: {own, other}`: how many
+  processes refused to be inspected (permission) when the process table was
+  read. A folder used only by such a process is not seen as in use. When `own`
+  (the current user's processes) is not zero the table prints one warning line;
+  `other` (other users', normal without root) is only counted. Both are 0 when
+  no candidate needed the process table. The field is additive. `disky
+  schema` describes it and the two new reasons.
+- `src/in_use.rs` (`disky::in_use`): the check behind the above, usable on its
+  own. Linux reads `/proc`; macOS calls libproc through `libc`.
+- `cargo run --example in_use_probe [PATH…]`: reads the process table once,
+  read-only, and prints the time it took, how many processes were seen, how
+  many refused (own and others), or the error; with paths it also says who
+  uses each. It never deletes anything.
 - `disky cleanup` reports what it left alone in a separate `kept` list (JSON
   envelope, `--format ndjson` lines after the candidates, and a KEPT section in
   the table). Each entry has a machine-readable `reason`
   (`link_to_other_volume`, `path_is_link`, `unresolvable`,
-  `changed_since_listing`), a
+  `changed_since_listing`, and the process-based `in_use` and
+  `in_use_unknown`), a
   `detail` sentence, and, when they apply, the `link`, the `real_path` and the
   `volume` (mount point). Kept paths are not in `records`, `summary` or
   `total_bytes`. Fields were only added; none were removed or renamed.

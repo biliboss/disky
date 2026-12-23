@@ -2,10 +2,12 @@
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
 use crate::ignore::{ExcludeHit, Exclusions};
+use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
+use std::path::Path;
 
 /// Built-in target categories. Each maps to one or more directory basenames.
 pub const TARGETS: &[(&str, &[&str])] = &[
@@ -295,6 +297,263 @@ mod tests {
             assert!(root.join("one/node_modules").exists());
         }
 
+        /// A child process that is always killed and reaped.
+        struct Child(std::process::Child);
+
+        impl Child {
+            fn sleeping_in(dir: &Path) -> Child {
+                let child = std::process::Command::new("sleep")
+                    .arg("120")
+                    .current_dir(dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                Child(child)
+            }
+            fn end(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        impl Drop for Child {
+            fn drop(&mut self) {
+                self.end();
+            }
+        }
+
+        /// An in-memory snapshot with one `node_modules` per entry, `(path,
+        /// bytes)`: the folder row and one file inside it.
+        fn snapshot_of(folders: &[(&Path, i64)]) -> Connection {
+            let conn = Connection::open_in_memory().unwrap();
+            crate::db::create_schema(&conn).unwrap();
+            for (folder, bytes) in folders {
+                let folder = folder.display().to_string();
+                conn.execute(
+                    "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'node_modules', 0, true, 1)",
+                    duckdb::params![folder],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'a.js', ?, false, 2)",
+                    duckdb::params![format!("{folder}/a.js"), bytes],
+                )
+                .unwrap();
+            }
+            conn
+        }
+
+        fn targets() -> Vec<String> {
+            vec!["node_modules".to_string()]
+        }
+
+        fn never_free(_: &Path) -> Usage {
+            panic!("the fresh in-use check must not run here");
+        }
+
+        #[test]
+        fn process_started_between_listing_and_delete_is_kept_and_nothing_is_touched() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let nm = root.join("proj/node_modules");
+                fs::create_dir_all(&nm).unwrap();
+                fs::write(nm.join("a.js"), b"x").unwrap();
+                // Listed while nothing ran there...
+                let hit = plain_hit(&nm);
+                // ...then a program starts with its working directory inside.
+                let mut child = Child::sleeping_in(&nm);
+
+                let applied =
+                    apply(std::slice::from_ref(&hit), mode, &Exclusions::default()).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept.len(), 1, "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::InUse, "{mode:?}");
+                assert!(
+                    applied.kept[0]
+                        .detail
+                        .contains(&format!("sleep (pid {})", child.0.id())),
+                    "{}",
+                    applied.kept[0].detail
+                );
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+
+                // Only the permanent mode is run on to the end: a move would
+                // put a folder in the real Trash.
+                if mode == ApplyMode::Delete {
+                    child.end();
+                    let applied = apply(&[hit], mode, &Exclusions::default()).unwrap();
+                    assert_eq!(applied.handled.len(), 1);
+                    assert!(!nm.exists());
+                }
+            }
+        }
+
+        #[test]
+        fn a_failed_fresh_check_keeps_the_path_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let nm = root.join("proj/node_modules");
+                fs::create_dir_all(&nm).unwrap();
+                fs::write(nm.join("a.js"), b"x").unwrap();
+                let hit = plain_hit(&nm);
+                let applied = apply_with(&[hit], mode, &Exclusions::default(), &|_| {
+                    Usage::Unknown("injected failure".to_string())
+                })
+                .unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::InUseUnknown, "{mode:?}");
+                assert!(applied.kept[0].detail.contains("injected failure"));
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn a_free_answer_lets_the_delete_go_on_and_is_asked_once_per_path() {
+            let (_tmp, root) = temp_root();
+            let mut hits = Vec::new();
+            for n in 0..3 {
+                let nm = root.join(format!("p{n}/node_modules"));
+                fs::create_dir_all(&nm).unwrap();
+                hits.push(plain_hit(&nm));
+            }
+            let asked = std::cell::RefCell::new(Vec::new());
+            let applied = apply_with(&hits, ApplyMode::Delete, &Exclusions::default(), &|p| {
+                asked.borrow_mut().push(p.to_path_buf());
+                Usage::Free
+            })
+            .unwrap();
+            assert_eq!(applied.handled.len(), 3);
+            assert_eq!(asked.borrow().len(), 3);
+        }
+
+        #[test]
+        fn link_checks_run_before_the_in_use_check() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            symlink(root.join("one"), root.join("alias")).unwrap();
+            // Listed as a plain path, now behind a link: kept for that reason
+            // without ever asking who uses it.
+            let hit = plain_hit(&root.join("alias/node_modules"));
+            let applied = apply_with(
+                &[hit],
+                ApplyMode::Delete,
+                &Exclusions::default(),
+                &never_free,
+            )
+            .unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
+        }
+
+        #[test]
+        fn a_candidate_behind_a_same_volume_link_is_checked_at_its_real_path() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            symlink(root.join("one"), root.join("alias")).unwrap();
+            let via =
+                match crate::keep::check(&root.join("alias/node_modules").display().to_string()) {
+                    Checked::Clear { via: Some(via) } => via,
+                    other => panic!("expected a same-volume link, got {other:?}"),
+                };
+            let hit = CleanupHit {
+                link: Some(via.link),
+                real_path: Some(via.real_path.clone()),
+                ..plain_hit(&root.join("alias/node_modules"))
+            };
+            let asked = std::cell::RefCell::new(Vec::new());
+            let applied = apply_with(&[hit], ApplyMode::Delete, &Exclusions::default(), &|p| {
+                asked.borrow_mut().push(p.display().to_string());
+                Usage::Free
+            })
+            .unwrap();
+            assert_eq!(applied.handled.len(), 1);
+            assert_eq!(*asked.borrow(), vec![via.real_path]);
+        }
+
+        #[test]
+        fn listing_keeps_every_candidate_when_the_process_table_cannot_be_read() {
+            let (_tmp, root) = temp_root();
+            let a = root.join("a/node_modules");
+            let b = root.join("b/node_modules");
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            let conn = snapshot_of(&[(&a, 10), (&b, 20)]);
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
+                Err(SnapshotError {
+                    reason: "injected failure".to_string(),
+                })
+            })
+            .unwrap();
+            assert!(listing.hits.is_empty());
+            assert_eq!(listing.kept.len(), 2);
+            for kept in &listing.kept {
+                assert_eq!(kept.reason, KeepReason::InUseUnknown);
+                assert!(kept.detail.contains("injected failure"));
+            }
+        }
+
+        #[test]
+        fn listing_reads_the_process_table_once_for_all_candidates() {
+            let (_tmp, root) = temp_root();
+            let mut folders = Vec::new();
+            for n in 0..5 {
+                let nm = root.join(format!("p{n}/node_modules"));
+                fs::create_dir_all(&nm).unwrap();
+                folders.push(nm);
+            }
+            let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
+            let reads = std::cell::Cell::new(0);
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
+                reads.set(reads.get() + 1);
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert_eq!(listing.hits.len(), 5);
+            assert_eq!(reads.get(), 1);
+        }
+
+        #[test]
+        fn listing_does_not_read_the_process_table_without_a_candidate() {
+            let (_tmp, root) = temp_root();
+            // No match at all.
+            let empty = snapshot_of(&[]);
+            let listing = list_with(&empty, &targets(), 10, &Exclusions::default(), &|| {
+                panic!("no candidate, no process table")
+            })
+            .unwrap();
+            assert!(listing.hits.is_empty() && listing.kept.is_empty());
+            // A match that the link checks reject (the folder is gone).
+            let gone = root.join("gone/node_modules");
+            let conn = snapshot_of(&[(&gone, 5)]);
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
+                panic!("the only path was already kept")
+            })
+            .unwrap();
+            assert_eq!(listing.kept[0].reason, KeepReason::Unresolvable);
+            assert_eq!(listing.not_inspected, NotInspectedCount::default());
+        }
+
+        #[test]
+        fn an_in_use_path_does_not_use_up_the_limit() {
+            let (_tmp, root) = temp_root();
+            let big = root.join("big/node_modules");
+            let small = root.join("small/node_modules");
+            fs::create_dir_all(&big).unwrap();
+            fs::create_dir_all(&small).unwrap();
+            let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
+            let _child = Child::sleeping_in(&big);
+            let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, small.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::InUse);
+            assert_eq!(listing.kept[0].path, big.display().to_string());
+        }
+
         fn rules(root: &Path, flags: &[&str]) -> Exclusions {
             let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
             Exclusions::load_from(Some(root), Some(root), &flags).unwrap()
@@ -403,9 +662,40 @@ mod tests {
 pub struct Listing {
     /// Paths cleanup would delete or move, biggest first, at most `limit`.
     pub hits: Vec<CleanupHit>,
-    /// Paths skipped by [`keep::check`]. They do not count against `limit`.
+    /// Paths skipped by [`keep::check`] or because a process uses them. They
+    /// do not count against `limit`.
     pub kept: Vec<Kept>,
+    /// Processes that refused to be inspected when the listing looked at the
+    /// process table. All zero when no candidate needed that look.
+    pub not_inspected: NotInspectedCount,
 }
+
+/// How many processes could not be inspected for the in-use check (see
+/// [`crate::in_use`]). A folder used only by such a process is not seen as in
+/// use, so the caller says so when `own` is not zero: those are processes of
+/// the user running cleanup. The other users' ones are expected without root
+/// and are only counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct NotInspectedCount {
+    pub own: usize,
+    pub other: usize,
+}
+
+impl NotInspectedCount {
+    fn of(snapshot: &ProcessSnapshot) -> Self {
+        let own = snapshot.not_inspected.iter().filter(|n| n.own).count();
+        NotInspectedCount {
+            own,
+            other: snapshot.not_inspected.len() - own,
+        }
+    }
+}
+
+/// Where the listing gets its one look at the process table.
+pub type SnapshotSource<'a> = dyn Fn() -> Result<ProcessSnapshot, SnapshotError> + 'a;
+
+/// A fresh answer, for one path, to "does a process use this right now?".
+pub type FreshCheck<'a> = dyn Fn(&Path) -> Usage + 'a;
 
 /// Matches in the snapshot, biggest first, cut at `limit`. Reads only the
 /// snapshot: it does not look at the filesystem, so it says nothing about
@@ -416,20 +706,40 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
     Ok(out)
 }
 
-/// Snapshot matches, biggest first, each run through [`keep::check`]. Kept
-/// paths go to `kept`; `limit` counts candidates only, so a kept path never
-/// hides a valid one. The walk stops once `limit` candidates are found, so
-/// `kept` holds the kept paths bigger than the smallest candidate listed.
+/// Snapshot matches, biggest first, each run through [`keep::check`] (links)
+/// and then through the in-use check. Kept paths go to `kept`; `limit` counts
+/// candidates only, so a kept path never hides a valid one. The walk stops once
+/// `limit` candidates are found, so `kept` holds the kept paths bigger than
+/// the smallest candidate listed.
+///
+/// The process table is read once for all candidates, and only when a
+/// candidate got past the link checks.
 pub fn list(
     conn: &Connection,
     targets: &[String],
     limit: usize,
     rules: &Exclusions,
 ) -> Result<Listing> {
+    list_with(conn, targets, limit, rules, &|| {
+        ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+    })
+}
+
+/// [`list`] with the process snapshot supplied, so tests can make it fail.
+/// When it fails, every candidate is kept as `in_use_unknown`.
+pub fn list_with(
+    conn: &Connection,
+    targets: &[String],
+    limit: usize,
+    rules: &Exclusions,
+    take_snapshot: &SnapshotSource<'_>,
+) -> Result<Listing> {
     let mut listing = Listing {
         hits: Vec::new(),
         kept: Vec::new(),
+        not_inspected: NotInspectedCount::default(),
     };
+    let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
     for mut hit in find_all(conn, targets)? {
         if listing.hits.len() >= limit {
@@ -441,21 +751,44 @@ pub fn list(
                     hit.link = Some(via.link);
                     hit.real_path = Some(via.real_path);
                 }
-                if let Some(kept) = keep::check_excluded(
-                    &hit.path,
-                    hit.real_path.as_deref(),
-                    rules,
-                    Below::Listed(&excluded_dirs),
-                ) {
-                    listing.kept.push(kept);
-                    continue;
-                }
-                listing.hits.push(hit);
             }
-            Checked::Keep(kept) => listing.kept.push(kept),
+            Checked::Keep(kept) => {
+                listing.kept.push(kept);
+                continue;
+            }
+        }
+        if let Some(kept) = keep::check_excluded(
+            &hit.path,
+            hit.real_path.as_deref(),
+            rules,
+            Below::Listed(&excluded_dirs),
+        ) {
+            listing.kept.push(kept);
+            continue;
+        }
+        let taken = snapshot.get_or_insert_with(|| {
+            let taken = take_snapshot();
+            if let Ok(s) = &taken {
+                listing.not_inspected = NotInspectedCount::of(s);
+            }
+            taken
+        });
+        let usage = match taken {
+            Ok(s) => s.check(Path::new(checked_path(&hit))),
+            Err(e) => Usage::Unknown(e.reason.clone()),
+        };
+        match keep::from_usage(&hit.path, usage) {
+            Some(kept) => listing.kept.push(kept),
+            None => listing.hits.push(hit),
         }
     }
     Ok(listing)
+}
+
+/// The path the in-use check looks at: where the candidate really is, when it
+/// goes through a same-volume link.
+fn checked_path(hit: &CleanupHit) -> &str {
+    hit.real_path.as_deref().unwrap_or(&hit.path)
 }
 
 /// Folders in the snapshot whose basename matches a name rule, so a candidate
@@ -631,25 +964,45 @@ pub enum ApplyMode {
 pub struct Applied {
     /// Paths actually deleted or moved.
     pub handled: Vec<String>,
-    /// Listed paths that failed [`keep::recheck`] right before the delete and
-    /// were left alone.
+    /// Listed paths that failed [`keep::recheck`] or the fresh in-use check
+    /// right before the delete and were left alone.
     pub kept: Vec<Kept>,
 }
 
 /// Remove or trash the listed paths. Each path is checked again immediately
 /// before it is touched: the tree may have changed since it was listed, and a
-/// `.diskyignore` may have appeared. A path that fails a check is skipped and
-/// returned in [`Applied::kept`]. If the ignore files can no longer be read,
-/// nothing more is deleted: that path and every later one is kept.
+/// process may have started in it. First the links ([`keep::recheck`]), then a
+/// fresh read of the process table for that one path ([`in_use::check_now`]).
+/// A path that fails either check is skipped and returned in
+/// [`Applied::kept`]. Both modes do both checks; each costs a full read of
+/// the process table, which is the price of an answer that is current.
+///
+/// Between the two, `.diskyignore` and `--exclude` are checked again: the
+/// ignore files are read afresh (one may have appeared since listing) and the
+/// candidate's folders are walked on disk. If the ignore files can no longer
+/// be read, that path and every later one is kept.
 pub fn apply(hits: &[CleanupHit], mode: ApplyMode, rules: &Exclusions) -> Result<Applied> {
+    apply_with(hits, mode, rules, &|path| {
+        in_use::check_now(path, in_use::DEFAULT_TIMEOUT)
+    })
+}
+
+/// [`apply`] with the fresh in-use check supplied, so tests can make a process
+/// appear between listing and delete, or make the check fail.
+pub fn apply_with(
+    hits: &[CleanupHit],
+    mode: ApplyMode,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+) -> Result<Applied> {
     let mut applied = Applied::default();
     for h in hits {
         if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
             applied.kept.push(kept);
             continue;
         }
-        let fresh = match rules.reload() {
-            Ok(fresh) => fresh,
+        let fresh_rules = match rules.reload() {
+            Ok(fresh_rules) => fresh_rules,
             Err(e) => {
                 applied
                     .kept
@@ -658,8 +1011,12 @@ pub fn apply(hits: &[CleanupHit], mode: ApplyMode, rules: &Exclusions) -> Result
             }
         };
         if let Some(kept) =
-            keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh, Below::OnDisk)
+            keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh_rules, Below::OnDisk)
         {
+            applied.kept.push(kept);
+            continue;
+        }
+        if let Some(kept) = keep::from_usage(&h.path, fresh(Path::new(checked_path(h)))) {
             applied.kept.push(kept);
             continue;
         }

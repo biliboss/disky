@@ -1760,6 +1760,226 @@ mod cleanup_links {
             .collect();
         assert!(reasons.contains(&"link_to_other_volume"));
     }
+
+    // --- a process is using the candidate ----------------------------------
+
+    /// A child process that is always killed and reaped, even if the test
+    /// panics.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// `spawn`, trying again while the file is "text busy": another test thread
+    /// that forked while this one still had the freshly copied file open for
+    /// writing holds a write handle until its own exec, and the kernel refuses to
+    /// run the file meanwhile.
+    fn spawn_retrying(command: &mut Command) -> std::io::Result<std::process::Child> {
+        let mut tries = 0;
+        loop {
+            match command.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn quiet(mut command: Command) -> Command {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
+    /// `sleep` with its working directory inside `dir`.
+    fn sleep_in(dir: &Path) -> Running {
+        let mut command = quiet(Command::new("sleep"));
+        command.arg("120").current_dir(dir);
+        Running(command.spawn().expect("spawn sleep"))
+    }
+
+    /// A program running from a copy that lives inside `dir`, with nothing else
+    /// of `dir` open and its working directory elsewhere: what a program
+    /// started from a package cache looks like. First a copy of /bin/sleep; if
+    /// that does not run (macOS may refuse a copied system binary) a copy of
+    /// this test binary, re-run as a sleeping helper.
+    fn run_copy_in(dir: &Path) -> Running {
+        let copy = dir.join("tool");
+        if fs::copy("/bin/sleep", &copy).is_ok() {
+            let mut command = quiet(Command::new(&copy));
+            command.arg("120");
+            if let Ok(child) = spawn_retrying(&mut command) {
+                let mut running = Running(child);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if matches!(running.0.try_wait(), Ok(None)) {
+                    return running;
+                }
+            }
+        }
+        let copy = dir.join("tool-test-binary");
+        fs::copy(std::env::current_exe().unwrap(), &copy).expect("copy test binary");
+        let mut command = quiet(Command::new(&copy));
+        command
+            .args([
+                "--exact",
+                "cleanup_links::sleeping_helper_for_in_use_tests",
+                "--nocapture",
+            ])
+            .env("DISKY_TEST_SLEEP_HELPER", "1");
+        Running(spawn_retrying(&mut command).expect("spawn copied test binary"))
+    }
+
+    /// Not a test: the body the copied test binary runs. Without the variable
+    /// it does nothing.
+    #[test]
+    fn sleeping_helper_for_in_use_tests() {
+        if std::env::var_os("DISKY_TEST_SLEEP_HELPER").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+        }
+    }
+
+    /// The kept entry for the one candidate, asserting it is `in_use` and names
+    /// `pid`; nothing is counted.
+    fn assert_kept_in_use(v: &Value, label: &str, pid: u32) {
+        assert_nothing_counted(v);
+        let kept = v["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{label}: {v}");
+        assert_eq!(kept[0]["reason"], "in_use", "{label}: {v}");
+        let detail = kept[0]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("(pid {pid})")),
+            "{label}: {detail}"
+        );
+        // The additive counts are always there, as numbers.
+        assert!(v["not_inspected"]["own"].is_u64(), "{label}: {v}");
+        assert!(v["not_inspected"]["other"].is_u64(), "{label}: {v}");
+    }
+
+    /// After the process ended: the dry run lists the candidate, the apply
+    /// modes clean it.
+    fn assert_cleaned_or_listed(v: &Value, label: &str, apply: bool, folder: &Path) {
+        assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+        if apply {
+            assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(!folder.exists(), "{label}: should be gone");
+        } else {
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(folder.exists(), "{label}: a dry run deletes nothing");
+        }
+    }
+
+    #[test]
+    fn node_modules_with_a_process_working_inside_is_kept_until_it_ends() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let nm = sb.filled("proj/node_modules");
+            sb.scan(&sb.root.join("proj"));
+            let mut child = sleep_in(&nm);
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_kept_in_use(&v, label, child.pid());
+            assert!(nm.join("big.js").exists(), "{label}: must survive");
+
+            child.end();
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn cache_folder_with_a_program_running_from_it_is_kept_until_it_ends() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            // Like uv's archive-v0: nothing is open in there, the program's
+            // working directory is elsewhere; only its executable (and the
+            // libraries it maps) live in the folder.
+            let nm = sb.filled("cache/archive-v0/abc123/node_modules");
+            sb.scan(&sb.root.join("cache"));
+            let mut child = run_copy_in(&nm);
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_kept_in_use(&v, label, child.pid());
+            assert!(nm.join("big.js").exists(), "{label}: must survive");
+
+            child.end();
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn a_busy_candidate_does_not_hide_a_free_one_under_limit() {
+        let sb = Sandbox::new();
+        fs::create_dir_all(sb.root.join("busy/node_modules")).unwrap();
+        fs::write(sb.root.join("busy/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        let free = sb.filled("free/node_modules");
+        sb.scan(&sb.root);
+        let _child = sleep_in(&sb.root.join("busy/node_modules"));
+
+        let v = sb.cleanup(&[], &["--limit", "1"], &sb.home());
+        let records = v["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{v}");
+        assert_eq!(records[0]["path"], free.display().to_string().as_str());
+        assert_eq!(v["kept"][0]["reason"], "in_use", "{v}");
+    }
+
+    #[test]
+    fn human_output_names_the_process_and_stays_quiet_about_refusals_by_default() {
+        let sb = Sandbox::new();
+        let nm = sb.filled("proj/node_modules");
+        sb.scan(&sb.root.join("proj"));
+        let child = sleep_in(&nm);
+        let out = sb.cleanup_raw(&[], &["--format", "text"], &sb.home());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("in_use"), "{text}");
+        assert!(
+            text.contains(&format!("sleep (pid {})", child.pid())),
+            "{text}"
+        );
+        assert!(!text.contains("TOTAL"), "{text}");
+    }
+
+    #[test]
+    fn schema_describes_the_in_use_reasons_and_the_inspection_counts() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"in_use"));
+        assert!(reasons.contains(&"in_use_unknown"));
+        assert!(v["records"]["NotInspectedCount"]["own"].is_string());
+        assert!(cleanup["output"]
+            .as_str()
+            .unwrap()
+            .contains("not_inspected"));
+    }
 }
 
 // --- cleanup and exclusions (.diskyignore, --exclude) ------------------------

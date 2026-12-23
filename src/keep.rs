@@ -1,17 +1,20 @@
 //! Reasons `disky cleanup` keeps a path it would otherwise delete or move.
 //!
-//! Every check that can veto a cleanup candidate lives in [`check`]. Cleanup
-//! runs it twice: when it lists candidates, and again right before each
-//! delete or move (see [`crate::cleanup::apply`]), because the tree can change
-//! in between. A path that fails a check is *kept*: it is reported in a
+//! Checks about *where a delete would land* live in [`check`]; the check about
+//! *who is using the folder* is [`from_usage`], which turns the answer of
+//! [`crate::in_use`] into a reason. Cleanup runs both when it lists candidates
+//! (links first, then in use) and again right before each delete or move (see
+//! [`crate::cleanup::apply`]), because the tree and the running processes can
+//! change in between. A path that fails a check is *kept*: it is reported in a
 //! separate list with a machine-readable [`KeepReason`] and is never counted
 //! in the byte totals.
 //!
 //! Adding a reason means adding a [`KeepReason`] variant and one more test in
-//! [`check_with`]; the listing, the apply step, the JSON and the table pick it
-//! up from there.
+//! [`check_with`] (or for [`from_usage`]); the listing, the apply step, the
+//! JSON and the table pick it up from there.
 
 use crate::ignore::{ExcludeHit, Exclusions, Relation};
+use crate::in_use::Usage;
 use serde::Serialize;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -40,16 +43,26 @@ pub enum KeepReason {
     /// flag. (Deleting a folder that holds an excluded one would delete that
     /// one too.)
     Excluded,
+    /// A running process has a file open, its working directory, its
+    /// executable or a mapped file inside the path. Deleting it would break
+    /// that process. The detail names up to three of them.
+    InUse,
+    /// Whether a process uses the path could not be determined (the process
+    /// table could not be read in time, or the path could not be resolved).
+    /// Kept: only a positive "nothing found" lets a delete go on.
+    InUseUnknown,
 }
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 5] = [
+    pub const ALL: [KeepReason; 7] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
         KeepReason::ChangedSinceListing,
         KeepReason::Excluded,
+        KeepReason::InUse,
+        KeepReason::InUseUnknown,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -59,6 +72,8 @@ impl KeepReason {
             KeepReason::Unresolvable => "unresolvable",
             KeepReason::ChangedSinceListing => "changed_since_listing",
             KeepReason::Excluded => "excluded",
+            KeepReason::InUse => "in_use",
+            KeepReason::InUseUnknown => "in_use_unknown",
         }
     }
 }
@@ -147,6 +162,40 @@ pub fn check_with(path: &str, device_of: &DeviceOf<'_>) -> Checked {
     match check_links(path, device_of) {
         Ok(via) => Checked::Clear { via },
         Err(kept) => Checked::Keep(kept),
+    }
+}
+
+/// How many processes the `in_use` detail names before saying "and N more".
+const NAMED_HOLDERS: usize = 3;
+
+/// The reason to keep `path` given what [`crate::in_use`] found, or `None`
+/// when nothing uses it. `Unknown` is kept too: it is never read as free.
+pub fn from_usage(path: &str, usage: Usage) -> Option<Kept> {
+    match usage {
+        Usage::Free => None,
+        Usage::InUse(holders) => {
+            let named: Vec<String> = holders
+                .iter()
+                .take(NAMED_HOLDERS)
+                .map(|h| h.to_string())
+                .collect();
+            let more = holders.len().saturating_sub(NAMED_HOLDERS);
+            let who = if more > 0 {
+                format!("{} and {more} more", named.join(", "))
+            } else {
+                named.join(", ")
+            };
+            Some(Kept::new(
+                path,
+                KeepReason::InUse,
+                format!("in use by {who}; deleting it would break them"),
+            ))
+        }
+        Usage::Unknown(why) => Some(Kept::new(
+            path,
+            KeepReason::InUseUnknown,
+            format!("could not tell whether a process is using it: {why}"),
+        )),
     }
 }
 
@@ -688,7 +737,9 @@ mod tests {
                 "path_is_link",
                 "unresolvable",
                 "changed_since_listing",
-                "excluded"
+                "excluded",
+                "in_use",
+                "in_use_unknown"
             ]
         );
         for r in KeepReason::ALL {
@@ -788,5 +839,59 @@ mod tests {
         let r = rules(&t, &["Precious"]);
         let kept = check_excluded(&t.s("home/missing"), None, &r, Below::OnDisk).unwrap();
         assert_eq!(kept.reason, KeepReason::Unresolvable);
+    }
+
+    mod usage {
+        use super::*;
+        use crate::in_use::Holder;
+
+        fn holder(pid: u32, name: &str) -> Holder {
+            Holder {
+                pid,
+                name: name.into(),
+            }
+        }
+
+        #[test]
+        fn free_keeps_nothing() {
+            assert_eq!(from_usage("/p", Usage::Free), None);
+        }
+
+        #[test]
+        fn in_use_names_up_to_three_processes_with_pid() {
+            let kept = from_usage(
+                "/p",
+                Usage::InUse(vec![holder(7, "node"), holder(9, "sleep")]),
+            )
+            .unwrap();
+            assert_eq!(kept.reason, KeepReason::InUse);
+            assert_eq!(kept.path, "/p");
+            assert!(
+                kept.detail.contains("node (pid 7), sleep (pid 9)"),
+                "{}",
+                kept.detail
+            );
+            assert!(!kept.detail.contains("more"), "{}", kept.detail);
+        }
+
+        #[test]
+        fn in_use_counts_the_processes_it_does_not_name() {
+            let holders = (1..=5).map(|n| holder(n, "p")).collect();
+            let kept = from_usage("/p", Usage::InUse(holders)).unwrap();
+            assert!(
+                kept.detail
+                    .contains("p (pid 1), p (pid 2), p (pid 3) and 2 more"),
+                "{}",
+                kept.detail
+            );
+            assert!(!kept.detail.contains("pid 4"), "{}", kept.detail);
+        }
+
+        #[test]
+        fn unknown_is_kept_with_its_reason() {
+            let kept = from_usage("/p", Usage::Unknown("timed out".into())).unwrap();
+            assert_eq!(kept.reason, KeepReason::InUseUnknown);
+            assert!(kept.detail.contains("timed out"), "{}", kept.detail);
+        }
     }
 }

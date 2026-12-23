@@ -4,7 +4,7 @@ use humansize::{format_size, BINARY};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cleanup::CleanupHit;
+use crate::cleanup::{CleanupHit, NotInspectedCount};
 use crate::keep::Kept;
 use crate::query::{DiffRow, DirRow, ExtRow, FileRow, Stats, SCHEMA_VERSION};
 
@@ -46,6 +46,17 @@ fn truncate(s: &str, max: usize) -> String {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_own_refused_processes_earn_a_warning() {
+        assert_eq!(
+            not_inspected_warning(NotInspectedCount { own: 0, other: 40 }),
+            None
+        );
+        let warning = not_inspected_warning(NotInspectedCount { own: 2, other: 40 }).unwrap();
+        assert!(warning.contains("2 of your own"), "{warning}");
+        assert!(!warning.contains("40"), "{warning}");
+    }
 
     #[test]
     fn is_machine_classifies_formats() {
@@ -306,9 +317,23 @@ pub fn diff(rows: &[DiffRow], format: Format) -> Result<()> {
     Ok(())
 }
 
+/// The one-line warning for the human table when processes of the current user
+/// could not be inspected, so a folder used only by them would not have been
+/// seen as in use. Other users' processes are not worth a warning (they are
+/// expected without root); they are only counted in the JSON.
+pub fn not_inspected_warning(n: NotInspectedCount) -> Option<String> {
+    (n.own > 0).then(|| {
+        format!(
+            "WARNING: {} of your own process(es) could not be inspected; a folder used only by them is not shown as in use.",
+            n.own
+        )
+    })
+}
+
 pub fn cleanup(
     hits: &[CleanupHit],
     kept: &[Kept],
+    not_inspected: NotInspectedCount,
     applied: Option<&[String]>,
     format: Format,
 ) -> Result<()> {
@@ -323,6 +348,7 @@ pub fn cleanup(
             "removed": applied.unwrap_or(&[]),
             "records": hits,
             "kept": kept,
+            "not_inspected": not_inspected,
             "summary": summary,
             "total_bytes": total_bytes,
         });
@@ -374,6 +400,10 @@ pub fn cleanup(
                 println!("    volume:    {volume}");
             }
         }
+    }
+    if let Some(warning) = not_inspected_warning(not_inspected) {
+        println!();
+        println!("{warning}");
     }
     if !summary.is_empty() {
         println!();
