@@ -151,18 +151,38 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   is gone, Gradle's own `~/.gradle`): kept as `not_rebuildable`. Kept entries
   carry the label too; they are not in `records`, `summary` or `total_bytes`, and
   `--limit` counts candidates only, as before.
-- What counts as evidence: `node_modules` needs `package.json` and a lockfile
-  of one package manager beside it (`package-lock.json`, `pnpm-lock.yaml`,
-  `yarn.lock`) and that manager's own file inside, and no `patches/` folder;
-  `target` needs `Cargo.toml` beside it and cargo's marker inside (or a Maven
-  `pom.xml`); a virtual environment needs `pyvenv.cfg`, a lock or a pinned
-  requirements file beside it, every installed package listed there, and
-  nothing in `site-packages` that no package's own file list (`RECORD`) names
-  (a package copied in by hand);
-  `__pycache__` needs a `.py` for each `.pyc`; `.next` needs `package.json`
-  and Next's own files; `.pytest_cache` needs its own marker; `build` and
-  `dist` (generic names) need a tool's own file (Gradle, CMake, Meson, a
-  TypeScript build). The rules are one file inside the program
+- When a folder may be `rebuilt`: evidence that a tool made it is not enough,
+  because tools leave their output next to hand-made files (a `logo.psd` in
+  `dist`, a `deploy.sh` in a virtual environment's `bin`). A folder is
+  `rebuilt` only if (a) the tool's own ordinary command already empties the
+  whole folder (`npm ci`, `cargo clean`, `mvn clean`, `gradle clean`), or (b)
+  every file in it is accounted for by the tool's own list. Otherwise it is
+  `unknown` and kept. The rules say which (`emptied_by` and `emptied_source`,
+  or `check`), and a rule with neither does not load.
+- What counts as evidence now. Kind (a): `node_modules` with `package.json`
+  and `package-lock.json` (or `npm-shrinkwrap.json`) beside it and npm's
+  `.package-lock.json` inside (`npm ci`); `target` with `Cargo.toml` beside and
+  Cargo's marker inside (`cargo clean`), or a Maven `pom.xml` beside and
+  `maven-status/` or `maven-archiver/` inside (`mvn clean`); a Gradle `build`
+  with `build.gradle(.kts)` beside and `classes/`, `intermediates/` or
+  `kotlin/` inside (`gradle clean`). For these the evidence says that the
+  command also empties the folder and that a hand-made file in it is not looked
+  for: **such a file is not detected and is deleted with the folder** (only a
+  file named like a secret or a database keeps it). Kind (b): a virtual
+  environment (`pyvenv.cfg`, a lock or a fully pinned requirements file
+  beside, every installed package listed there) in which EVERY file is
+  accounted for: at the top only what `venv`/`virtualenv`/`uv` create, under
+  `lib` only `pythonX.Y/site-packages`, and every file in `bin`, `include`,
+  `share` and `site-packages` is in a package's `RECORD` with the size it says
+  (a different size means edited by hand), is bytecode of such a file, or is
+  made by the environment tool itself; editable installs are accepted only
+  through their `RECORD`; `__pycache__` needs a `.py` for each `.pyc`.
+- **No longer rebuilt, now kept as `unknown_origin`:** a TypeScript `dist`, a
+  CMake or Meson `build`, a pnpm or yarn `node_modules` (their install does not
+  empty the folder), `.next`, `.pytest_cache`, a project's `.gradle`, and
+  Gradle or Maven folders marked only by `libs/`, `tmp/`, `generated/`,
+  `classes/` (Maven) or `generated-sources/`. Real tools are tried in
+  `tests/real_tools.rs`. The rules are one file inside the program
   (`src/rebuild_rules.toml`), never read from scanned folders, and the
   commands in it are text: disky never runs them.
 - A `.env`, database, key or certificate file inside a candidate keeps it. For a

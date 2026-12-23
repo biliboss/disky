@@ -106,8 +106,21 @@ listed: all `unknown`. Rules are text for people; no command in them is run,
 and rules are never read from scanned folders. To teach disky a tool, add a
 `[[rebuilt]]` block; `cargo test rebuild` builds a project from every block and
 checks that dropping any one condition makes it unknown. The per-category
-reasoning (node_modules, target, venv, pycache, .next, .gradle, .pytest_cache,
-dist/build, user data) is in the module docs. For `build`/`dist`
+reasoning (node_modules, target, venv, pycache, build, user data) is in the
+module docs. **The rule for every `[[rebuilt]]` block:** evidence that a tool
+made a folder is not enough, because tools leave their output beside hand-made
+files. A folder may be `rebuilt` only if (a) the tool's own ordinary command
+already empties the WHOLE folder (`emptied_by` + `emptied_source`, both
+required and validated: `npm ci`, `cargo clean`, `mvn clean`, `gradle clean`),
+or (b) EVERY file in it is accounted for by the tool's own list (`check`:
+`venv_accounted` walks the whole venv against the `RECORD` files, with sizes;
+`pycache_sources`). Otherwise it is `unknown`. So there is no rule for `tsc`
+`dist`, CMake or Meson `build`, pnpm, yarn, `.next`, `.pytest_cache` or a
+project `.gradle`. For kind (a), a hand-made file in the folder is not
+detected (only secret/database names keep it); the human and JSON evidence
+say "`<cmd>` also empties the whole folder... is not looked for" and a test
+says it is deleted by design. Real tools are exercised in `tests/real_tools.rs`
+(python `venv`, npm, pnpm, cargo; each skips when its tool is missing). For `build`/`dist`
 (`generic_names`), inside a git repository, files git neither tracks nor
 ignores (`GitCheck::check_unignored`, `ls-files --others --exclude-standard`,
 same hardened command, own hostile-repo test) keep the folder as
