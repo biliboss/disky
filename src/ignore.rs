@@ -371,6 +371,14 @@ impl Rule {
                         paths.push(real);
                     }
                 }
+                // The other spelling of a folder on the macOS data volume.
+                for known in paths.clone() {
+                    if let Some(twin) = crate::in_use::data_volume_twin(&known) {
+                        if !paths.contains(&twin) {
+                            paths.push(twin);
+                        }
+                    }
+                }
                 RuleKind::Path(paths)
             }
         };

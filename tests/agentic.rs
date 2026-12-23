@@ -2091,6 +2091,59 @@ mod cleanup_exclude {
         }
     }
 
+    /// `disky scan .` from inside the project, then `--exclude ~/work/proj`:
+    /// the snapshot used to hold `./node_modules`, which never matched.
+    #[test]
+    fn scan_dot_and_a_tilde_path_flag_keep_the_folder() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.filled("home/work/other/node_modules");
+            let out = Command::new(disky_bin())
+                .current_dir(sb.root.join("home/work"))
+                .args(["scan", ".", "--db"])
+                .arg(sb.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label}: {out:?}");
+            let v = sb.json(mode, &["--exclude", "~/work/proj"]);
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    /// A rule written with the real folder holds for a candidate reached
+    /// through a link, with no link-specific flag involved.
+    #[test]
+    fn a_path_flag_naming_the_real_folder_keeps_a_candidate_reached_through_a_link() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/real/proj/node_modules");
+            symlink(sb.root.join("home/real"), sb.root.join("home/alias")).unwrap();
+            sb.scan("home/alias");
+            let real = sb.root.join("home/real/proj");
+            let v = sb.json(mode, &["--exclude", real.to_str().unwrap()]);
+            assert!(record_paths(&v).is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert_effect(&sb, label, mode, &["home/real/proj/node_modules"], &[]);
+        }
+    }
+
     #[test]
     fn flag_keeps_a_candidate_that_matches_and_cleans_the_rest() {
         for (label, mode) in MODES {

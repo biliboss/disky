@@ -402,6 +402,32 @@ pub fn recheck_with(
     }
 }
 
+/// Every name a candidate goes by, so a rule written with any of them holds:
+/// the path as listed, the real path reported for a same-volume link, and the
+/// canonical path (links resolved) ALWAYS, not only when a link was reported:
+/// macOS `/tmp` is `/private/tmp` and `/var` is `/private/var`, and
+/// `/System/Volumes/Data/Users/x` is another name of `/Users/x`
+/// (see `in_use::data_volume_twin`). A path that cannot be resolved keeps only
+/// the names it was given; the link and in-use checks around this one keep
+/// unresolvable paths.
+fn spellings(path: &str, real_path: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![PathBuf::from(path)];
+    out.extend(real_path.map(PathBuf::from));
+    out.extend(std::fs::canonicalize(path).ok());
+    let twins: Vec<PathBuf> = out
+        .iter()
+        .filter_map(|p| crate::in_use::data_volume_twin(p))
+        .collect();
+    out.extend(twins);
+    let mut seen: Vec<PathBuf> = Vec::new();
+    out.retain(|p| {
+        let new = !seen.contains(p);
+        seen.push(p.clone());
+        new
+    });
+    out
+}
+
 /// Where to look for an excluded folder *inside* a candidate.
 pub enum Below<'a> {
     /// At listing: the snapshot's folders that a name rule already matched.
@@ -423,10 +449,7 @@ pub fn check_excluded(
     if rules.is_empty() {
         return None;
     }
-    let spellings: Vec<&Path> = std::iter::once(path)
-        .chain(real_path)
-        .map(Path::new)
-        .collect();
+    let spellings = spellings(path, real_path);
 
     for p in &spellings {
         if let Some(hit) = rules.covering(p).or_else(|| rules.path_rule_inside(p)) {
@@ -860,9 +883,42 @@ mod tests {
         let r = rules(&t, &["Vault"]);
         let given = t.s("home/alias/proj/node_modules");
         let real = t.s("home/real/Vault/proj/node_modules");
-        assert!(check_excluded(&given, None, &r, Below::OnDisk).is_none());
         let kept = check_excluded(&given, Some(&real), &r, Below::OnDisk).unwrap();
         assert!(kept.detail.contains("real path"), "{}", kept.detail);
+    }
+
+    #[test]
+    fn the_canonical_path_is_always_compared_even_when_no_link_was_reported() {
+        // Same layout, but the caller reports no real path (macOS `/tmp` and
+        // `/var` pass the link check without a `via`).
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/Vault/proj/node_modules")).unwrap();
+        symlink(t.p("home/real/Vault"), t.p("home/alias")).unwrap();
+        let by_name = rules(&t, &["Vault"]);
+        let given = t.s("home/alias/proj/node_modules");
+        let kept = check_excluded(&given, None, &by_name, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(kept.detail.contains("real path"), "{}", kept.detail);
+        // A path rule written with the real folder holds too.
+        let by_path = rules(&t, &[&t.s("home/real/Vault")]);
+        assert!(check_excluded(&given, None, &by_path, Below::OnDisk).is_some());
+        // And one written with the link spelling holds for the real path.
+        let by_link = rules(&t, &[&t.s("home/alias")]);
+        let real = t.s("home/real/Vault/proj/node_modules");
+        assert!(check_excluded(&real, None, &by_link, Below::OnDisk).is_some());
+    }
+
+    /// `/System/Volumes/Data/Users/x` is another name of `/Users/x` on macOS.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rule_spelled_on_the_data_volume_holds_for_the_usual_spelling() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules")).unwrap();
+        let home = std::fs::canonicalize(t.p("home")).unwrap();
+        let rule = format!("/System/Volumes/Data{}", home.display());
+        let r = rules(&t, &[&rule]);
+        let kept = check_excluded(&t.s("home/proj/node_modules"), None, &r, Below::OnDisk);
+        assert!(kept.is_some(), "{kept:?}");
     }
 
     #[test]
