@@ -269,6 +269,7 @@ fn cleanup_dry_run_finds_nothing_in_clean_tree() {
     assert_eq!(v["kind"], "cleanup");
     assert_eq!(v["applied"], false);
     assert!(v["records"].as_array().unwrap().is_empty());
+    assert!(v["kept"].as_array().unwrap().is_empty());
     assert_eq!(v["total_bytes"], 0);
     assert!(v["summary"].as_array().unwrap().is_empty());
 }
@@ -1306,4 +1307,389 @@ fn guard_ndjson_is_one_bare_record_per_line() {
     assert_eq!(rows[0]["hook"], "10-a");
     assert_eq!(rows[1]["bytes"], 2048);
     assert!(rows[0].get("records").is_none());
+}
+
+// --- cleanup and symlinks --------------------------------------------------
+//
+// Every file operation below happens inside new temporary folders, including
+// the Trash: the child process gets its own HOME.
+
+#[cfg(unix)]
+mod cleanup_links {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Sandbox {
+        _tmp: tempfile::TempDir,
+        /// Canonical, so expectations match on macOS where /var is a link.
+        root: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            Sandbox { _tmp: tmp, root }
+        }
+        fn dir(&self, rel: &str) -> PathBuf {
+            let p = self.root.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+        /// A folder with a 4 KiB file inside, so it has a size.
+        fn filled(&self, rel: &str) -> PathBuf {
+            let p = self.dir(rel);
+            fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            p
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan(&self, what: &Path) {
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(what)
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {:?}", out);
+        }
+        /// Run `cleanup` with a private HOME (the Trash lives there).
+        fn cleanup_raw(&self, mode: &[&str], extra: &[&str], home: &Path) -> std::process::Output {
+            let out = Command::new(disky_bin())
+                .env("HOME", home)
+                .args(["cleanup", "--target", "node_modules", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            out
+        }
+        fn cleanup(&self, mode: &[&str], extra: &[&str], home: &Path) -> Value {
+            let mut args = vec!["--format", "json"];
+            args.extend_from_slice(extra);
+            let out = self.cleanup_raw(mode, &args, home);
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+        fn home(&self) -> PathBuf {
+            self.dir("trash-home")
+        }
+    }
+
+    fn assert_nothing_counted(v: &Value) {
+        assert!(v["records"].as_array().unwrap().is_empty(), "{v}");
+        assert!(v["summary"].as_array().unwrap().is_empty(), "{v}");
+        assert_eq!(v["total_bytes"], 0, "{v}");
+        assert!(v["removed"].as_array().unwrap().is_empty(), "{v}");
+    }
+
+    /// A second volume on Linux: /dev/shm against a folder on the disk the
+    /// temp dir lives on. `None` (with a message) when they are the same device.
+    #[cfg(target_os = "linux")]
+    fn second_volume(sb: &Sandbox) -> Option<tempfile::TempDir> {
+        let shm = Path::new("/dev/shm");
+        let vol2 = shm
+            .is_dir()
+            .then(|| tempfile::tempdir_in(shm).ok())
+            .flatten();
+        match vol2 {
+            Some(v)
+                if fs::metadata(v.path()).unwrap().dev()
+                    != fs::metadata(&sb.root).unwrap().dev() =>
+            {
+                Some(v)
+            }
+            _ => {
+                eprintln!(
+                    "SKIP: /dev/shm and {} are on the same device (or /dev/shm is missing); \
+                     no second volume to test with",
+                    sb.root.display()
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_in_a_folder_above_to_another_volume_is_kept_in_every_mode() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let Some(vol2) = second_volume(&sb) else {
+                return;
+            };
+            let real = fs::canonicalize(vol2.path()).unwrap();
+            fs::create_dir_all(real.join("archive/proj/node_modules")).unwrap();
+            fs::write(
+                real.join("archive/proj/node_modules/big.js"),
+                vec![0u8; 4096],
+            )
+            .unwrap();
+            sb.dir("home");
+            symlink(real.join("archive"), sb.root.join("home/archive")).unwrap();
+            // The user scans through the link, as in `disky scan ~/archive/proj`.
+            sb.scan(&sb.root.join("home/archive/proj"));
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_nothing_counted(&v);
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            let link = sb.root.join("home/archive").display().to_string();
+            assert_eq!(kept[0]["reason"], "link_to_other_volume", "{label}");
+            assert_eq!(kept[0]["link"], link.as_str(), "{label}");
+            assert_eq!(
+                kept[0]["real_path"],
+                real.join("archive/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str(),
+                "{label}"
+            );
+            // The volume is the mount point, /dev/shm, not the temp folder in it.
+            assert_eq!(kept[0]["volume"], "/dev/shm", "{label}");
+            assert!(
+                real.join("archive/proj/node_modules/big.js").exists(),
+                "{label}: the folder on the other volume must survive"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_at_the_path_itself_to_another_volume_is_kept_in_every_mode() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let Some(vol2) = second_volume(&sb) else {
+                return;
+            };
+            let real = fs::canonicalize(vol2.path()).unwrap();
+            sb.filled("home/proj/node_modules");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join("keep.js"), vec![0u8; 4096]).unwrap();
+            sb.scan(&sb.root.join("home/proj"));
+            // After the scan, the folder becomes a link to the other volume.
+            fs::remove_dir_all(sb.root.join("home/proj/node_modules")).unwrap();
+            symlink(&real, sb.root.join("home/proj/node_modules")).unwrap();
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_nothing_counted(&v);
+            assert_eq!(
+                v["kept"][0]["reason"], "link_to_other_volume",
+                "{label}: {v}"
+            );
+            assert_eq!(
+                v["kept"][0]["link"],
+                sb.root
+                    .join("home/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert!(
+                real.join("keep.js").exists(),
+                "{label}: other volume untouched"
+            );
+            assert!(
+                fs::symlink_metadata(sb.root.join("home/proj/node_modules")).is_ok(),
+                "{label}: the link itself stays"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_on_another_volume_scanned_directly_is_still_cleaned() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let Some(vol2) = second_volume(&sb) else {
+                return;
+            };
+            let real = fs::canonicalize(vol2.path()).unwrap();
+            fs::create_dir_all(real.join("proj/node_modules")).unwrap();
+            fs::write(real.join("proj/node_modules/big.js"), vec![0u8; 4096]).unwrap();
+            sb.scan(&real.join("proj"));
+            // The Trash must be on that volume too, or the move cannot work.
+            let home = real.join("trash-home");
+            fs::create_dir_all(&home).unwrap();
+
+            let v = sb.cleanup(mode, &[], &home);
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(v["records"][0].get("link").is_none(), "{label}: {v}");
+            let gone = mode.contains(&"--apply");
+            assert_eq!(
+                v["removed"].as_array().unwrap().len(),
+                usize::from(gone),
+                "{label}: {v}"
+            );
+            assert_eq!(
+                real.join("proj/node_modules").exists(),
+                !gone,
+                "{label}: folder presence"
+            );
+        }
+    }
+
+    #[test]
+    fn same_volume_link_is_allowed_and_reports_the_real_path() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("real/proj/node_modules");
+            symlink(sb.root.join("real"), sb.root.join("alias")).unwrap();
+            sb.scan(&sb.root.join("alias/proj"));
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            let hit = &v["records"][0];
+            assert_eq!(
+                hit["link"],
+                sb.root.join("alias").display().to_string().as_str()
+            );
+            assert_eq!(
+                hit["real_path"],
+                sb.root
+                    .join("real/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert!(v["total_bytes"].as_u64().unwrap() >= 4096, "{label}: {v}");
+            let gone = mode.contains(&"--apply");
+            assert_eq!(
+                sb.root.join("real/proj/node_modules").exists(),
+                !gone,
+                "{label}: folder presence"
+            );
+        }
+    }
+
+    #[test]
+    fn dangling_links_are_kept_at_the_path_and_above_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("a/proj/node_modules");
+            sb.filled("b/proj/node_modules");
+            sb.scan(&sb.root);
+            // `a`: the node_modules folder becomes a dangling link.
+            fs::remove_dir_all(sb.root.join("a/proj/node_modules")).unwrap();
+            symlink(sb.root.join("nowhere"), sb.root.join("a/proj/node_modules")).unwrap();
+            // `b`: the folder above becomes a dangling link.
+            fs::remove_dir_all(sb.root.join("b/proj")).unwrap();
+            symlink(sb.root.join("nowhere"), sb.root.join("b/proj")).unwrap();
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_nothing_counted(&v);
+            let kept = v["kept"].as_array().unwrap();
+            let reasons: Vec<&str> = kept.iter().map(|k| k["reason"].as_str().unwrap()).collect();
+            assert_eq!(reasons, ["unresolvable", "unresolvable"], "{label}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_gone_is_kept_not_deleted() {
+        let sb = Sandbox::new();
+        sb.filled("proj/node_modules");
+        sb.scan(&sb.root.join("proj"));
+        fs::remove_dir_all(sb.root.join("proj")).unwrap();
+        let v = sb.cleanup(&["--apply"], &[], &sb.home());
+        assert_nothing_counted(&v);
+        assert_eq!(v["kept"][0]["reason"], "unresolvable");
+    }
+
+    #[test]
+    fn limit_counts_candidates_so_a_kept_path_never_hides_a_valid_one() {
+        let sb = Sandbox::new();
+        // `big` is the biggest match, then becomes a dangling link.
+        fs::create_dir_all(sb.root.join("big/node_modules")).unwrap();
+        fs::write(sb.root.join("big/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        sb.filled("small/node_modules");
+        sb.scan(&sb.root);
+        fs::remove_dir_all(sb.root.join("big/node_modules")).unwrap();
+        symlink(sb.root.join("nowhere"), sb.root.join("big/node_modules")).unwrap();
+
+        let v = sb.cleanup(&[], &["--limit", "1"], &sb.home());
+        let records = v["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{v}");
+        assert_eq!(
+            records[0]["path"],
+            sb.root
+                .join("small/node_modules")
+                .display()
+                .to_string()
+                .as_str()
+        );
+        assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{v}");
+    }
+
+    #[test]
+    fn human_table_lists_kept_paths_apart_from_the_totals() {
+        let sb = Sandbox::new();
+        sb.filled("proj/node_modules");
+        sb.scan(&sb.root.join("proj"));
+        fs::remove_dir_all(sb.root.join("proj/node_modules")).unwrap();
+        symlink(sb.root.join("nowhere"), sb.root.join("proj/node_modules")).unwrap();
+
+        let out = sb.cleanup_raw(&[], &["--format", "text"], &sb.home());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("KEPT"), "{text}");
+        assert!(text.contains("unresolvable"), "{text}");
+        assert!(
+            text.contains(&sb.root.join("proj/node_modules").display().to_string()),
+            "{text}"
+        );
+        assert!(
+            !text.contains("TOTAL"),
+            "kept paths are not totalled: {text}"
+        );
+    }
+
+    #[test]
+    fn ndjson_prints_kept_lines_after_the_candidates() {
+        let sb = Sandbox::new();
+        sb.filled("ok/node_modules");
+        sb.filled("gone/node_modules");
+        sb.scan(&sb.root);
+        fs::remove_dir_all(sb.root.join("gone/node_modules")).unwrap();
+        let out = sb.cleanup_raw(&[], &["--format", "ndjson"], &sb.home());
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].get("category").is_some());
+        assert_eq!(lines[1]["reason"], "unresolvable");
+    }
+
+    #[test]
+    fn schema_describes_the_kept_list() {
+        let v = run_json(&["schema"]);
+        assert!(v["records"]["Kept"]["reason"].is_string());
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"link_to_other_volume"));
+    }
 }
