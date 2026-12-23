@@ -152,6 +152,12 @@ pub enum Command {
         /// deleting them so they can be restored.
         #[arg(long, default_value_t = false)]
         reversible: bool,
+        /// Leave alone a folder whose name contains PATTERN, or a folder
+        /// given as an absolute path or `~/…`, for this run only. Anything
+        /// that is, is inside, or holds a matching folder is kept. Same
+        /// syntax as a `.diskyignore` line. Repeat the flag for more.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
 
     /// Keep free disk space above a threshold. With no subcommand, show the
