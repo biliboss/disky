@@ -47,6 +47,8 @@ toml_edit = "0.22"
 [dev-dependencies]
 dirs = "5"
 tempfile = "3"
+# Checks that real plans satisfy schema/plan.schema.json and wrong ones do not.
+boon = "0.6"
 
 [profile.release]
 opt-level = 3
