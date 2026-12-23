@@ -22,6 +22,13 @@ version = 1
 # it is never judged by the rules below.
 skip_inside = ["node_modules", ".git", ".venv", "venv"]
 
+# Names every kind of project uses for its own sources, docs or release files.
+# Inside a git repository, a folder with one of these names that holds files git
+# neither tracks nor ignores is kept even when a rule matches: it looks like
+# work nobody has committed yet. Other names carry tool-written evidence
+# (lockfile, marker file) and are not asked.
+generic_names = ["build", "dist"]
+
 # Files people make by hand and no build tool writes. Found inside a folder
 # (see `user_data_depth` per rule), they make it "gone_for_ever". Compared
 # without case.

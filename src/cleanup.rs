@@ -1,6 +1,7 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
+use crate::git_check::{self, GitCheck, Lookahead};
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
@@ -847,6 +848,328 @@ mod tests {
             assert!(root.join("a/node_modules").exists() && root.join("b/node_modules").exists());
         }
 
+        /// Runs real git in `cwd` with a HOME and config of its own.
+        fn git(home: &Path, cwd: &Path, args: &[&str]) {
+            fs::create_dir_all(home).unwrap();
+            fs::write(
+                home.join(".gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n",
+            )
+            .unwrap();
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn free(_: &Path) -> Usage {
+            Usage::Free
+        }
+
+        #[test]
+        fn file_added_to_git_between_listing_and_delete_is_kept_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let home = root.join("home");
+                let repo = root.join("repo");
+                let nm = repo.join("node_modules");
+                make_nm(&nm);
+                git(&home, &repo, &["init", "-q"]);
+                fs::write(nm.join("a.js"), b"x").unwrap();
+                // Listed while nothing in it was tracked...
+                let hit = plain_hit(&nm);
+                // ...then the user adds a file to git.
+                git(&home, &repo, &["add", "node_modules/a.js"]);
+
+                let applied =
+                    apply_with(&[hit], mode, &Exclusions::default(), &|_| Usage::Free).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept.len(), 1, "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::GitTracked, "{mode:?}");
+                assert!(
+                    applied.kept[0].detail.contains("node_modules/a.js"),
+                    "{}",
+                    applied.kept[0].detail
+                );
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn git_is_asked_before_the_process_table_and_unknown_is_kept() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let nm = repo.join("node_modules");
+            make_nm(&nm);
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(nm.join("a.js"), b"x").unwrap();
+            let broken = GitCheck::with_program("/nonexistent/git");
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                // The cheaper check answers first: the process table is not read.
+                let applied = apply_with_git(
+                    &[plain_hit(&nm)],
+                    mode,
+                    &Exclusions::default(),
+                    &never_free,
+                    &broken,
+                )
+                .unwrap();
+                assert_eq!(applied.kept[0].reason, KeepReason::GitUnknown, "{mode:?}");
+                assert!(applied.kept[0].detail.contains("not installed"));
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn candidate_behind_a_same_volume_link_is_checked_at_its_real_repository() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_nm(&repo.join("proj/node_modules"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(repo.join("proj/node_modules/a.js"), b"x").unwrap();
+            git(&root.join("home"), &repo, &["add", "proj"]);
+            // The link sits outside any repository; the target is inside one.
+            fs::create_dir_all(root.join("plain")).unwrap();
+            symlink(repo.join("proj"), root.join("plain/proj")).unwrap();
+            let via = match crate::keep::check(
+                &root.join("plain/proj/node_modules").display().to_string(),
+            ) {
+                Checked::Clear { via: Some(via) } => via,
+                other => panic!("expected a same-volume link, got {other:?}"),
+            };
+            let hit = CleanupHit {
+                link: Some(via.link),
+                real_path: Some(via.real_path),
+                ..plain_hit(&root.join("plain/proj/node_modules"))
+            };
+            let applied =
+                apply_with(&[hit], ApplyMode::Delete, &Exclusions::default(), &free).unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::GitTracked);
+            assert!(repo.join("proj/node_modules/a.js").exists());
+        }
+
+        #[test]
+        fn listing_keeps_tracked_candidates_and_does_not_let_them_use_up_the_limit() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let big = repo.join("big/node_modules");
+            let small = repo.join("small/node_modules");
+            make_nm(&big);
+            make_nm(&small);
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(big.join("t.js"), b"x").unwrap();
+            fs::write(small.join("u.js"), b"x").unwrap();
+            git(&root.join("home"), &repo, &["add", "big"]);
+            let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
+            let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, small.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::GitTracked);
+            assert_eq!(listing.kept[0].path, big.display().to_string());
+        }
+
+        #[test]
+        fn listing_with_a_broken_git_keeps_candidates_in_repositories_only() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let inside = repo.join("a/node_modules");
+            let outside = root.join("plain/node_modules");
+            make_nm(&inside);
+            make_nm(&outside);
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&inside, 20), (&outside, 10)]);
+            let broken = GitCheck::with_program("/nonexistent/git");
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &Exclusions::default(),
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &broken,
+            )
+            .unwrap();
+            // No repository above: git is not needed, so the answer is still free.
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, outside.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::GitUnknown);
+        }
+
+        #[test]
+        fn git_is_asked_once_per_repository_for_the_whole_listing() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            git(&root.join("home"), &root, &["init", "-q", "repo"]);
+            let mut folders = Vec::new();
+            for n in 0..5 {
+                let nm = repo.join(format!("p{n}/node_modules"));
+                make_nm(&nm);
+                folders.push(nm);
+            }
+            let log = root.join("calls.log");
+            let wrapper = root.join("counting-git");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\necho call >> {}\nexec git \"$@\"\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(
+                &wrapper,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+            let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &Exclusions::default(),
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &GitCheck::with_program(&wrapper),
+            )
+            .unwrap();
+            assert_eq!(listing.hits.len(), 5);
+            assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        }
+
+        /// A TypeScript `dist` with the evidence tsc made it: `package.json` and
+        /// `tsconfig.json` beside it, `tsconfig.tsbuildinfo` inside.
+        fn make_dist(dist: &Path) {
+            fs::create_dir_all(dist).unwrap();
+            let project = dist.parent().unwrap();
+            fs::write(project.join("package.json"), b"{}").unwrap();
+            fs::write(project.join("tsconfig.json"), b"{}").unwrap();
+            fs::write(dist.join("tsconfig.tsbuildinfo"), b"{}").unwrap();
+            fs::write(dist.join("index.js"), b"x").unwrap();
+        }
+
+        fn list_in_repo(conn: &Connection) -> Listing {
+            list_with(conn, &targets(), 10, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap()
+        }
+
+        #[test]
+        fn an_untracked_dist_that_git_does_not_ignore_is_kept_as_unknown_despite_the_evidence() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_dist(&repo.join("dist"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let listing = list_in_repo(&conn);
+            assert!(listing.hits.is_empty(), "{:?}", listing.hits);
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            assert_eq!(listing.kept[0].label, Some(rebuild::Label::Unknown));
+            assert!(
+                listing.kept[0]
+                    .detail
+                    .contains("neither tracks nor ignores"),
+                "{}",
+                listing.kept[0].detail
+            );
+        }
+
+        #[test]
+        fn a_dist_git_ignores_is_rebuilt_only_because_of_its_evidence() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_dist(&repo.join("dist"));
+            fs::write(repo.join(".gitignore"), "dist/\n").unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let listing = list_in_repo(&conn);
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            assert_eq!(
+                listing.hits[0].rebuild.as_ref().unwrap().rebuild_command,
+                "tsc --build"
+            );
+
+            // Ignored but without the evidence: still unknown.
+            fs::remove_file(repo.join("dist/tsconfig.tsbuildinfo")).unwrap();
+            let listing = list_in_repo(&conn);
+            assert!(listing.hits.is_empty());
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+        }
+
+        #[test]
+        fn a_new_untracked_file_in_dist_after_listing_keeps_it_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let repo = root.join("repo");
+                make_dist(&repo.join("dist"));
+                fs::write(repo.join(".gitignore"), "dist/\n").unwrap();
+                git(&root.join("home"), &repo, &["init", "-q"]);
+                let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+                let listing = list_in_repo(&conn);
+                assert_eq!(listing.hits.len(), 1, "{mode:?}");
+                // The ignore line goes away after listing: the folder is now work git sees.
+                fs::write(repo.join(".gitignore"), "").unwrap();
+                let applied =
+                    apply_with(&listing.hits, mode, &Exclusions::default(), &free).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(
+                    applied.kept[0].reason,
+                    KeepReason::UnknownOrigin,
+                    "{mode:?}"
+                );
+                assert!(repo.join("dist/index.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn a_dist_whose_files_are_all_tracked_or_outside_a_repository_is_not_kept_for_git() {
+            let (_tmp, root) = temp_root();
+            // No repository above.
+            make_dist(&root.join("plain/dist"));
+            let conn = snapshot_of(&[(&root.join("plain/dist"), 10)]);
+            assert_eq!(list_in_repo(&conn).hits.len(), 1);
+            // A node_modules next to unignored work is not asked (its evidence is
+            // a file only npm writes).
+            let repo = root.join("repo");
+            make_nm(&repo.join("node_modules"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&repo.join("node_modules"), 10)]);
+            assert_eq!(list_in_repo(&conn).hits.len(), 1);
+        }
+
+        #[test]
+        fn git_that_cannot_answer_keeps_a_generic_folder_in_a_repository() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            make_dist(&repo.join("dist"));
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let broken = GitCheck::with_program("/nonexistent/git");
+            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &Exclusions::default(),
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &broken,
+            )
+            .unwrap();
+            assert!(listing.hits.is_empty());
+            assert_eq!(listing.kept[0].reason, KeepReason::GitUnknown);
+        }
+
         /// A plain folder swapped for a link to another volume between listing
         /// and delete (Linux: /dev/shm is a second device).
         #[cfg(target_os = "linux")]
@@ -947,8 +1270,13 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
     Ok(out)
 }
 
-/// Snapshot matches, biggest first, each run through [`keep::check`] (links)
-/// and then through the in-use check. Kept paths go to `kept`; `limit` counts
+/// Snapshot matches, biggest first, each run through [`keep::check`] (links),
+/// the exclusions (`.diskyignore`, `--exclude`), then the git check ([`crate::git_check`]: tracked files, a repository
+/// inside), then the in-use check. The git check goes before the process
+/// table because it is far cheaper (a few ms against a full process read)
+/// and its answer does not change from one minute to the next; every check
+/// must pass, so the order never changes what is deleted, only which reason
+/// is reported first. Kept paths go to `kept`; `limit` counts
 /// candidates only, so a kept path never hides a valid one. The walk stops once
 /// `limit` candidates are found, so `kept` holds the kept paths bigger than
 /// the smallest candidate listed.
@@ -975,6 +1303,18 @@ pub fn list_with(
     rules: &Exclusions,
     take_snapshot: &SnapshotSource<'_>,
 ) -> Result<Listing> {
+    list_with_git(conn, targets, limit, rules, take_snapshot, &GitCheck::new())
+}
+
+/// [`list_with`] with the git program supplied, so tests can break it.
+pub fn list_with_git(
+    conn: &Connection,
+    targets: &[String],
+    limit: usize,
+    rules: &Exclusions,
+    take_snapshot: &SnapshotSource<'_>,
+    git: &GitCheck,
+) -> Result<Listing> {
     let mut listing = Listing {
         hits: Vec::new(),
         kept: Vec::new(),
@@ -986,7 +1326,13 @@ pub fn list_with(
     // The snapshot's hand-made files, read once, and only if a candidate gets
     // this far.
     let mut hand_made: Option<rebuild::UserDataIndex> = None;
-    for mut hit in find_all(conn, targets)? {
+    let all = find_all(conn, targets)?;
+    let mut git_answers = Lookahead::new(
+        git,
+        all.iter().map(|h| h.path.clone().into()).collect(),
+        git_check::DEFAULT_TIMEOUT,
+    );
+    for (index, mut hit) in all.into_iter().enumerate() {
         if listing.hits.len() >= limit {
             break;
         }
@@ -1014,22 +1360,31 @@ pub fn list_with(
             listing.kept.push(kept);
             continue;
         }
-        // Is there evidence a tool rebuilds it? A few `stat` calls: before the
-        // process table, which is the expensive one.
+        // Is there evidence a tool rebuilds it? A few `stat` calls: before git
+        // and the process table, which cost a process each.
         if hand_made.is_none() {
             hand_made = Some(rebuild::UserDataIndex::load(conn)?);
         }
-        let index = hand_made.as_ref().expect("loaded just above");
+        let index_of_hand_made = hand_made.as_ref().expect("loaded just above");
         match rebuild::judge(
             &hit.path,
             Path::new(checked_path(&hit)),
-            UserData::Snapshot(index),
+            UserData::Snapshot(index_of_hand_made),
         ) {
             Verdict::Rebuilt(rebuilt) => hit.rebuild = Some(rebuilt),
             Verdict::Keep(kept) => {
                 listing.kept.push(kept);
                 continue;
             }
+        }
+        let finding = git_answers.finding(index, limit - listing.hits.len());
+        if let Some(kept) = keep::from_git(&hit.path, finding) {
+            listing.kept.push(kept);
+            continue;
+        }
+        if let Some(kept) = unfinished_work(&hit, git) {
+            listing.kept.push(kept);
+            continue;
         }
         let taken = snapshot.get_or_insert_with(|| {
             let taken = take_snapshot();
@@ -1048,6 +1403,19 @@ pub fn list_with(
         }
     }
     Ok(listing)
+}
+
+/// For `build` and `dist` (see [`rebuild::is_generic_name`]): kept when git, in
+/// the repository above, neither tracks nor ignores files in the folder.
+fn unfinished_work(hit: &CleanupHit, git: &GitCheck) -> Option<Kept> {
+    let checked = Path::new(checked_path(hit));
+    if !rebuild::is_generic_name(checked) {
+        return None;
+    }
+    keep::from_git(
+        &hit.path,
+        git.check_unignored(checked, git_check::DEFAULT_TIMEOUT),
+    )
 }
 
 /// The path the in-use check looks at: where the candidate really is, when it
@@ -1259,17 +1627,18 @@ pub struct Applied {
 }
 
 /// Remove or trash the listed paths. Each path is checked again immediately
-/// before it is touched: the tree may have changed since it was listed, and a
-/// process may have started in it. First the links ([`keep::recheck`]), then a
-/// fresh read of the process table for that one path ([`in_use::check_now`]).
-/// A path that fails either check is skipped and returned in
-/// [`Applied::kept`]. Both modes do both checks; each costs a full read of
-/// the process table, which is the price of an answer that is current.
+/// before it is touched: the tree may have changed since it was listed, a
+/// process may have started in it, or a file been added to git. First the
+/// links ([`keep::recheck`]), then `.diskyignore` and `--exclude`, then git
+/// ([`GitCheck::check`], fresh), then a fresh read of the process table for
+/// that one path ([`in_use::check_now`]). A path that fails any check is
+/// skipped and returned in [`Applied::kept`]. Both modes do all the checks;
+/// the process read costs a full pass over the process table, which is the
+/// price of an answer that is current.
 ///
-/// Between the two, `.diskyignore` and `--exclude` are checked again: the
-/// ignore files are read afresh (one may have appeared since listing) and the
-/// candidate's folders are walked on disk. If the ignore files can no longer
-/// be read, that path and every later one is kept.
+/// The ignore files are read afresh (one may have appeared since listing) and
+/// the candidate's folders are walked on disk. If the ignore files can no
+/// longer be read, that path and every later one is kept.
 pub fn apply(hits: &[CleanupHit], mode: ApplyMode, rules: &Exclusions) -> Result<Applied> {
     apply_with(hits, mode, rules, &|path| {
         in_use::check_now(path, in_use::DEFAULT_TIMEOUT)
@@ -1283,6 +1652,17 @@ pub fn apply_with(
     mode: ApplyMode,
     rules: &Exclusions,
     fresh: &FreshCheck<'_>,
+) -> Result<Applied> {
+    apply_with_git(hits, mode, rules, fresh, &GitCheck::new())
+}
+
+/// [`apply_with`] with the git program supplied, so tests can break it.
+pub fn apply_with_git(
+    hits: &[CleanupHit],
+    mode: ApplyMode,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
 ) -> Result<Applied> {
     let mut applied = Applied::default();
     for h in hits {
@@ -1310,6 +1690,15 @@ pub fn apply_with(
         if let Verdict::Keep(kept) =
             rebuild::judge(&h.path, Path::new(checked_path(h)), UserData::Disk)
         {
+            applied.kept.push(kept);
+            continue;
+        }
+        let finding = git.check(Path::new(checked_path(h)), git_check::DEFAULT_TIMEOUT);
+        if let Some(kept) = keep::from_git(&h.path, finding) {
+            applied.kept.push(kept);
+            continue;
+        }
+        if let Some(kept) = unfinished_work(h, git) {
             applied.kept.push(kept);
             continue;
         }

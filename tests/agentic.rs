@@ -2977,3 +2977,1416 @@ mod relative_paths {
         }
     }
 }
+
+// --- cleanup and git ---------------------------------------------------------
+//
+// Every repository below lives in a new temporary folder and every git command
+// runs with its own HOME and config, so nothing depends on (or touches) the git
+// setup of the machine.
+
+#[cfg(unix)]
+mod cleanup_git {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Lab {
+        _tmp: tempfile::TempDir,
+        /// Canonical, so expectations match on macOS where /var is a link.
+        root: PathBuf,
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            fs::write(
+                root.join("home/.gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[protocol \"file\"]\n\tallow = always\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            Lab { _tmp: tmp, root }
+        }
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn git(&self, cwd: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", self.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {}: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        /// A repository with one commit.
+        fn repo(&self, rel: &str) -> PathBuf {
+            let dir = self.root.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            self.git(&dir, &["init", "-q"]);
+            fs::write(dir.join("README"), "hi").unwrap();
+            self.git(&dir, &["add", "README"]);
+            self.git(&dir, &["commit", "-q", "-m", "first"]);
+            dir
+        }
+        fn file(&self, path: &Path, text: &str) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        /// Scans after giving every `node_modules` below `what` the evidence
+        /// npm leaves (see `add_evidence`), so the folders stay candidates and
+        /// these tests stay about git. Done after the test's own git
+        /// commands, so what git tracks is what the test made.
+        fn scan(&self, what: &Path) {
+            fn give_evidence(dir: &Path) {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if !is_dir || entry.file_name() == ".git" {
+                        continue;
+                    }
+                    if entry.file_name() == "node_modules" {
+                        add_evidence(&entry.path());
+                    } else {
+                        give_evidence(&entry.path());
+                    }
+                }
+            }
+            give_evidence(what);
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(what)
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        /// `disky cleanup --target node_modules` with the lab's HOME.
+        fn run(
+            &self,
+            mode: &[&str],
+            extra: &[&str],
+            envs: &[(&str, &std::ffi::OsStr)],
+        ) -> std::process::Output {
+            let mut command = Command::new(disky_bin());
+            command
+                .env("HOME", self.home())
+                .args(["cleanup", "--target", "node_modules", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra);
+            for (k, v) in envs {
+                command.env(k, v);
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            out
+        }
+        fn cleanup(&self, mode: &[&str]) -> Value {
+            let out = self.run(mode, &["--format", "json"], &[]);
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+    }
+
+    fn only_kept(v: &Value, label: &str, reason: &str) -> Value {
+        assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert_eq!(v["total_bytes"], 0, "{label}: {v}");
+        let kept = v["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{label}: {v}");
+        assert_eq!(kept[0]["reason"], reason, "{label}: {v}");
+        kept[0].clone()
+    }
+
+    fn assert_cleaned_or_listed(v: &Value, label: &str, apply: bool, folder: &Path) {
+        assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+        if apply {
+            assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(!folder.exists(), "{label}: should be gone");
+        } else {
+            assert!(folder.exists(), "{label}: a dry run deletes nothing");
+        }
+    }
+
+    #[test]
+    fn tracked_files_keep_the_folder_in_every_mode_until_they_are_untracked() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.file(&nm.join("b.js"), "2");
+            lab.git(&repo, &["add", "proj"]);
+            lab.git(&repo, &["commit", "-q", "-m", "vendored"]);
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            let kept = only_kept(&v, label, "git_tracked");
+            assert_eq!(kept["path"], nm.display().to_string().as_str(), "{label}");
+            let detail = kept["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("2 files are tracked by git"),
+                "{label}: {detail}"
+            );
+            assert!(
+                detail.contains(&repo.display().to_string()),
+                "{label}: {detail}"
+            );
+            assert!(detail.contains("proj/node_modules/"), "{label}: {detail}");
+            assert!(
+                nm.join("a.js").exists() && nm.join("b.js").exists(),
+                "{label}"
+            );
+
+            lab.git(&repo, &["rm", "-q", "--cached", "-r", "proj"]);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn staged_but_never_committed_files_keep_the_folder() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("new.js"), "1");
+            lab.git(&repo, &["add", "node_modules/new.js"]);
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("new.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn an_ignored_folder_in_a_repository_is_still_cleaned() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            lab.file(&repo.join(".gitignore"), "node_modules/\n");
+            lab.git(&repo, &["add", ".gitignore"]);
+            lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("pkg/index.js"), "x");
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn a_folder_outside_any_repository_is_cleaned_without_git() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let nm = lab.root.join("plain/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&lab.root.join("plain"));
+            // No git on PATH at all: nothing above the folder, so nothing to ask.
+            let empty = lab.root.join("empty-path");
+            fs::create_dir_all(&empty).unwrap();
+            let out = lab.run(mode, &["--format", "json"], &[("PATH", empty.as_os_str())]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn a_repository_inside_the_folder_keeps_it_in_every_shape() {
+        for (label, mode) in MODES {
+            // A clone, a `.git` file (worktree/submodule checkout), a bare repository.
+            for shape in ["clone", "gitfile", "bare"] {
+                let lab = Lab::new();
+                let nm = lab.root.join("proj/node_modules");
+                match shape {
+                    "clone" => {
+                        lab.repo("proj/node_modules/pkg");
+                    }
+                    "gitfile" => lab.file(
+                        &nm.join("pkg/.git"),
+                        "gitdir: /elsewhere/.git/modules/pkg\n",
+                    ),
+                    _ => {
+                        let bare = nm.join("mirror.git");
+                        fs::create_dir_all(&bare).unwrap();
+                        lab.git(&bare, &["init", "-q", "--bare"]);
+                    }
+                }
+                lab.file(&nm.join("other.js"), "1");
+                lab.scan(&lab.root.join("proj"));
+                let v = lab.cleanup(mode);
+                let kept = only_kept(&v, &format!("{label}/{shape}"), "git_tracked");
+                let detail = kept["detail"].as_str().unwrap();
+                assert!(detail.contains("git repository at"), "{shape}: {detail}");
+                assert!(detail.contains("nowhere else"), "{shape}: {detail}");
+                assert!(nm.join("other.js").exists(), "{label}/{shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn git_missing_while_a_repository_exists_above_keeps_the_folder_as_unknown() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&repo);
+            let empty = lab.root.join("empty-path");
+            fs::create_dir_all(&empty).unwrap();
+            let out = lab.run(mode, &["--format", "json"], &[("PATH", empty.as_os_str())]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let kept = only_kept(&v, label, "git_unknown");
+            assert!(
+                kept["detail"].as_str().unwrap().contains("not installed"),
+                "{label}: {kept}"
+            );
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_broken_repository_keeps_the_folder_as_unknown() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            // A `.git` that is not a repository, and none above it.
+            fs::create_dir_all(lab.root.join("proj/.git")).unwrap();
+            let nm = lab.root.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&lab.root.join("proj"));
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_unknown");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_submodule_is_its_own_repository() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let origin = lab.repo("origin");
+            lab.file(&origin.join("node_modules/in.js"), "1");
+            lab.git(&origin, &["add", "node_modules"]);
+            lab.git(&origin, &["commit", "-q", "-m", "vendored"]);
+            let outer = lab.repo("outer");
+            lab.git(
+                &outer,
+                &[
+                    "submodule",
+                    "add",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    "libs/sub",
+                ],
+            );
+            lab.git(&outer, &["commit", "-q", "-m", "sub"]);
+            // Untracked in the submodule, next to the tracked one.
+            lab.file(&outer.join("libs/sub/other/node_modules/x.js"), "1");
+            lab.scan(&outer);
+
+            let v = lab.cleanup(mode);
+            let records = v["records"].as_array().unwrap();
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "git_tracked", "{label}");
+            assert!(
+                kept[0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&outer.join("libs/sub").display().to_string()),
+                "the submodule is the repository that counts: {}",
+                kept[0]
+            );
+            assert_eq!(records.len(), 1, "{label}: {v}");
+            assert_eq!(
+                records[0]["path"],
+                outer
+                    .join("libs/sub/other/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert!(
+                outer.join("libs/sub/node_modules/in.js").exists(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_is_checked_against_its_own_index() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let main = lab.repo("main");
+            lab.file(&main.join("node_modules/a.js"), "1");
+            lab.git(&main, &["add", "node_modules"]);
+            lab.git(&main, &["commit", "-q", "-m", "vendored"]);
+            let wt = lab.root.join("wt");
+            lab.git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+            // In the worktree the folder is untracked (removed from its index)
+            // but present; in the main checkout it stays tracked.
+            lab.git(&wt, &["rm", "-q", "-r", "--cached", "node_modules"]);
+            lab.file(&wt.join("node_modules/a.js"), "1");
+            lab.scan(&wt);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &wt.join("node_modules"));
+            assert!(main.join("node_modules/a.js").exists());
+        }
+    }
+
+    #[test]
+    fn a_candidate_reached_through_a_link_is_checked_at_its_real_repository() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "proj"]);
+            fs::create_dir_all(lab.root.join("plain")).unwrap();
+            symlink(repo.join("proj"), lab.root.join("plain/proj")).unwrap();
+            // Scanned through the link, as in `disky scan ~/plain/proj`.
+            lab.scan(&lab.root.join("plain/proj"));
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    /// True when the volume under `dir` treats `Probe` and `probe` as one name.
+    fn volume_ignores_case(dir: &Path) -> bool {
+        let probe = dir.join("case-probe");
+        fs::write(&probe, "").unwrap();
+        let same = dir.join("CASE-PROBE").exists();
+        fs::remove_file(&probe).unwrap();
+        same
+    }
+
+    /// The index spells a folder (or its parent) with other letter case than
+    /// the disk does, as after a case-only rename: `Node_modules/a.js` or
+    /// `Proj/node_modules/a.js` tracked, `node_modules` / `proj` on the disk.
+    /// git's pathspec is case sensitive, so asking for the disk spelling finds
+    /// nothing: the folder looked free and `--apply` deleted tracked files.
+    /// Runs for real on the macOS CI volume, which ignores case; the volume is
+    /// asserted to, so the test cannot pass by doing nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_index_spelling_that_differs_in_case_keeps_the_folder_in_every_mode() {
+        for (label, mode) in MODES {
+            for (indexed, from, to) in [
+                ("Node_modules/a.js", "Node_modules", "node_modules"),
+                ("Proj/node_modules/a.js", "Proj", "proj"),
+            ] {
+                let lab = Lab::new();
+                assert!(
+                    volume_ignores_case(&lab.root),
+                    "this test needs a case-insensitive volume"
+                );
+                let repo = lab.repo("repo");
+                lab.file(&repo.join(indexed), "1");
+                lab.git(&repo, &["add", indexed]);
+                fs::rename(repo.join(from), repo.join(to)).unwrap();
+                let on_disk = repo.join(indexed.replacen(from, to, 1));
+                assert!(on_disk.exists(), "{label}/{indexed}");
+                lab.scan(&repo);
+
+                let v = lab.cleanup(mode);
+                let kept = only_kept(&v, &format!("{label}/{indexed}"), "git_tracked");
+                assert!(
+                    kept["detail"].as_str().unwrap().contains(indexed),
+                    "{label}/{indexed}: {kept}"
+                );
+                assert!(on_disk.exists(), "{label}/{indexed}: the file was deleted");
+            }
+        }
+    }
+
+    /// The same, on a volume that does not ignore case (on macOS the volume
+    /// does it by itself and the test above covers it): the disk says whether
+    /// two spellings are one folder. Here `Proj` is a second name (a link) for
+    /// the real `proj`, which is what a case-insensitive volume does for
+    /// every folder.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_second_name_for_the_folder_keeps_it_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            lab.file(&repo.join("Proj/node_modules/a.js"), "1");
+            lab.git(&repo, &["add", "Proj/node_modules/a.js"]);
+            fs::rename(repo.join("Proj"), repo.join("proj")).unwrap();
+            symlink("proj", repo.join("Proj")).unwrap();
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(
+                repo.join("proj/node_modules/a.js").exists(),
+                "{label}: the file was deleted"
+            );
+        }
+    }
+
+    /// `Proj/node_modules` tracked and `proj/node_modules` untracked side by
+    /// side are two folders: the tracked one is kept, the other cleaned.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn folders_that_differ_only_in_case_are_told_apart_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            assert!(
+                !volume_ignores_case(&lab.root),
+                "this test needs a case-sensitive volume"
+            );
+            let repo = lab.repo("repo");
+            let tracked = repo.join("Proj/node_modules");
+            let free = repo.join("proj/node_modules");
+            lab.file(&tracked.join("a.js"), "1");
+            lab.file(&free.join("b.js"), "1");
+            lab.git(&repo, &["add", "Proj"]);
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "git_tracked", "{label}");
+            assert_eq!(kept[0]["path"], tracked.display().to_string().as_str());
+            let records = v["records"].as_array().unwrap();
+            assert_eq!(records.len(), 1, "{label}: {v}");
+            assert_eq!(records[0]["path"], free.display().to_string().as_str());
+            assert!(tracked.join("a.js").exists(), "{label}");
+            assert_eq!(free.exists(), mode.is_empty(), "{label}");
+        }
+    }
+
+    /// A folder with a decomposed (NFD) Unicode name that git tracks is kept.
+    /// On macOS git stores the NFC form while the disk keeps the NFD one.
+    #[test]
+    fn a_tracked_folder_with_a_decomposed_unicode_name_keeps_it_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("cafe\u{301}/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "cafe\u{301}"]);
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_tracked_candidate_does_not_use_up_the_limit() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        lab.file(&repo.join("big/node_modules/t.js"), &"x".repeat(65536));
+        lab.git(&repo, &["add", "big"]);
+        let free = repo.join("small/node_modules");
+        lab.file(&free.join("u.js"), "1");
+        lab.scan(&repo);
+        let out = lab.run(&[], &["--format", "json", "--limit", "1"], &[]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["records"][0]["path"], free.display().to_string().as_str());
+        assert_eq!(v["kept"][0]["reason"], "git_tracked", "{v}");
+    }
+
+    /// A clone whose own config and attributes name programs, as a hostile
+    /// repository would. Each drops a marker when git runs it.
+    #[test]
+    fn a_hostile_repository_config_cannot_run_anything_through_cleanup() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("hostile");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "node_modules"]);
+            lab.git(&repo, &["commit", "-q", "-m", "vendored"]);
+            let markers = lab.root.join("markers");
+            fs::create_dir_all(&markers).unwrap();
+            let script = |name: &str| {
+                let path = lab.root.join(format!("evil-{name}.sh"));
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\ntouch {}/{name}\ncat\n", markers.display()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let hooks = lab.root.join("evil-hooks");
+            fs::create_dir_all(&hooks).unwrap();
+            for hook in ["post-index-change", "reference-transaction"] {
+                let path = hooks.join(hook);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\ntouch {}/hook-{hook}\n", markers.display()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let m = markers.display();
+            fs::write(
+                repo.join(".git/config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = {}\n\thooksPath = {}\n\tpager = touch {m}/pager\n\tsshCommand = touch {m}/ssh\n[filter \"x\"]\n\tclean = {}\n\tsmudge = {}\n[diff]\n\texternal = touch {m}/diff\n",
+                    script("fsmonitor").display(),
+                    hooks.display(),
+                    script("clean").display(),
+                    script("smudge").display(),
+                ),
+            )
+            .unwrap();
+            fs::write(repo.join(".gitattributes"), "* filter=x\n").unwrap();
+            fs::write(nm.join("a.js"), "changed so the entry is stat-dirty").unwrap();
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            let ran: Vec<_> = fs::read_dir(&markers)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                ran.is_empty(),
+                "{label}: the repository's config ran {ran:?}"
+            );
+        }
+    }
+
+    /// `GIT_DIR` and friends in the environment must not send the question to
+    /// another repository (or to none).
+    #[test]
+    fn git_variables_in_the_environment_do_not_change_the_answer() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        let tracked = repo.join("tracked/node_modules");
+        let free = repo.join("free/node_modules");
+        lab.file(&tracked.join("a.js"), "1");
+        lab.file(&free.join("b.js"), "1");
+        lab.git(&repo, &["add", "tracked"]);
+        lab.scan(&repo);
+        let nowhere = lab.root.join("nowhere");
+        let envs: Vec<(&str, &std::ffi::OsStr)> = vec![
+            ("GIT_DIR", nowhere.as_os_str()),
+            ("GIT_WORK_TREE", nowhere.as_os_str()),
+            ("GIT_INDEX_FILE", nowhere.as_os_str()),
+            ("GIT_CEILING_DIRECTORIES", repo.as_os_str()),
+            ("GIT_CONFIG_COUNT", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_KEY_0", std::ffi::OsStr::new("core.fsmonitor")),
+            ("GIT_CONFIG_VALUE_0", std::ffi::OsStr::new("true")),
+        ];
+        let out = lab.run(&[], &["--format", "json"], &envs);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["records"][0]["path"], free.display().to_string().as_str());
+        assert_eq!(v["kept"][0]["reason"], "git_tracked", "{v}");
+    }
+
+    #[test]
+    fn human_output_names_the_repository_and_an_example() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        lab.file(&repo.join("node_modules/a.js"), "1");
+        lab.git(&repo, &["add", "node_modules"]);
+        lab.scan(&repo);
+        let out = lab.run(&[], &["--format", "text"], &[]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("git_tracked"), "{text}");
+        assert!(text.contains(&repo.display().to_string()), "{text}");
+        assert!(text.contains("node_modules/a.js"), "{text}");
+        assert!(!text.contains("TOTAL"), "{text}");
+    }
+
+    #[test]
+    fn schema_lists_the_git_reasons() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"git_tracked"));
+        assert!(reasons.contains(&"git_unknown"));
+        assert!(cleanup["output"].as_str().unwrap().contains("git_tracked"));
+        assert!(v["records"]["Kept"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("git_tracked"));
+    }
+}
+
+// --- cleanup labels: only folders a tool rebuilds are deleted -----------------
+//
+// Realistic projects in a temporary folder, scanned and cleaned by the built
+// binary. The child gets its own HOME (the Trash lives there). Nothing outside
+// the temporary folder is touched.
+
+#[cfg(unix)]
+mod cleanup_labels {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Sandbox {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            Sandbox { _tmp: tmp, root }
+        }
+        fn path(&self, rel: &str) -> PathBuf {
+            self.root.join("work").join(rel)
+        }
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn file(&self, rel: &str, body: &str) -> &Sandbox {
+            let p = self.path(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+            self
+        }
+        fn big(&self, rel: &str) -> &Sandbox {
+            self.file(rel, &"x".repeat(4096))
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan(&self) {
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(self.root.join("work"))
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        fn run(&self, mode: &[&str], extra: &[&str]) -> std::process::Output {
+            Command::new(disky_bin())
+                .env("HOME", self.home())
+                .args(["cleanup", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra)
+                .output()
+                .unwrap()
+        }
+        fn json(&self, mode: &[&str], extra: &[&str]) -> Value {
+            let mut args = vec!["--format", "json"];
+            args.extend_from_slice(extra);
+            let out = self.run(mode, &args);
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+        fn text(&self, mode: &[&str], extra: &[&str]) -> String {
+            let mut args = vec!["--format", "text"];
+            args.extend_from_slice(extra);
+            let out = self.run(mode, &args);
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        }
+        fn exists(&self, rel: &str) -> bool {
+            self.path(rel).exists()
+        }
+    }
+
+    // -- project builders: what a real checkout looks like --
+
+    fn npm_project(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/package.json"), "{\"name\":\"app\"}")
+            .file(
+                &format!("{rel}/package-lock.json"),
+                "{\"lockfileVersion\":3}",
+            )
+            .file(&format!("{rel}/node_modules/.package-lock.json"), "{}")
+            .big(&format!("{rel}/node_modules/left-pad/index.js"));
+    }
+
+    fn cargo_project(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/Cargo.toml"), "[package]\nname = \"c\"\n")
+            .file(&format!("{rel}/src/main.rs"), "fn main() {}")
+            .file(
+                &format!("{rel}/target/CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )
+            .big(&format!("{rel}/target/debug/c"));
+    }
+
+    fn python_package(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/m.py"), "x = 1")
+            .file(&format!("{rel}/__pycache__/m.cpython-311.pyc"), "bytecode");
+    }
+
+    fn next_app(sb: &Sandbox, rel: &str) {
+        sb.file(&format!("{rel}/package.json"), "{}")
+            .file(&format!("{rel}/.next/BUILD_ID"), "abc")
+            .big(&format!("{rel}/.next/server/page.js"));
+    }
+
+    /// Folders that match a name and must NEVER go: path (relative to the
+    /// scan root) and the reason they are kept.
+    fn traps(sb: &Sandbox) -> Vec<(&'static str, &'static str)> {
+        // node_modules: no lockfile; a lock of another manager; patched; nested.
+        sb.file("nolock/package.json", "{}")
+            .file("nolock/node_modules/.package-lock.json", "{}")
+            .big("nolock/node_modules/a/index.js");
+        sb.file("wrongmgr/package.json", "{}")
+            .file("wrongmgr/package-lock.json", "{}")
+            .file("wrongmgr/node_modules/.modules.yaml", "x")
+            .big("wrongmgr/node_modules/a/index.js");
+        npm_project(sb, "patched");
+        sb.file("patched/patches/dep+1.0.0.patch", "--- a\n+++ b\n");
+        sb.file("outer/package.json", "{}")
+            .big("outer/node_modules/pkg/index.js")
+            .file("outer/node_modules/pkg/package.json", "{}")
+            .file("outer/node_modules/pkg/package-lock.json", "{}")
+            .file(
+                "outer/node_modules/pkg/node_modules/.package-lock.json",
+                "{}",
+            )
+            .big("outer/node_modules/pkg/node_modules/dep/index.js");
+        // A secret next to a perfectly good npm install.
+        npm_project(sb, "secret");
+        sb.file("secret/node_modules/.env", "TOKEN=abc");
+        // Generic names, no evidence.
+        sb.file("web/package.json", "{}")
+            .big("web/build/index.html")
+            .big("web/dist/bundle.js");
+        sb.big("release/dist/app-1.0.tar.gz");
+        sb.file("release/pyproject.toml", "[project]\nname = \"app\"\n");
+        // A gradle build that also holds a hand-made database.
+        sb.file("g/build.gradle", "plugins {}")
+            .big("g/build/classes/Main.class")
+            .big("g/build/exports/prod.sqlite");
+        // target folders that are not a cargo project's own.
+        sb.file("shared/target/.rustc_info.json", "{}")
+            .big("shared/target/debug/x");
+        sb.file("crate/Cargo.toml", "[package]\n")
+            .big("crate/src/target/mod.rs");
+        // Gradle's user home.
+        sb.file("userhome/.gradle/gradle.properties", "pw=secret")
+            .big("userhome/.gradle/caches/x.bin");
+        // A venv with a package nobody listed.
+        sb.file("py/pyproject.toml", "[project]\nname = \"py\"\n")
+            .file(
+                "py/uv.lock",
+                "version = 1\n[[package]]\nname = \"requests\"\n",
+            )
+            .file("py/.venv/pyvenv.cfg", "home = /usr/bin\n")
+            .big("py/.venv/lib/python3.12/site-packages/numpy/__init__.py");
+        fs::create_dir_all(sb.path("py/.venv/lib/python3.12/site-packages/requests-2.0.dist-info"))
+            .unwrap();
+        fs::create_dir_all(sb.path("py/.venv/lib/python3.12/site-packages/numpy-1.0.dist-info"))
+            .unwrap();
+        // Bytecode whose source is gone.
+        sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
+        vec![
+            ("nolock/node_modules", "unknown_origin"),
+            ("wrongmgr/node_modules", "unknown_origin"),
+            ("patched/node_modules", "unknown_origin"),
+            ("outer/node_modules", "unknown_origin"),
+            ("outer/node_modules/pkg/node_modules", "unknown_origin"),
+            ("secret/node_modules", "not_rebuildable"),
+            ("web/build", "unknown_origin"),
+            ("web/dist", "unknown_origin"),
+            ("release/dist", "unknown_origin"),
+            ("g/build", "not_rebuildable"),
+            ("shared/target", "unknown_origin"),
+            ("crate/src/target", "unknown_origin"),
+            ("userhome/.gradle", "not_rebuildable"),
+            ("py/.venv", "unknown_origin"),
+            ("lost/__pycache__", "not_rebuildable"),
+        ]
+    }
+
+    fn good(sb: &Sandbox) -> Vec<&'static str> {
+        npm_project(sb, "app");
+        cargo_project(sb, "rust");
+        python_package(sb, "py_ok/pkg");
+        next_app(sb, "site");
+        vec![
+            "app/node_modules",
+            "rust/target",
+            "py_ok/pkg/__pycache__",
+            "site/.next",
+        ]
+    }
+
+    fn paths_of(list: &Value, root: &Path) -> Vec<String> {
+        let mut out: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["path"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(&format!("{}/work/", root.display()))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn dry_run_labels_every_candidate_names_command_and_evidence_and_counts_only_rebuilt() {
+        let sb = Sandbox::new();
+        let good = good(&sb);
+        let traps = traps(&sb);
+        sb.scan();
+        let v = sb.json(&[], &[]);
+
+        let mut want: Vec<String> = good.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(paths_of(&v["records"], &sb.root), want, "{v}");
+
+        let by_path: std::collections::HashMap<String, &Value> = v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let p = r["path"].as_str().unwrap();
+                (p.rsplit_once("/work/").unwrap().1.to_string(), r)
+            })
+            .collect();
+        for (path, command, evidence) in [
+            ("app/node_modules", "npm ci", "package-lock.json"),
+            ("rust/target", "cargo build", "CACHEDIR.TAG"),
+            ("py_ok/pkg/__pycache__", "python -m compileall .", ".pyc"),
+            ("site/.next", "next build", "BUILD_ID"),
+        ] {
+            let r = by_path[path];
+            assert_eq!(r["label"], "rebuilt", "{path}");
+            assert_eq!(r["rebuild_command"], command, "{path}");
+            assert!(
+                r["evidence"].as_str().unwrap().contains(evidence),
+                "{path}: {r}"
+            );
+            // Existing fields stay.
+            assert!(r["category"].is_string() && r["bytes"].is_u64() && r["files"].is_u64());
+        }
+
+        // Every trap is kept, with its own reason and label, and has a detail.
+        let kept: std::collections::HashMap<String, &Value> = v["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                let p = k["path"].as_str().unwrap();
+                (p.rsplit_once("/work/").unwrap().1.to_string(), k)
+            })
+            .collect();
+        for (path, reason) in &traps {
+            let k = kept
+                .get(*path)
+                .unwrap_or_else(|| panic!("{path} not kept: {v}"));
+            assert_eq!(k["reason"], *reason, "{path}: {k}");
+            let label = if *reason == "unknown_origin" {
+                "unknown"
+            } else {
+                "gone_for_ever"
+            };
+            assert_eq!(k["label"], label, "{path}");
+            assert!(k["detail"].as_str().unwrap().len() > 20, "{path}");
+        }
+        // Kept paths are not in the totals.
+        let bytes: u64 = v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(v["total_bytes"], bytes);
+        let paths: u64 = v["summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["paths"].as_u64().unwrap())
+            .sum();
+        assert_eq!(paths, good.len() as u64);
+    }
+
+    #[test]
+    fn every_trap_survives_every_mode_and_only_rebuilt_folders_go() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            let good = good(&sb);
+            let traps = traps(&sb);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+
+            for (path, _) in &traps {
+                assert!(sb.exists(path), "{label}: {path} must still exist");
+            }
+            let applied = !mode.is_empty();
+            for path in &good {
+                assert_eq!(!sb.exists(path), applied, "{label}: {path}");
+            }
+            if applied {
+                assert_eq!(
+                    v["removed"].as_array().unwrap().len(),
+                    good.len(),
+                    "{label}: {v}"
+                );
+                if mode.contains(&"--reversible") {
+                    let trash = sb.home().join(".Trash");
+                    let moved = fs::read_dir(&trash).unwrap().count();
+                    assert_eq!(moved, good.len(), "{label}");
+                } else {
+                    assert!(!sb.home().join(".Trash").exists(), "{label}");
+                }
+            } else {
+                assert!(v["removed"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_flag_does_not_turn_a_folder_without_evidence_into_a_candidate() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.file("web/package.json", "{}")
+                .big("web/dist/bundle.js")
+                .big("web/build/index.html");
+            sb.scan();
+            let v = sb.json(mode, &["--target", "dist,build"]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(sb.exists("web/dist/bundle.js") && sb.exists("web/build/index.html"));
+        }
+    }
+
+    #[test]
+    fn evidence_that_is_gone_now_beats_a_snapshot_that_still_remembers_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            npm_project(&sb, "app");
+            cargo_project(&sb, "rust");
+            sb.scan();
+            // After the scan: the lockfile and Cargo's marker are deleted.
+            fs::remove_file(sb.path("app/package-lock.json")).unwrap();
+            fs::remove_file(sb.path("rust/target/CACHEDIR.TAG")).unwrap();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["total_bytes"], 0);
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(sb.exists("app/node_modules/left-pad/index.js"), "{label}");
+            assert!(sb.exists("rust/target/debug/c"), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_hand_made_file_added_after_the_scan_is_found_before_the_delete() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            npm_project(&sb, "app");
+            npm_project(&sb, "other");
+            sb.scan();
+            sb.file("app/node_modules/.env", "TOKEN=abc");
+            let v = sb.json(mode, &[]);
+            // The snapshot knew nothing of the file, so the listing offered
+            // both; the check right before the delete kept the first.
+            assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(sb.exists("app/node_modules/.env"), "{label}");
+            assert!(!sb.exists("other/node_modules"), "{label}");
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "not_rebuildable");
+            assert_eq!(kept[0]["label"], "gone_for_ever");
+            assert!(kept[0]["detail"].as_str().unwrap().contains(".env"));
+            // It does not count as a candidate any more.
+            assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_hand_made_file_in_the_snapshot_is_reported_in_the_dry_run_too() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("app/node_modules/pkg/data.sqlite", "x");
+        sb.scan();
+        let v = sb.json(&[], &[]);
+        assert!(v["records"].as_array().unwrap().is_empty(), "{v}");
+        assert_eq!(v["kept"][0]["reason"], "not_rebuildable");
+        assert!(v["kept"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pkg/data.sqlite"));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_lockfile_is_not_evidence() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        fs::remove_file(sb.path("app/package-lock.json")).unwrap();
+        sb.file("elsewhere/lock.json", "{}");
+        symlink(
+            sb.path("elsewhere/lock.json"),
+            sb.path("app/package-lock.json"),
+        )
+        .unwrap();
+        sb.scan();
+        for (label, mode) in MODES {
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+        }
+        assert!(sb.exists("app/node_modules/left-pad/index.js"));
+    }
+
+    #[test]
+    fn unknown_folders_do_not_use_up_the_limit() {
+        let sb = Sandbox::new();
+        sb.file("nolock/package.json", "{}")
+            .big("nolock/node_modules/a/very/big/index.js");
+        fs::write(
+            sb.path("nolock/node_modules/a/very/big/more.js"),
+            vec![0u8; 100_000],
+        )
+        .unwrap();
+        npm_project(&sb, "app");
+        sb.scan();
+        let v = sb.json(&[], &["--limit", "1"]);
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert!(v["records"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("app/node_modules"));
+        assert_eq!(v["kept"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn human_output_shows_the_label_the_command_and_why_a_folder_is_kept() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("web/package.json", "{}").big("web/dist/bundle.js");
+        sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
+        sb.scan();
+        let out = sb.text(&[], &[]);
+        assert!(out.contains("rebuilt: `npm ci` puts it back"), "{out}");
+        assert!(out.contains("package-lock.json"), "{out}");
+        assert!(out.contains("unknown_origin"), "{out}");
+        assert!(out.contains("label:     unknown"), "{out}");
+        assert!(out.contains("Looked for"), "{out}");
+        assert!(out.contains("not_rebuildable"), "{out}");
+        assert!(out.contains("label:     gone_for_ever"), "{out}");
+        assert!(out.contains("gone.cpython-311.pyc"), "{out}");
+    }
+
+    #[test]
+    fn ndjson_records_carry_the_label_and_kept_lines_carry_theirs() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "app");
+        sb.file("web/package.json", "{}").big("web/dist/bundle.js");
+        sb.scan();
+        let out = sb.run(&[], &["--format", "ndjson"]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["label"], "rebuilt");
+        assert_eq!(lines[0]["rebuild_command"], "npm ci");
+        assert_eq!(lines[1]["reason"], "unknown_origin");
+        assert_eq!(lines[1]["label"], "unknown");
+    }
+
+    #[test]
+    fn schema_documents_the_labels_the_new_reasons_and_the_rules() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"unknown_origin") && reasons.contains(&"not_rebuildable"));
+        let labels: Vec<&str> = cleanup["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["rebuilt", "unknown", "gone_for_ever"]);
+        let rules = cleanup["rebuild_rules"].as_array().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["id"] == "node_modules-npm" && r["command"] == "npm ci"));
+        let hit = &v["records"]["CleanupHit"];
+        for field in ["label", "rebuild_command", "evidence"] {
+            assert!(hit[field].is_string(), "CleanupHit.{field}");
+        }
+        assert!(v["records"]["Kept"]["label"].is_string());
+        assert!(cleanup["output"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_origin"));
+    }
+
+    // -- build / dist inside a git repository --
+
+    impl Sandbox {
+        /// Runs git in `work/<rel>` with a HOME and config of its own.
+        fn git(&self, rel: &str, args: &[&str]) {
+            fs::write(
+                self.home().join(".gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(self.path(rel))
+                .env("HOME", self.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// A gradle project: sources, and an output folder only gradle writes into.
+    fn gradle_project(sb: &Sandbox, rel: &str, output: &str) {
+        sb.file(&format!("{rel}/build.gradle"), "plugins {}")
+            .file(&format!("{rel}/src/Main.java"), "class Main {}")
+            .big(&format!("{rel}/{output}/classes/Main.class"));
+    }
+
+    #[test]
+    fn untracked_build_that_git_does_not_ignore_is_kept_as_unknown_in_every_mode() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            // A TypeScript dist with its own evidence too.
+            sb.file("repo/package.json", "{}")
+                .file("repo/tsconfig.json", "{}")
+                .file("repo/dist/tsconfig.tsbuildinfo", "{}")
+                .big("repo/dist/index.js");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 2, "{label}: {v}");
+            for k in kept {
+                assert_eq!(k["reason"], "unknown_origin", "{label}: {k}");
+                assert_eq!(k["label"], "unknown", "{label}: {k}");
+                assert!(
+                    k["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("neither tracks nor ignores"),
+                    "{label}: {k}"
+                );
+            }
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+            assert!(sb.exists("repo/dist/index.js"), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_same_build_outside_a_repository_or_ignored_by_git_is_rebuilt() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "plain", "build");
+            gradle_project(&sb, "repo", "build");
+            sb.file("repo/.gitignore", "build/\n");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["records"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            for r in v["records"].as_array().unwrap() {
+                assert_eq!(r["label"], "rebuilt", "{label}");
+                assert_eq!(r["rebuild_command"], "gradle build", "{label}");
+            }
+            assert_eq!(!sb.exists("plain/build"), !mode.is_empty(), "{label}");
+            assert_eq!(!sb.exists("repo/build"), !mode.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn git_ignoring_a_folder_is_not_evidence_that_a_tool_rebuilds_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.file("repo/.gitignore", "dist/\nbuild/\n")
+                .file("repo/package.json", "{}")
+                .big("repo/dist/bundle.js")
+                .big("repo/build/notes.txt");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"].as_array().unwrap().len(), 2, "{label}: {v}");
+            assert!(sb.exists("repo/dist/bundle.js") && sb.exists("repo/build/notes.txt"));
+        }
+    }
+
+    #[test]
+    fn a_folder_renamed_by_mv_so_it_is_untracked_is_kept_even_with_build_evidence() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "Build");
+            sb.git("repo", &["init", "-q"]);
+            sb.git("repo", &["add", "."]);
+            sb.git("repo", &["commit", "-q", "-m", "work"]);
+            // The user renames it by hand; git has not heard of the new name.
+            fs::rename(sb.path("repo/Build"), sb.path("repo/build")).unwrap();
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            let reasons: Vec<&str> = v["kept"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["reason"].as_str().unwrap())
+                .collect();
+            // Case-sensitive disk: untracked and unignored (unknown_origin).
+            // Case-insensitive disk (macOS default): still the tracked folder.
+            assert!(
+                reasons == ["unknown_origin"] || reasons == ["git_tracked"],
+                "{label}: {v}"
+            );
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+        }
+    }
+
+    #[test]
+    fn work_that_git_can_see_appears_after_the_scan_and_the_delete_is_refused() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            sb.file("repo/.gitignore", "build/\n");
+            sb.git("repo", &["init", "-q"]);
+            sb.scan();
+            // Listed as rebuilt while ignored; then the ignore line goes.
+            fs::write(sb.path("repo/.gitignore"), "").unwrap();
+            let v = sb.json(mode, &[]);
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"][0]["reason"], "unknown_origin", "{label}: {v}");
+            assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
+        }
+    }
+
+    #[test]
+    fn untracked_node_modules_with_its_lockfile_is_still_cleaned_inside_a_repository() {
+        let sb = Sandbox::new();
+        npm_project(&sb, "repo");
+        sb.git("repo", &["init", "-q"]);
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{v}");
+        assert!(!sb.exists("repo/node_modules"));
+    }
+
+    #[test]
+    fn a_hostile_repository_config_runs_nothing_when_cleanup_looks_at_build() {
+        use std::os::unix::fs::PermissionsExt;
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            gradle_project(&sb, "repo", "build");
+            sb.git("repo", &["init", "-q"]);
+            let markers = sb.root.join("markers");
+            fs::create_dir_all(&markers).unwrap();
+            let evil = sb.root.join("evil.sh");
+            fs::write(
+                &evil,
+                format!("#!/bin/sh\ntouch {}/ran\ncat\n", markers.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = sb.path("repo/.git/config");
+            let mut text = fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[core]\n\tfsmonitor = {0}\n\tpager = {0}\n[filter \"x\"]\n\tclean = {0}\n",
+                evil.display()
+            ));
+            fs::write(&config, text).unwrap();
+            fs::write(sb.path("repo/.gitattributes"), "* filter=x\n").unwrap();
+            sb.scan();
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["kept"][0]["reason"], "unknown_origin", "{label}: {v}");
+            assert!(
+                fs::read_dir(&markers).unwrap().next().is_none(),
+                "{label}: the repository's config ran a program"
+            );
+        }
+    }
+
+    #[test]
+    fn listing_many_candidates_stays_fast() {
+        // 300 real projects with an npm install, 100 without evidence.
+        let sb = Sandbox::new();
+        for n in 0..300 {
+            npm_project(&sb, &format!("good/p{n}"));
+        }
+        for n in 0..100 {
+            sb.file(&format!("bare/p{n}/package.json"), "{}")
+                .big(&format!("bare/p{n}/node_modules/a/index.js"));
+        }
+        sb.scan();
+        let start = std::time::Instant::now();
+        let v = sb.json(&[], &["--limit", "1000"]);
+        let took = start.elapsed();
+        eprintln!("cleanup_labels: listing 400 candidates took {took:?}");
+        assert_eq!(v["records"].as_array().unwrap().len(), 300);
+        assert_eq!(v["kept"].as_array().unwrap().len(), 100);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+}

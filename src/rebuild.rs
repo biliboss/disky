@@ -38,6 +38,31 @@
 //! The dry run can therefore say `rebuilt` for a folder where a `.env` was
 //! added after the scan; `--apply` keeps it.
 //!
+//! # Inside a git repository: untracked and not ignored
+//!
+//! Evidence on disk says a tool *can* rebuild a folder; it does not say the
+//! folder is only that. `build` and `dist` are the names projects also use for
+//! sources, docs and release files, and a plain `mv Build build` on a
+//! case-sensitive disk turns a tracked folder into an untracked one that holds
+//! the same work. So, for the names in `generic_names` of the rules file
+//! (`build`, `dist`), cleanup also asks git whether the folder holds files git
+//! neither tracks nor ignores (`git ls-files --others --exclude-standard`,
+//! through the hardened command of [`crate::git_check`]: nothing from the
+//! repository's config runs). Any such file keeps the folder as `unknown`
+//! (`unknown_origin`), in the listing and again right before each delete. A
+//! folder with no repository above it is not asked. Git that cannot answer
+//! keeps the folder too (`git_unknown`).
+//!
+//! The reverse is not evidence: a folder git *ignores* is only "somebody does
+//! not want it in the repository", which is as true of a scratch folder as of
+//! a build output. A folder is never `rebuilt` because git ignores it.
+//!
+//! Other names (`node_modules`, `target`, `.venv`, `__pycache__`, `.next`,
+//! `.pytest_cache`, `.gradle`) are not asked: their rules need a file only the
+//! tool writes (a manager's marker inside, Cargo's `CACHEDIR.TAG`), so a folder
+//! somebody made by hand does not pass, and an untracked `node_modules` is the
+//! normal state of a project without a `.gitignore`.
+//!
 //! # The reasoning, per category
 //!
 //! Evidence is always "a project file says what to rebuild with, and the
@@ -180,6 +205,11 @@ pub enum UserData<'a> {
 pub struct RuleSet {
     pub version: u32,
     pub skip_inside: Vec<String>,
+    /// Names so common that a folder with one is as likely to hold somebody's
+    /// uncommitted work as a build output (see the module docs, "Inside a git
+    /// repository").
+    #[serde(default)]
+    pub generic_names: Vec<String>,
     pub user_data: UserDataRules,
     #[serde(default)]
     pub gone_for_ever: Vec<Holds>,
@@ -450,6 +480,52 @@ impl UserDataIndex {
 // ---------------------------------------------------------------------------
 // Judging one candidate
 // ---------------------------------------------------------------------------
+
+/// The labels, as `disky schema` prints them.
+pub fn labels_json() -> serde_json::Value {
+    serde_json::json!([
+        {"label": "rebuilt", "deleted": true, "meaning": "evidence on disk that a tool rebuilds the folder; the record names the command (`rebuild_command`) and what was found (`evidence`). The only label cleanup deletes or moves."},
+        {"label": "unknown", "deleted": false, "meaning": "no evidence, or doubt (unreadable, odd layout, files git neither tracks nor ignores in build/dist, rules not loaded). Kept as `unknown_origin`; the detail says what was looked for."},
+        {"label": "gone_for_ever", "deleted": false, "meaning": "evidence the folder holds something no tool rebuilds (hand-made .env, database, key or certificate inside, bytecode whose source is gone, Gradle's user home). Kept as `not_rebuildable`."}
+    ])
+}
+
+/// The rules of the embedded data file: which tool, which names, the command
+/// shown to people, and what must be found. Empty when the rules do not load.
+pub fn rules_json() -> serde_json::Value {
+    let Ok(rules) = rules() else {
+        return serde_json::json!([]);
+    };
+    rules
+        .rebuilt
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "tool": r.tool,
+                "names": r.names,
+                "command": r.command,
+                "beside_all": r.beside_all,
+                "beside_one_of": r.beside_one_of,
+                "beside_none_of": r.beside_none_of,
+                "inside_all": r.inside_all,
+                "inside_one_of": r.inside_one_of,
+                "inside_none_of": r.inside_none_of,
+                "check": r.check.map(|c| format!("{c:?}")),
+            })
+        })
+        .collect()
+}
+
+/// Whether the folder has a name (`build`, `dist`) for which "git neither
+/// tracks nor ignores files in it" must keep it: see the module docs.
+pub fn is_generic_name(checked: &Path) -> bool {
+    match (rules(), checked.file_name().and_then(|n| n.to_str())) {
+        (Ok(rules), Some(name)) => rules.generic_names.iter().any(|g| g == name),
+        // No rules, or a name that is not text: judge() keeps it anyway.
+        _ => true,
+    }
+}
 
 /// Label one candidate. `listed` is the path as the snapshot has it (what
 /// reports name); `checked` is where the folder really is (the path the link
