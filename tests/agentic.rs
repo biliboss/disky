@@ -1981,3 +1981,526 @@ mod cleanup_links {
             .contains("not_inspected"));
     }
 }
+
+// --- cleanup and git ---------------------------------------------------------
+//
+// Every repository below lives in a new temporary folder and every git command
+// runs with its own HOME and config, so nothing depends on (or touches) the git
+// setup of the machine.
+
+#[cfg(unix)]
+mod cleanup_git {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Lab {
+        _tmp: tempfile::TempDir,
+        /// Canonical, so expectations match on macOS where /var is a link.
+        root: PathBuf,
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            fs::write(
+                root.join("home/.gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[protocol \"file\"]\n\tallow = always\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            Lab { _tmp: tmp, root }
+        }
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn git(&self, cwd: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", self.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {}: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        /// A repository with one commit.
+        fn repo(&self, rel: &str) -> PathBuf {
+            let dir = self.root.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            self.git(&dir, &["init", "-q"]);
+            fs::write(dir.join("README"), "hi").unwrap();
+            self.git(&dir, &["add", "README"]);
+            self.git(&dir, &["commit", "-q", "-m", "first"]);
+            dir
+        }
+        fn file(&self, path: &Path, text: &str) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan(&self, what: &Path) {
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(what)
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        /// `disky cleanup --target node_modules` with the lab's HOME.
+        fn run(
+            &self,
+            mode: &[&str],
+            extra: &[&str],
+            envs: &[(&str, &std::ffi::OsStr)],
+        ) -> std::process::Output {
+            let mut command = Command::new(disky_bin());
+            command
+                .env("HOME", self.home())
+                .args(["cleanup", "--target", "node_modules", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra);
+            for (k, v) in envs {
+                command.env(k, v);
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "cleanup {mode:?}: {out:?}");
+            out
+        }
+        fn cleanup(&self, mode: &[&str]) -> Value {
+            let out = self.run(mode, &["--format", "json"], &[]);
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+    }
+
+    fn only_kept(v: &Value, label: &str, reason: &str) -> Value {
+        assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert_eq!(v["total_bytes"], 0, "{label}: {v}");
+        let kept = v["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{label}: {v}");
+        assert_eq!(kept[0]["reason"], reason, "{label}: {v}");
+        kept[0].clone()
+    }
+
+    fn assert_cleaned_or_listed(v: &Value, label: &str, apply: bool, folder: &Path) {
+        assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+        if apply {
+            assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(!folder.exists(), "{label}: should be gone");
+        } else {
+            assert!(folder.exists(), "{label}: a dry run deletes nothing");
+        }
+    }
+
+    #[test]
+    fn tracked_files_keep_the_folder_in_every_mode_until_they_are_untracked() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.file(&nm.join("b.js"), "2");
+            lab.git(&repo, &["add", "proj"]);
+            lab.git(&repo, &["commit", "-q", "-m", "vendored"]);
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            let kept = only_kept(&v, label, "git_tracked");
+            assert_eq!(kept["path"], nm.display().to_string().as_str(), "{label}");
+            let detail = kept["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("2 files are tracked by git"),
+                "{label}: {detail}"
+            );
+            assert!(
+                detail.contains(&repo.display().to_string()),
+                "{label}: {detail}"
+            );
+            assert!(detail.contains("proj/node_modules/"), "{label}: {detail}");
+            assert!(
+                nm.join("a.js").exists() && nm.join("b.js").exists(),
+                "{label}"
+            );
+
+            lab.git(&repo, &["rm", "-q", "--cached", "-r", "proj"]);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn staged_but_never_committed_files_keep_the_folder() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("new.js"), "1");
+            lab.git(&repo, &["add", "node_modules/new.js"]);
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("new.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn an_ignored_folder_in_a_repository_is_still_cleaned() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            lab.file(&repo.join(".gitignore"), "node_modules/\n");
+            lab.git(&repo, &["add", ".gitignore"]);
+            lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("pkg/index.js"), "x");
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn a_folder_outside_any_repository_is_cleaned_without_git() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let nm = lab.root.join("plain/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&lab.root.join("plain"));
+            // No git on PATH at all: nothing above the folder, so nothing to ask.
+            let empty = lab.root.join("empty-path");
+            fs::create_dir_all(&empty).unwrap();
+            let out = lab.run(mode, &["--format", "json"], &[("PATH", empty.as_os_str())]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &nm);
+        }
+    }
+
+    #[test]
+    fn a_repository_inside_the_folder_keeps_it_in_every_shape() {
+        for (label, mode) in MODES {
+            // A clone, a `.git` file (worktree/submodule checkout), a bare repository.
+            for shape in ["clone", "gitfile", "bare"] {
+                let lab = Lab::new();
+                let nm = lab.root.join("proj/node_modules");
+                match shape {
+                    "clone" => {
+                        lab.repo("proj/node_modules/pkg");
+                    }
+                    "gitfile" => lab.file(
+                        &nm.join("pkg/.git"),
+                        "gitdir: /elsewhere/.git/modules/pkg\n",
+                    ),
+                    _ => {
+                        let bare = nm.join("mirror.git");
+                        fs::create_dir_all(&bare).unwrap();
+                        lab.git(&bare, &["init", "-q", "--bare"]);
+                    }
+                }
+                lab.file(&nm.join("other.js"), "1");
+                lab.scan(&lab.root.join("proj"));
+                let v = lab.cleanup(mode);
+                let kept = only_kept(&v, &format!("{label}/{shape}"), "git_tracked");
+                let detail = kept["detail"].as_str().unwrap();
+                assert!(detail.contains("git repository at"), "{shape}: {detail}");
+                assert!(detail.contains("nowhere else"), "{shape}: {detail}");
+                assert!(nm.join("other.js").exists(), "{label}/{shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn git_missing_while_a_repository_exists_above_keeps_the_folder_as_unknown() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&repo);
+            let empty = lab.root.join("empty-path");
+            fs::create_dir_all(&empty).unwrap();
+            let out = lab.run(mode, &["--format", "json"], &[("PATH", empty.as_os_str())]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let kept = only_kept(&v, label, "git_unknown");
+            assert!(
+                kept["detail"].as_str().unwrap().contains("not installed"),
+                "{label}: {kept}"
+            );
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_broken_repository_keeps_the_folder_as_unknown() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            // A `.git` that is not a repository, and none above it.
+            fs::create_dir_all(lab.root.join("proj/.git")).unwrap();
+            let nm = lab.root.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.scan(&lab.root.join("proj"));
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_unknown");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_submodule_is_its_own_repository() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let origin = lab.repo("origin");
+            lab.file(&origin.join("node_modules/in.js"), "1");
+            lab.git(&origin, &["add", "node_modules"]);
+            lab.git(&origin, &["commit", "-q", "-m", "vendored"]);
+            let outer = lab.repo("outer");
+            lab.git(
+                &outer,
+                &[
+                    "submodule",
+                    "add",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    "libs/sub",
+                ],
+            );
+            lab.git(&outer, &["commit", "-q", "-m", "sub"]);
+            // Untracked in the submodule, next to the tracked one.
+            lab.file(&outer.join("libs/sub/other/node_modules/x.js"), "1");
+            lab.scan(&outer);
+
+            let v = lab.cleanup(mode);
+            let records = v["records"].as_array().unwrap();
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "git_tracked", "{label}");
+            assert!(
+                kept[0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&outer.join("libs/sub").display().to_string()),
+                "the submodule is the repository that counts: {}",
+                kept[0]
+            );
+            assert_eq!(records.len(), 1, "{label}: {v}");
+            assert_eq!(
+                records[0]["path"],
+                outer
+                    .join("libs/sub/other/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert!(
+                outer.join("libs/sub/node_modules/in.js").exists(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_is_checked_against_its_own_index() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let main = lab.repo("main");
+            lab.file(&main.join("node_modules/a.js"), "1");
+            lab.git(&main, &["add", "node_modules"]);
+            lab.git(&main, &["commit", "-q", "-m", "vendored"]);
+            let wt = lab.root.join("wt");
+            lab.git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+            // In the worktree the folder is untracked (removed from its index)
+            // but present; in the main checkout it stays tracked.
+            lab.git(&wt, &["rm", "-q", "-r", "--cached", "node_modules"]);
+            lab.file(&wt.join("node_modules/a.js"), "1");
+            lab.scan(&wt);
+            let v = lab.cleanup(mode);
+            assert_cleaned_or_listed(&v, label, !mode.is_empty(), &wt.join("node_modules"));
+            assert!(main.join("node_modules/a.js").exists());
+        }
+    }
+
+    #[test]
+    fn a_candidate_reached_through_a_link_is_checked_at_its_real_repository() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("proj/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "proj"]);
+            fs::create_dir_all(lab.root.join("plain")).unwrap();
+            symlink(repo.join("proj"), lab.root.join("plain/proj")).unwrap();
+            // Scanned through the link, as in `disky scan ~/plain/proj`.
+            lab.scan(&lab.root.join("plain/proj"));
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_tracked_candidate_does_not_use_up_the_limit() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        lab.file(&repo.join("big/node_modules/t.js"), &"x".repeat(65536));
+        lab.git(&repo, &["add", "big"]);
+        let free = repo.join("small/node_modules");
+        lab.file(&free.join("u.js"), "1");
+        lab.scan(&repo);
+        let out = lab.run(&[], &["--format", "json", "--limit", "1"], &[]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["records"][0]["path"], free.display().to_string().as_str());
+        assert_eq!(v["kept"][0]["reason"], "git_tracked", "{v}");
+    }
+
+    /// A clone whose own config and attributes name programs, as a hostile
+    /// repository would. Each drops a marker when git runs it.
+    #[test]
+    fn a_hostile_repository_config_cannot_run_anything_through_cleanup() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("hostile");
+            let nm = repo.join("node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "node_modules"]);
+            lab.git(&repo, &["commit", "-q", "-m", "vendored"]);
+            let markers = lab.root.join("markers");
+            fs::create_dir_all(&markers).unwrap();
+            let script = |name: &str| {
+                let path = lab.root.join(format!("evil-{name}.sh"));
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\ntouch {}/{name}\ncat\n", markers.display()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let hooks = lab.root.join("evil-hooks");
+            fs::create_dir_all(&hooks).unwrap();
+            for hook in ["post-index-change", "reference-transaction"] {
+                let path = hooks.join(hook);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\ntouch {}/hook-{hook}\n", markers.display()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let m = markers.display();
+            fs::write(
+                repo.join(".git/config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = {}\n\thooksPath = {}\n\tpager = touch {m}/pager\n\tsshCommand = touch {m}/ssh\n[filter \"x\"]\n\tclean = {}\n\tsmudge = {}\n[diff]\n\texternal = touch {m}/diff\n",
+                    script("fsmonitor").display(),
+                    hooks.display(),
+                    script("clean").display(),
+                    script("smudge").display(),
+                ),
+            )
+            .unwrap();
+            fs::write(repo.join(".gitattributes"), "* filter=x\n").unwrap();
+            fs::write(nm.join("a.js"), "changed so the entry is stat-dirty").unwrap();
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            let ran: Vec<_> = fs::read_dir(&markers)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                ran.is_empty(),
+                "{label}: the repository's config ran {ran:?}"
+            );
+        }
+    }
+
+    /// `GIT_DIR` and friends in the environment must not send the question to
+    /// another repository (or to none).
+    #[test]
+    fn git_variables_in_the_environment_do_not_change_the_answer() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        let tracked = repo.join("tracked/node_modules");
+        let free = repo.join("free/node_modules");
+        lab.file(&tracked.join("a.js"), "1");
+        lab.file(&free.join("b.js"), "1");
+        lab.git(&repo, &["add", "tracked"]);
+        lab.scan(&repo);
+        let nowhere = lab.root.join("nowhere");
+        let envs: Vec<(&str, &std::ffi::OsStr)> = vec![
+            ("GIT_DIR", nowhere.as_os_str()),
+            ("GIT_WORK_TREE", nowhere.as_os_str()),
+            ("GIT_INDEX_FILE", nowhere.as_os_str()),
+            ("GIT_CEILING_DIRECTORIES", repo.as_os_str()),
+            ("GIT_CONFIG_COUNT", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_KEY_0", std::ffi::OsStr::new("core.fsmonitor")),
+            ("GIT_CONFIG_VALUE_0", std::ffi::OsStr::new("true")),
+        ];
+        let out = lab.run(&[], &["--format", "json"], &envs);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["records"][0]["path"], free.display().to_string().as_str());
+        assert_eq!(v["kept"][0]["reason"], "git_tracked", "{v}");
+    }
+
+    #[test]
+    fn human_output_names_the_repository_and_an_example() {
+        let lab = Lab::new();
+        let repo = lab.repo("repo");
+        lab.file(&repo.join("node_modules/a.js"), "1");
+        lab.git(&repo, &["add", "node_modules"]);
+        lab.scan(&repo);
+        let out = lab.run(&[], &["--format", "text"], &[]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("git_tracked"), "{text}");
+        assert!(text.contains(&repo.display().to_string()), "{text}");
+        assert!(text.contains("node_modules/a.js"), "{text}");
+        assert!(!text.contains("TOTAL"), "{text}");
+    }
+
+    #[test]
+    fn schema_lists_the_git_reasons() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        let reasons: Vec<&str> = cleanup["kept_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&"git_tracked"));
+        assert!(reasons.contains(&"git_unknown"));
+        assert!(cleanup["output"].as_str().unwrap().contains("git_tracked"));
+        assert!(v["records"]["Kept"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("git_tracked"));
+    }
+}
