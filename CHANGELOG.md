@@ -130,6 +130,31 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ## [Unreleased]
 
 ### Fixed
+- `disky cleanup` no longer deletes or moves a folder that holds files git
+  tracks. A folder called `build`, `dist`, `vendor` or `target` can be source
+  that is committed, and a copy that skipped such folders by name lost tracked
+  files. Now a candidate is kept as `git_tracked` when at least one file under
+  it is in the index of the repository that contains it and is still on disk.
+  Files that were staged and never committed count; an index entry whose file
+  is already gone from the disk does not (there is nothing left to lose). The
+  detail says how many tracked files, gives one example and names the
+  repository. For a submodule or a linked worktree, its own index is the one
+  that counts. A repository *inside* the candidate (a clone, a `.git` file, a
+  bare repository) also keeps it as `git_tracked`, because its commits and
+  changes may exist nowhere else; the detail names that repository. A folder
+  that git ignores, or that lies outside any repository, is cleaned as before.
+  If git cannot tell (git is not installed while a `.git` exists above, the
+  repository is broken or refused as "dubious ownership", git did not answer
+  in 30 s, the folder is inside a `.git` directory or a bare repository) the
+  folder is kept as `git_unknown`; it is never treated as free. This holds for
+  the dry run and for both `--apply` modes: git is asked when listing (once per
+  repository for all the candidates in it) and again, fresh, right before each
+  delete or move. A candidate that goes through a same-volume link is checked
+  at its real path. The checks run in this order: links, git, then the
+  process table, because git is much cheaper; `--limit` still counts
+  candidates only. Git is run with its own safety options and without the
+  `GIT_*` variables of the environment, so a hostile repository's `.git/config`
+  (for example `core.fsmonitor`) cannot run a program during the check.
 - `disky cleanup` no longer deletes or moves a folder that a running program
   is using. A `node_modules` with a process working inside it, or a cache
   folder (such as uv's `archive-v0`) with a program running from an

@@ -84,6 +84,37 @@ read-only snapshot on a real machine and prints time, processes seen, refused
 counts or the error; it never deletes. Unit tests inject failures through
 `cleanup::list_with` / `cleanup::apply_with`.
 
+**Git tracked** (`src/git_check.rs`, `src/cleanup.rs`): after the link checks
+and before the in-use check (git is far cheaper than the process table), a
+candidate is kept as `git_tracked` when at least one file under it is in the
+index of the repository that CONTAINS it (nearest folder above with a `.git`,
+folder or file; a submodule or linked worktree is its own repository) and is
+still on disk. Staged-but-never-committed counts; an index entry whose file is
+gone from the disk does not. A repository INSIDE the candidate (`.git` folder
+or file anywhere in the tree, or a bare repository) is also `git_tracked`
+(detail names it): blunt on purpose, because telling "everything pushed"
+needs `git status`, which runs clean filters from the repo's own config.
+Measured on one server: 1 of 597 candidate folders had a repo inside (80 held
+tracked files). `git_unknown` when git cannot tell (git missing while a `.git`
+exists above, broken or refused repository, timeout 30 s, path inside a `.git`
+directory or bare repository, unreadable folder): kept, never free. No `.git`
+above and none inside: git is not even run. The detail carries count, one
+example and the repo. Git is run (no crate: `git2` needs a C build, `gix` is
+huge) as `git --no-pager --no-optional-locks --literal-pathspecs -c
+core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.allow=never
+ls-files -z --cached -- <paths>` in the repo folder, stdin null, own process
+group killed on timeout, all `GIT_*` variables removed. **Security: the
+scanned repo is untrusted.** Plain `git ls-files` runs `core.fsmonitor` from
+`.git/config` (verified on git 2.53; `git status` also runs `filter.*.clean`),
+so never add `status`/`diff` here. Tests prove it with a hostile config and
+mutation-check the guard. `cleanup::list` asks git once per repository for a
+batch of up to 64 candidates (`Lookahead`); `cleanup::apply` asks again per
+path right before the delete. Cost on Linux (dev build): 50 candidates in one
+60 000-file repo: dry run 0.19 s, `--apply` +1 s over the in-use cost (about
+20 ms/path); 50 repos: dry run 0.31 s. Tests inject failures through
+`cleanup::list_with_git` / `cleanup::apply_with_git` and
+`GitCheck::with_program`.
+
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
 **79 s → < 1 s on a 1.77 M-row snapshot.** Integration test
