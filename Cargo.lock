@@ -811,6 +811,7 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit 0.22.27",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
