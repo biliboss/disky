@@ -1,7 +1,8 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
-use crate::keep::{self, Checked, Kept};
+use crate::ignore::{ExcludeHit, Exclusions};
+use crate::keep::{self, Below, Checked, Kept};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
@@ -243,7 +244,7 @@ mod tests {
             fs::create_dir_all(root.join("proj/node_modules")).unwrap();
             fs::write(root.join("proj/node_modules/a.js"), b"x").unwrap();
             let hits = [plain_hit(&root.join("proj/node_modules"))];
-            let applied = apply(&hits, ApplyMode::Delete).unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
             assert_eq!(applied.handled.len(), 1);
             assert!(applied.kept.is_empty());
             assert!(!root.join("proj/node_modules").exists());
@@ -273,7 +274,7 @@ mod tests {
             fs::remove_file(root.join("alias")).unwrap();
             symlink(root.join("two"), root.join("alias")).unwrap();
 
-            let applied = apply(&[hit], ApplyMode::Delete).unwrap();
+            let applied = apply(&[hit], ApplyMode::Delete, &Exclusions::default()).unwrap();
             assert!(applied.handled.is_empty());
             assert_eq!(applied.kept.len(), 1);
             assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
@@ -288,10 +289,62 @@ mod tests {
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: changed.
             let hit = plain_hit(&root.join("alias/node_modules"));
-            let applied = apply(&[hit], ApplyMode::Trash).unwrap();
+            let applied = apply(&[hit], ApplyMode::Trash, &Exclusions::default()).unwrap();
             assert!(applied.handled.is_empty());
             assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
             assert!(root.join("one/node_modules").exists());
+        }
+
+        fn rules(root: &Path, flags: &[&str]) -> Exclusions {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            Exclusions::load_from(Some(root), Some(root), &flags).unwrap()
+        }
+
+        #[test]
+        fn ignore_file_added_after_listing_is_honoured_before_the_delete() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            let before = rules(&root, &[]);
+            assert!(before.is_empty());
+            let hits = [plain_hit(&root.join("proj/node_modules"))];
+
+            fs::write(root.join(".diskyignore"), "proj\n").unwrap();
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let applied = apply(&hits, mode, &before).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::Excluded, "{mode:?}");
+                assert!(root.join("proj/node_modules").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn excluded_folder_created_inside_a_candidate_after_listing_keeps_it() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            let r = rules(&root, &["Precious"]);
+            let hits = [plain_hit(&root.join("proj/node_modules"))];
+            fs::create_dir_all(root.join("proj/node_modules/x/Precious")).unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(root.join("proj/node_modules/x/Precious").exists());
+        }
+
+        #[test]
+        fn ignore_file_that_becomes_unreadable_stops_every_later_delete() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("a/node_modules")).unwrap();
+            fs::create_dir_all(root.join("b/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            fs::write(root.join(".diskyignore"), "*\n").unwrap();
+            let hits = [
+                plain_hit(&root.join("a/node_modules")),
+                plain_hit(&root.join("b/node_modules")),
+            ];
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept.len(), 2);
+            assert!(root.join("a/node_modules").exists() && root.join("b/node_modules").exists());
         }
 
         /// A plain folder swapped for a link to another volume between listing
@@ -321,7 +374,8 @@ mod tests {
             symlink(vol2.path(), root.join("proj/node_modules")).unwrap();
 
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
-                let applied = apply(std::slice::from_ref(&hit), mode).unwrap();
+                let applied =
+                    apply(std::slice::from_ref(&hit), mode, &Exclusions::default()).unwrap();
                 assert!(applied.handled.is_empty(), "{mode:?}");
                 assert_eq!(
                     applied.kept[0].reason,
@@ -366,11 +420,17 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
 /// paths go to `kept`; `limit` counts candidates only, so a kept path never
 /// hides a valid one. The walk stops once `limit` candidates are found, so
 /// `kept` holds the kept paths bigger than the smallest candidate listed.
-pub fn list(conn: &Connection, targets: &[String], limit: usize) -> Result<Listing> {
+pub fn list(
+    conn: &Connection,
+    targets: &[String],
+    limit: usize,
+    rules: &Exclusions,
+) -> Result<Listing> {
     let mut listing = Listing {
         hits: Vec::new(),
         kept: Vec::new(),
     };
+    let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
     for mut hit in find_all(conn, targets)? {
         if listing.hits.len() >= limit {
             break;
@@ -381,12 +441,44 @@ pub fn list(conn: &Connection, targets: &[String], limit: usize) -> Result<Listi
                     hit.link = Some(via.link);
                     hit.real_path = Some(via.real_path);
                 }
+                if let Some(kept) = keep::check_excluded(
+                    &hit.path,
+                    hit.real_path.as_deref(),
+                    rules,
+                    Below::Listed(&excluded_dirs),
+                ) {
+                    listing.kept.push(kept);
+                    continue;
+                }
                 listing.hits.push(hit);
             }
             Checked::Keep(kept) => listing.kept.push(kept),
         }
     }
     Ok(listing)
+}
+
+/// Folders in the snapshot whose basename matches a name rule, so a candidate
+/// that holds one can be kept without walking the disk at listing time.
+fn excluded_dirs_in_snapshot(conn: &Connection, rules: &Exclusions) -> Result<Vec<ExcludeHit>> {
+    let patterns = rules.name_patterns();
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let condition = vec!["strpos(name, ?) > 0"; patterns.len()].join(" OR ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT path FROM files WHERE is_dir AND ({condition})"
+    ))?;
+    let rows = stmt.query_map(duckdb::params_from_iter(patterns.iter()), |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut out = Vec::new();
+    for path in rows {
+        if let Some(hit) = rules.name_rule_matches_dir(std::path::Path::new(&path?)) {
+            out.push(hit);
+        }
+    }
+    Ok(out)
 }
 
 fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
@@ -545,12 +637,29 @@ pub struct Applied {
 }
 
 /// Remove or trash the listed paths. Each path is checked again immediately
-/// before it is touched: the tree may have changed since it was listed. A path
-/// that fails the check is skipped and returned in [`Applied::kept`].
-pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Applied> {
+/// before it is touched: the tree may have changed since it was listed, and a
+/// `.diskyignore` may have appeared. A path that fails a check is skipped and
+/// returned in [`Applied::kept`]. If the ignore files can no longer be read,
+/// nothing more is deleted: that path and every later one is kept.
+pub fn apply(hits: &[CleanupHit], mode: ApplyMode, rules: &Exclusions) -> Result<Applied> {
     let mut applied = Applied::default();
     for h in hits {
         if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+            applied.kept.push(kept);
+            continue;
+        }
+        let fresh = match rules.reload() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                applied
+                    .kept
+                    .push(Kept::unresolvable(&h.path, e.to_string()));
+                continue;
+            }
+        };
+        if let Some(kept) =
+            keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh, Below::OnDisk)
+        {
             applied.kept.push(kept);
             continue;
         }

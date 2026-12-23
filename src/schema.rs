@@ -89,9 +89,10 @@ fn commands() -> Value {
                 "target": "string[] (comma-separated)",
                 "snapshot": "@latest|<id>|<path>",
                 "apply": "bool (default false — dry-run unless set)",
-                "reversible": "bool (default false — with apply, trash instead of rm)"
+                "reversible": "bool (default false — with apply, trash instead of rm)",
+                "exclude": "string[] (repeatable --exclude PATTERN, this run only): a part of a folder name, or an absolute path or ~/path; same syntax as a .diskyignore line. A candidate that matches, is inside a match, or holds a match is kept (reason 'excluded')."
             },
-            "output": "cleanup envelope: {kind:'cleanup', applied:bool, removed:[string], records:[CleanupHit], kept:[Kept], summary:[CategorySummary], total_bytes:u64}. `kept` lists paths cleanup left alone (never deleted, never moved, not counted in `summary` or `total_bytes`); dispatch on `Kept.reason`. `--limit` counts `records` only. Each path is checked when listed and again right before it is deleted or moved. --format ndjson prints the `records` lines, then the `kept` lines (told apart by their `reason` field).",
+            "output": "cleanup envelope: {kind:'cleanup', applied:bool, removed:[string], records:[CleanupHit], kept:[Kept], summary:[CategorySummary], total_bytes:u64}. `kept` lists paths cleanup left alone (never deleted, never moved, not counted in `summary` or `total_bytes`); dispatch on `Kept.reason`. `--limit` counts `records` only. Each path is checked when listed and again right before it is deleted or moved. --format ndjson prints the `records` lines, then the `kept` lines (told apart by their `reason` field). Folders named in `.diskyignore` files (the scan root and every folder up to HOME, plus $HOME/.diskyignore) and by --exclude are kept, never deleted. An ignore file that cannot be read, or a line that is a glob, a negation or a relative path, stops cleanup with an error (exit 3 / 2) before anything is deleted.",
             "kept_reasons": KeepReason::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
             "targets": TARGETS.iter().map(|(n, b)| json!({"name": n, "basenames": b})).collect::<Vec<_>>()
         },
@@ -147,7 +148,7 @@ fn records() -> Value {
         "Scalar":     { "bytes": "u64", "files": "u64" },
         "Snapshot":   { "path": "string", "id": "string?", "bytes": "u64" },
         "CleanupHit":      { "category": "string", "path": "string", "bytes": "u64", "files": "u64", "link": "string? (outermost symlink on the way to path, same volume only)", "real_path": "string? (where path really is; present with link)" },
-        "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing", "detail": "string", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)" },
+        "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing|excluded", "detail": "string", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)", "pattern": "string? (excluded: the pattern as written)", "source": "string? (excluded: the .diskyignore file, or --exclude)" },
         "CategorySummary": { "category": "string", "paths": "u64", "bytes": "u64", "files": "u64" },
         "DiffRow":    { "path": "string", "kind": "added|removed|grew|shrank", "size_a": "u64", "size_b": "u64", "delta": "i64" },
         "GrowthRow":  { "path": "string", "kind": "grew|shrank|added|removed", "size_a": "u64", "size_b": "u64", "delta_bytes": "i64", "rate_bytes_per_day": "f64", "days_between": "f64" },
