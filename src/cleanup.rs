@@ -1047,15 +1047,13 @@ mod tests {
             assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
         }
 
-        /// A TypeScript `dist` with the evidence tsc made it: `package.json` and
-        /// `tsconfig.json` beside it, `tsconfig.tsbuildinfo` inside.
-        fn make_dist(dist: &Path) {
-            fs::create_dir_all(dist).unwrap();
-            let project = dist.parent().unwrap();
-            fs::write(project.join("package.json"), b"{}").unwrap();
-            fs::write(project.join("tsconfig.json"), b"{}").unwrap();
-            fs::write(dist.join("tsconfig.tsbuildinfo"), b"{}").unwrap();
-            fs::write(dist.join("index.js"), b"x").unwrap();
+        /// A Gradle `build` with the evidence gradle made it: `build.gradle`
+        /// beside it, `classes/` inside.
+        fn make_build(build: &Path) {
+            fs::create_dir_all(build.join("classes")).unwrap();
+            let project = build.parent().unwrap();
+            fs::write(project.join("build.gradle"), b"plugins {}").unwrap();
+            fs::write(build.join("classes/Main.class"), b"x").unwrap();
         }
 
         fn list_in_repo(conn: &Connection) -> Listing {
@@ -1066,12 +1064,12 @@ mod tests {
         }
 
         #[test]
-        fn an_untracked_dist_that_git_does_not_ignore_is_kept_as_unknown_despite_the_evidence() {
+        fn an_untracked_build_that_git_does_not_ignore_is_kept_as_unknown_despite_the_evidence() {
             let (_tmp, root) = temp_root();
             let repo = root.join("repo");
-            make_dist(&repo.join("dist"));
+            make_build(&repo.join("build"));
             git(&root.join("home"), &repo, &["init", "-q"]);
-            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
             let listing = list_in_repo(&conn);
             assert!(listing.hits.is_empty(), "{:?}", listing.hits);
             assert_eq!(listing.kept.len(), 1);
@@ -1087,36 +1085,36 @@ mod tests {
         }
 
         #[test]
-        fn a_dist_git_ignores_is_rebuilt_only_because_of_its_evidence() {
+        fn a_build_git_ignores_is_rebuilt_only_because_of_its_evidence() {
             let (_tmp, root) = temp_root();
             let repo = root.join("repo");
-            make_dist(&repo.join("dist"));
-            fs::write(repo.join(".gitignore"), "dist/\n").unwrap();
+            make_build(&repo.join("build"));
+            fs::write(repo.join(".gitignore"), "build/\n").unwrap();
             git(&root.join("home"), &repo, &["init", "-q"]);
-            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
             let listing = list_in_repo(&conn);
             assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
             assert_eq!(
                 listing.hits[0].rebuild.as_ref().unwrap().rebuild_command,
-                "tsc --build"
+                "gradle build"
             );
 
             // Ignored but without the evidence: still unknown.
-            fs::remove_file(repo.join("dist/tsconfig.tsbuildinfo")).unwrap();
+            fs::remove_dir_all(repo.join("build/classes")).unwrap();
             let listing = list_in_repo(&conn);
             assert!(listing.hits.is_empty());
             assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
         }
 
         #[test]
-        fn a_new_untracked_file_in_dist_after_listing_keeps_it_in_both_modes() {
+        fn a_new_untracked_file_in_build_after_listing_keeps_it_in_both_modes() {
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 let (_tmp, root) = temp_root();
                 let repo = root.join("repo");
-                make_dist(&repo.join("dist"));
-                fs::write(repo.join(".gitignore"), "dist/\n").unwrap();
+                make_build(&repo.join("build"));
+                fs::write(repo.join(".gitignore"), "build/\n").unwrap();
                 git(&root.join("home"), &repo, &["init", "-q"]);
-                let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+                let conn = snapshot_of(&[(&repo.join("build"), 10)]);
                 let listing = list_in_repo(&conn);
                 assert_eq!(listing.hits.len(), 1, "{mode:?}");
                 // The ignore line goes away after listing: the folder is now work git sees.
@@ -1129,16 +1127,16 @@ mod tests {
                     KeepReason::UnknownOrigin,
                     "{mode:?}"
                 );
-                assert!(repo.join("dist/index.js").exists(), "{mode:?}");
+                assert!(repo.join("build/classes/Main.class").exists(), "{mode:?}");
             }
         }
 
         #[test]
-        fn a_dist_whose_files_are_all_tracked_or_outside_a_repository_is_not_kept_for_git() {
+        fn a_build_whose_files_are_all_tracked_or_outside_a_repository_is_not_kept_for_git() {
             let (_tmp, root) = temp_root();
             // No repository above.
-            make_dist(&root.join("plain/dist"));
-            let conn = snapshot_of(&[(&root.join("plain/dist"), 10)]);
+            make_build(&root.join("plain/build"));
+            let conn = snapshot_of(&[(&root.join("plain/build"), 10)]);
             assert_eq!(list_in_repo(&conn).hits.len(), 1);
             // A node_modules next to unignored work is not asked (its evidence is
             // a file only npm writes).
@@ -1153,10 +1151,10 @@ mod tests {
         fn git_that_cannot_answer_keeps_a_generic_folder_in_a_repository() {
             let (_tmp, root) = temp_root();
             let repo = root.join("repo");
-            make_dist(&repo.join("dist"));
+            make_build(&repo.join("build"));
             git(&root.join("home"), &repo, &["init", "-q"]);
             let broken = GitCheck::with_program("/nonexistent/git");
-            let conn = snapshot_of(&[(&repo.join("dist"), 10)]);
+            let conn = snapshot_of(&[(&repo.join("build"), 10)]);
             let listing = list_with_git(
                 &conn,
                 &targets(),

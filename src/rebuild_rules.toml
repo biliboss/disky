@@ -11,6 +11,19 @@
 # unreadable file or an odd layout means "unknown": the folder is kept. The
 # reasoning behind each block is in the docs of src/rebuild.rs.
 #
+# THE RULE FOR A [[rebuilt]] BLOCK. A folder may be called "rebuilt" only if
+#   (a) the tool's own ordinary command already empties the WHOLE folder
+#       (cargo clean, mvn clean, gradle clean, npm ci), so nobody can expect a
+#       hand-made file to survive there. The block says which command
+#       (`emptied_by`) and where that is written down (`emptied_source`); or
+#   (b) EVERY file in it is accounted for by the tool's own list: a named check
+#       (`check`) walks the whole folder and keeps it when one file is not
+#       listed (a venv: every file is in a package's RECORD; a __pycache__:
+#       every file is a .pyc whose .py is beside it).
+# A block with neither is refused when the file is loaded. A tool whose command
+# does NOT empty the folder (tsc, cmake, meson, pnpm, yarn, next, pytest, gradle's
+# .gradle) has no block: its folders are "unknown" and stay.
+#
 # Entries below name things next to the folder ("beside") or inside it. A name
 # ending in "/" is a folder, anything else a plain file; links do not count as
 # evidence. A file beside the folder must not be empty.
@@ -57,94 +70,71 @@ why = "it is a Gradle user home, not a project cache: gradle.properties and init
 
 # ---------------------------------------------------------------------------
 # rebuilt: evidence that a tool puts the folder back.
-#
-# Fields (all optional except id, tool, names, command; at least one condition):
-#   beside_all       every entry must be beside the folder
-#   beside_one_of    at least one must be beside the folder
-#   beside_none_of   none may be beside the folder (it would hold hand-made changes)
-#   inside_all / inside_one_of / inside_none_of   the same, inside the folder
-#   check            a named check coded in src/rebuild.rs:
-#                      pycache_sources        every .pyc has its .py beside the folder
-#                      python_packages_listed every package installed in a venv is named
-#                                             in the lock or requirements files of beside_one_of
-#   user_data_depth  how many levels below the folder to look for [user_data]
-#                    files (default: all). Package folders use a small number: deep
-#                    inside installed packages, test fixtures named like keys are normal.
 
-# --- node_modules: dependencies installed from a lockfile ------------------
-# A lockfile pins the versions an install puts back, and the package manager's
-# own file inside node_modules says which manager made it. Both are needed.
-# A patches/ folder beside means patched dependencies: kept.
+# --- node_modules: kind (a), `npm ci` ---------------------------------------
+# A lockfile pins the versions an install puts back, npm's own hidden lockfile
+# inside says npm made it. A patches/ folder beside means patched dependencies:
+# kept. pnpm and yarn have no block: neither documents that its install empties
+# node_modules, so a hand-made package there would not be known to be lost.
 
 [[rebuilt]]
 id = "node_modules-npm"
 tool = "npm"
 names = ["node_modules"]
 command = "npm ci"
+emptied_by = "npm ci"
+emptied_source = "npm documentation, `npm ci`: \"If a node_modules is already present, it will be automatically removed before npm ci begins its install.\""
 beside_all = ["package.json"]
 beside_one_of = ["package-lock.json", "npm-shrinkwrap.json"]
 beside_none_of = ["patches/", ".yarn/patches/"]
 inside_one_of = [".package-lock.json"]
 user_data_depth = 2
 
-[[rebuilt]]
-id = "node_modules-pnpm"
-tool = "pnpm"
-names = ["node_modules"]
-command = "pnpm install --frozen-lockfile"
-beside_all = ["package.json"]
-beside_one_of = ["pnpm-lock.yaml"]
-beside_none_of = ["patches/", ".yarn/patches/"]
-inside_one_of = [".modules.yaml"]
-user_data_depth = 2
-
-[[rebuilt]]
-id = "node_modules-yarn-classic"
-tool = "yarn"
-names = ["node_modules"]
-command = "yarn install --frozen-lockfile"
-beside_all = ["package.json"]
-beside_one_of = ["yarn.lock"]
-beside_none_of = ["patches/", ".yarn/patches/"]
-inside_one_of = [".yarn-integrity"]
-user_data_depth = 2
-
-[[rebuilt]]
-id = "node_modules-yarn-berry"
-tool = "yarn (berry)"
-names = ["node_modules"]
-command = "yarn install --immutable"
-beside_all = ["package.json"]
-beside_one_of = ["yarn.lock"]
-beside_none_of = ["patches/", ".yarn/patches/"]
-inside_one_of = [".yarn-state.yml"]
-user_data_depth = 2
-
-# --- target: Rust (cargo) and Java (Maven) build output ---------------------
-# Both tools wipe the folder on their own `clean`. Cargo's markers sit inside
-# target/ itself; a target/ with no Cargo.toml beside it (a shared
-# CARGO_TARGET_DIR, a `src/target` module folder) stays unknown.
+# --- target: kind (a), `cargo clean` and `mvn clean` -------------------------
+# A target/ with no Cargo.toml or pom.xml beside it (a shared CARGO_TARGET_DIR,
+# a `src/target` module folder) stays unknown.
 
 [[rebuilt]]
 id = "target-cargo"
 tool = "cargo"
 names = ["target"]
 command = "cargo build"
+emptied_by = "cargo clean"
+emptied_source = "cargo source, src/cargo/ops/cargo_clean.rs: `cargo clean` with no options removes the whole target directory"
 beside_all = ["Cargo.toml"]
 inside_one_of = [".rustc_info.json", "CACHEDIR.TAG"]
 
+# maven-status/ and maven-archiver/ are written by maven's own plugins only;
+# classes/ and generated-sources/ also appear in hand-made layouts.
 [[rebuilt]]
 id = "target-maven"
 tool = "maven"
 names = ["target"]
 command = "mvn package"
+emptied_by = "mvn clean"
+emptied_source = "maven-clean-plugin, goal clean:clean: deletes the directories project.build.directory (target), the output directories and the reporting directory"
 beside_all = ["pom.xml"]
-inside_one_of = ["maven-status/", "maven-archiver/", "classes/", "generated-sources/"]
+inside_one_of = ["maven-status/", "maven-archiver/"]
 
-# --- .venv / venv: Python environments --------------------------------------
+# --- build: kind (a), `gradle clean` ----------------------------------------
+# classes/, intermediates/ and kotlin/ are written by gradle's compile tasks.
+# libs/, tmp/ and generated/ are not markers: anything can be dropped there.
+
+[[rebuilt]]
+id = "build-gradle"
+tool = "gradle"
+names = ["build"]
+command = "gradle build"
+emptied_by = "gradle clean"
+emptied_source = "Gradle documentation, base plugin: `clean` \"Deletes the build directory and everything in it\""
+beside_one_of = ["build.gradle", "build.gradle.kts"]
+inside_one_of = ["classes/", "intermediates/", "kotlin/"]
+
+# --- .venv / venv: kind (b), every file accounted for ------------------------
 # pyvenv.cfg says it is a virtual environment; a lock (or a fully pinned
-# requirements file) beside it says what goes in; the check says nothing else
-# was installed by hand.
+# requirements file) beside it says what goes in; the check then walks the
+# whole environment and keeps it when any file is not listed by an installed
+# package or made by the environment tool. No command empties a venv by itself.
 
 [[rebuilt]]
 id = "venv-uv"
@@ -154,7 +144,7 @@ command = "uv sync --frozen"
 beside_all = ["pyproject.toml"]
 beside_one_of = ["uv.lock"]
 inside_all = ["pyvenv.cfg"]
-check = "python_packages_listed"
+check = "venv_accounted"
 user_data_depth = 3
 
 [[rebuilt]]
@@ -165,7 +155,7 @@ command = "poetry install"
 beside_all = ["pyproject.toml"]
 beside_one_of = ["poetry.lock"]
 inside_all = ["pyvenv.cfg"]
-check = "python_packages_listed"
+check = "venv_accounted"
 user_data_depth = 3
 
 [[rebuilt]]
@@ -176,7 +166,7 @@ command = "pdm sync"
 beside_all = ["pyproject.toml"]
 beside_one_of = ["pdm.lock"]
 inside_all = ["pyvenv.cfg"]
-check = "python_packages_listed"
+check = "venv_accounted"
 user_data_depth = 3
 
 [[rebuilt]]
@@ -187,7 +177,7 @@ command = "pipenv sync"
 beside_all = ["Pipfile"]
 beside_one_of = ["Pipfile.lock"]
 inside_all = ["pyvenv.cfg"]
-check = "python_packages_listed"
+check = "venv_accounted"
 user_data_depth = 3
 
 [[rebuilt]]
@@ -197,12 +187,12 @@ names = [".venv", "venv"]
 command = "pip install -r requirements.txt"
 beside_one_of = ["requirements.txt", "requirements-dev.txt", "requirements_dev.txt", "dev-requirements.txt", "requirements-test.txt"]
 inside_all = ["pyvenv.cfg"]
-check = "python_packages_listed"
+check = "venv_accounted"
 user_data_depth = 3
 
-# --- __pycache__: bytecode Python writes on import ---------------------------
-# Rebuilt only while every .pyc still has its .py. A .pyc whose source is gone
-# is gone_for_ever.
+# --- __pycache__: kind (b) ----------------------------------------------------
+# Rebuilt only while every file is a .pyc whose .py is beside the folder. A .pyc
+# whose source is gone is gone_for_ever.
 
 [[rebuilt]]
 id = "pycache"
@@ -210,67 +200,3 @@ tool = "python"
 names = ["__pycache__"]
 command = "python -m compileall ."
 check = "pycache_sources"
-
-# --- caches written by one tool, marked by that tool -------------------------
-
-[[rebuilt]]
-id = "next"
-tool = "next"
-names = [".next"]
-command = "next build"
-beside_all = ["package.json"]
-inside_one_of = ["BUILD_ID", "build-manifest.json", "app-build-manifest.json", "server/", "cache/"]
-
-[[rebuilt]]
-id = "pytest-cache"
-tool = "pytest"
-names = [".pytest_cache"]
-command = "pytest"
-inside_all = ["CACHEDIR.TAG", "v/"]
-
-# --- .gradle: a project's cache, never Gradle's user home --------------------
-# The user home (~/.gradle) is a gone_for_ever block above; the markers it has
-# also keep a folder out of this block.
-
-[[rebuilt]]
-id = "gradle-project-cache"
-tool = "gradle"
-names = [".gradle"]
-command = "gradle build"
-beside_one_of = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
-inside_one_of = ["buildOutputCleanup/", "file-system.probe", "configuration-cache/", "vcs-1/", "checksums/"]
-inside_none_of = ["caches/", "wrapper/", "daemon/", "jdks/", "gradle.properties", "init.gradle", "init.gradle.kts", "init.d/"]
-
-# --- build / dist: generic names, so only a tool's own marker counts ---------
-
-[[rebuilt]]
-id = "build-gradle"
-tool = "gradle"
-names = ["build"]
-command = "gradle build"
-beside_one_of = ["build.gradle", "build.gradle.kts"]
-inside_one_of = ["classes/", "tmp/", "libs/", "intermediates/", "kotlin/", "generated/"]
-
-[[rebuilt]]
-id = "build-cmake"
-tool = "cmake"
-names = ["build"]
-command = "cmake -S . -B build && cmake --build build"
-beside_all = ["CMakeLists.txt"]
-inside_all = ["CMakeCache.txt"]
-
-[[rebuilt]]
-id = "build-meson"
-tool = "meson"
-names = ["build"]
-command = "meson setup build && meson compile -C build"
-beside_all = ["meson.build"]
-inside_all = ["meson-private/"]
-
-[[rebuilt]]
-id = "typescript-output"
-tool = "tsc"
-names = ["dist", "build"]
-command = "tsc --build"
-beside_all = ["package.json", "tsconfig.json"]
-inside_all = ["tsconfig.tsbuildinfo"]

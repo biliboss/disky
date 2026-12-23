@@ -57,92 +57,162 @@
 //! not want it in the repository", which is as true of a scratch folder as of
 //! a build output. A folder is never `rebuilt` because git ignores it.
 //!
-//! Other names (`node_modules`, `target`, `.venv`, `__pycache__`, `.next`,
-//! `.pytest_cache`, `.gradle`) are not asked: their rules need a file only the
-//! tool writes (a manager's marker inside, Cargo's `CACHEDIR.TAG`), so a folder
-//! somebody made by hand does not pass, and an untracked `node_modules` is the
-//! normal state of a project without a `.gitignore`.
+//! Other names (`node_modules`, `target`, `.venv`, `__pycache__`) are not
+//! asked: their rules need a file only the tool writes (a manager's marker
+//! inside, Cargo's `CACHEDIR.TAG`), so a folder somebody made by hand does not
+//! pass, and an untracked `node_modules` is the normal state of a project
+//! without a `.gitignore`. Git also does not matter for what is inside the
+//! folder: a tracked file there keeps it through the `git_tracked` check that
+//! runs on every candidate.
+//!
+//! # The rule: when a folder may be `rebuilt`
+//!
+//! Evidence that a tool *made* the folder is not enough: tools put their output
+//! next to files people put there, and deleting the folder deletes both. A
+//! folder may be `rebuilt` only if one of these holds, and every rule in the
+//! data file says which one:
+//!
+//! * **Kind (a): the tool's own ordinary command already empties the WHOLE
+//!   folder** (`npm ci`, `cargo clean`, `mvn clean`, `gradle clean`). Then a
+//!   hand-made file in it would not survive the tool's own cleanup either, and
+//!   deleting the folder loses nothing the tool would not lose. The rule names
+//!   the command in `emptied_by` and where that is documented in
+//!   `emptied_source`; both are required and checked when the rules load. The
+//!   human and JSON evidence of such a folder says so: "`cargo clean` also
+//!   empties the whole folder, so a hand-made file in it would not survive a
+//!   rebuild and is not looked for". **A hand-made file in such a folder is
+//!   not detected** (only files named like secrets or databases keep it, see
+//!   "User data inside"); a test says it is deleted by design.
+//! * **Kind (b): EVERY file in it is accounted for by the tool's own list.**
+//!   The rule names a `check` that walks the whole folder and keeps it as soon
+//!   as one file is not accounted for: `venv_accounted` for virtual
+//!   environments, `pycache_sources` for `__pycache__`.
+//!
+//! A tool whose command does *not* empty the folder and that has no list has no
+//! rule, so its folders are `unknown` and kept, whatever markers they hold:
+//! `tsc` (`tsc --build --clean` only removes what the build wrote, a hand-made
+//! `dist/logo.psd` stays), CMake and Meson (`cmake --build --target clean`
+//! leaves `CMakeCache.txt`, `my_toolchain.cmake`, sources; a Meson build folder
+//! is the user's chosen build directory), `pnpm` and `yarn` (`pnpm install`
+//! and `yarn install` update `node_modules` in place instead of emptying it;
+//! pnpm's store links, yarn's workspaces and `link:` entries make "everything
+//! in it is the lockfile's" unprovable), `.next` (`next build` removes its
+//! output but keeps `.next/cache`, and a hand-made file at the top survives),
+//! `.pytest_cache` (`pytest --cache-clear` keeps `README.md`, `.gitignore` and
+//! `CACHEDIR.TAG`), and a project's `.gradle` (`gradle clean` removes `build/`,
+//! not `.gradle/`). To teach disky one of them, show that its command empties
+//! the folder, or write the accounting check.
 //!
 //! # The reasoning, per category
 //!
 //! Evidence is always "a project file says what to rebuild with, and the
-//! tool's own marker says it built this folder". A name alone is never enough.
-//! Files used as evidence must be plain files (a link could point anywhere),
-//! and files beside the folder must not be empty.
+//! tool's own marker says it built this folder", on top of the rule above.
+//! A name alone is never enough. Files used as evidence must be plain files (a
+//! link could point anywhere), and files beside the folder must not be empty.
 //!
-//! * **`node_modules`** needs `package.json` and a lockfile beside it, and the
-//!   package manager's own file inside (`.package-lock.json` for npm,
-//!   `.modules.yaml` for pnpm, `.yarn-integrity` for yarn classic,
-//!   `.yarn-state.yml` for yarn berry). *Without a lockfile* the versions an
-//!   install picks can differ from what is on disk (ranges move, a version can
-//!   be yanked or a private registry gone), so what is deleted could not be
-//!   put back: unknown. *A lockfile of another manager* (`package-lock.json`
-//!   beside a pnpm install) does not describe the folder: unknown. Older npm
-//!   (before 7) writes no marker: unknown. *A `patches/` folder beside*
-//!   (patch-package, `pnpm patch`, `yarn patch`) means hand-made changes that
-//!   an install only restores if the project wired them in, which is not
-//!   checked: unknown. *A `node_modules` inside another `node_modules`* (or
-//!   a `dist` of an installed package) belongs to that package: unknown, see
-//!   `skip_inside`. *A workspace member's `node_modules`* has no lockfile
-//!   beside it (it sits at the root): unknown. Not detected: a package file
-//!   edited by hand inside `node_modules` (every manager overwrites it on
-//!   install; only hashing every file against the registry would tell), and
-//!   `npm link` links (deleting the folder removes the link, never what it
-//!   points to). Hand-made files named like user data are looked for two
-//!   levels deep (`node_modules/pkg/x`); deeper, fixtures named like keys are
-//!   normal.
-//! * **`target`**: Cargo's `target` has `.rustc_info.json` or `CACHEDIR.TAG`
-//!   inside and `Cargo.toml` beside; Maven's has `pom.xml` beside and
-//!   `maven-status/`, `classes/`, ... inside. Both tools wipe it on `clean`.
-//!   Cargo does not need a lockfile: a target holds compiled output, not
-//!   downloads. A **cargo target elsewhere** (`CARGO_TARGET_DIR`, shared by
-//!   many projects) has no `Cargo.toml` beside it, so no command can be named:
-//!   unknown. A `src/target` module folder has neither marker: unknown (this
-//!   once broke a host, see `cleanup::ALWAYS_SKIP_SUBSTRINGS`).
-//! * **`.venv` / `venv`**: `pyvenv.cfg` inside, and one of `uv.lock`,
-//!   `poetry.lock`, `pdm.lock`, `Pipfile.lock` or a fully pinned requirements
-//!   file beside. `pyproject.toml` alone is not enough (ranges), and neither is
-//!   an unpinned requirements file. Packages installed by hand are in no file,
-//!   so the check reads every `*.dist-info` in `site-packages` and requires
-//!   each one to be named in the files beside (the project itself, `pip`,
-//!   `setuptools` and `wheel` are allowed): a package nobody listed makes the
-//!   folder unknown, and the detail names it. Then every other file or folder
-//!   in `site-packages` must be named by some installed package's own file list
-//!   (`RECORD`, or `top_level.txt`): a package copied in by hand, which `pip`
-//!   never saw, makes the folder unknown. A `.dist-info` with neither file does
-//!   too, because what it installed cannot be told from what was put there.
-//! * **`__pycache__`**: every file must be a `.pyc` whose `<module>.py` is
-//!   beside the folder. A `.pyc` whose source is gone cannot be recreated (it
-//!   is the only compiled copy of deleted code): `gone_for_ever`. An empty
-//!   folder, a subfolder or any other file: unknown.
-//! * **`.next`**: `package.json` beside, and Next's own files inside
-//!   (`BUILD_ID`, `build-manifest.json`, `server/`, `cache/`).
-//! * **`.pytest_cache`**: `CACHEDIR.TAG` and `v/`, which pytest writes.
-//! * **`.gradle`**: a project's cache has a Gradle build file beside it and
-//!   `buildOutputCleanup/` (or similar) inside. Gradle's user home
-//!   (`~/.gradle`) holds `gradle.properties` (settings, often credentials),
-//!   `init.d/` and init scripts, all hand-made: `gradle-user-home` marks it
-//!   `gone_for_ever` so it is never deleted as a whole, and caches, wrapper
-//!   or daemon folders inside keep it out of the project rule.
-//! * **`build` / `dist`**: generic names, so only a tool's marker counts:
-//!   Gradle (`build.gradle*` beside, `classes/`, `libs/`, ... inside), CMake
-//!   (`CMakeLists.txt` beside, `CMakeCache.txt` inside), Meson, TypeScript
-//!   (`tsconfig.json` beside, `tsconfig.tsbuildinfo` inside). A `build` or
-//!   `dist` with only a `package.json` beside is a guess that some script
-//!   writes there: unknown. Python `dist/` (wheels you may have published) is
-//!   unknown too.
-//! * **User data inside** (any category with evidence): a file named like
-//!   `.env`, `*.sqlite`, `*.db`, `*.pem`, `*.key`, an SSH key... makes the
-//!   folder `gone_for_ever`, because no build tool writes it. Templates such as
-//!   `.env.example` do not count. This errs on the side of keeping: a test
-//!   fixture named `x.key` in a `target` also keeps it.
+//! * **`node_modules` (npm, kind a: `npm ci`)** needs `package.json` and
+//!   `package-lock.json` (or `npm-shrinkwrap.json`) beside it and npm's
+//!   `.package-lock.json` inside. npm documents that `npm ci` removes an
+//!   existing `node_modules` before it installs. *Without a lockfile* the
+//!   versions an install picks can differ from what is on disk (ranges move, a
+//!   version can be yanked or a private registry gone), so what is deleted
+//!   could not be put back: unknown. *A lockfile of another manager* does not
+//!   describe the folder: unknown. Older npm (before 7) writes no marker:
+//!   unknown. *A `patches/` folder beside* (patch-package, `pnpm patch`) means
+//!   hand-made changes that an install only restores if the project wired them
+//!   in, which is not checked: unknown. *A `node_modules` inside another
+//!   `node_modules`* (or a `dist` of an installed package) belongs to that
+//!   package: unknown, see `skip_inside`. *A workspace member's
+//!   `node_modules`* has no lockfile beside it (it sits at the root): unknown.
+//!   pnpm and yarn: unknown (above). Not detected: a package file or a whole
+//!   package put there by hand (`npm ci` removes it too), and `npm link`
+//!   links (deleting the folder removes the link, never what it points to).
+//!   Hand-made files named like user data are looked for two levels deep
+//!   (`node_modules/pkg/x`); deeper, fixtures named like keys are normal.
+//! * **`target`**: Cargo's (kind a: `cargo clean`, which removes the target
+//!   directory, per Cargo's `ops/cargo_clean.rs`) has `.rustc_info.json` or
+//!   `CACHEDIR.TAG` inside and `Cargo.toml` beside; Maven's (kind a:
+//!   `mvn clean`, whose clean plugin deletes `${project.build.directory}`) has
+//!   `pom.xml` beside and `maven-status/` or `maven-archiver/` inside, which
+//!   only Maven's plugins write (`classes/` or `generated-sources/` alone
+//!   prove nothing: anything can make them). Cargo does not need a lockfile: a
+//!   target holds compiled output, not downloads. A **cargo target elsewhere**
+//!   (`CARGO_TARGET_DIR`, shared by many projects) has no `Cargo.toml` beside
+//!   it, so no command can be named: unknown. A `src/target` module folder has
+//!   neither marker: unknown (this once broke a host, see
+//!   `cleanup::ALWAYS_SKIP_SUBSTRINGS`).
+//! * **`build`** (Gradle, kind a: `gradle clean`, the base plugin's `clean`
+//!   task deletes the build directory): `build.gradle` or `build.gradle.kts`
+//!   beside, and `classes/`, `intermediates/` or `kotlin/` inside, which only
+//!   compile tasks write. `libs/`, `tmp/` and `generated/` are not markers:
+//!   anyone can make them. CMake, Meson and a bare `build` are unknown.
+//! * **`dist`**: no rule. A `dist` with a `tsconfig.tsbuildinfo` may still hold
+//!   a hand-made `index.html` or `logo.psd`; Python `dist/` (wheels you may
+//!   have published) is unknown too.
+//! * **`.venv` / `venv`** (kind b, `venv_accounted`): `pyvenv.cfg` inside, one
+//!   of `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock` or a fully
+//!   pinned requirements file beside (`pyproject.toml` alone is not enough:
+//!   ranges), and **every file accounted for**:
+//!   * at the top only what `venv`, `virtualenv` and `uv` create: `bin`, `lib`,
+//!     `lib64` (a link to `lib`), `include`, `pyvenv.cfg`, `.gitignore`,
+//!     `CACHEDIR.TAG`, `.lock`; any other folder (`share` for instance) only
+//!     when some package's `RECORD` lists files in it; anything else
+//!     (`myproject/app.py`, `notes.txt`) is unknown;
+//!   * under `lib` only `pythonX.Y/site-packages`;
+//!   * every installed package is named in the lock or requirements beside
+//!     (the project itself, `pip`, `setuptools`, `wheel` are allowed), has a
+//!     `RECORD` (a `.dist-info` without one, and any `.egg-info` or
+//!     `.egg-link`, cannot say what it installed: unknown), and the file it
+//!     lists must have the size `RECORD` says: a different size means it was
+//!     edited by hand after the install, unknown;
+//!   * every file in `bin`, `include`, `share` and `site-packages`, at any
+//!     depth, is listed in some `RECORD` (paths with `../` are resolved
+//!     below the environment and cannot leave it), or is the bytecode of such
+//!     a file, or is made by the environment tool itself (`python*`,
+//!     `activate*`, `Activate.ps1`, `pip*`, `pydoc*`, `deactivate.bat`,
+//!     `_virtualenv.py` and its `.pth`). A `deploy.sh` in `bin` or a
+//!     `helper.py` in `site-packages` is none of these: unknown.
 //!
-//! What this does not know: git. A `dist/` committed to a repository is
-//! judged on disk evidence only.
+//!   *Editable installs* are handled on purpose: pip and uv list the `.pth`
+//!   (or the `__editable__*` finder module) and `direct_url.json` in the
+//!   project's `RECORD`, so they are accounted for; a `.pth` nobody installed
+//!   can put any folder on the path and is unknown. The files the editable
+//!   install points at live outside the environment and are never touched.
+//!   The walk is the same in the listing and before the delete, on disk (a
+//!   `stat` per file and a read of each `RECORD`): 100 pip environments of 866
+//!   files each are listed in 1.6 s (dev build, Linux), so the listing does not
+//!   use the snapshot for it, which could be stale.
+//! * **`__pycache__`** (kind b, `pycache_sources`): every file must be a `.pyc`
+//!   whose `<module>.py` is beside the folder. A `.pyc` whose source is gone
+//!   cannot be recreated (it is the only compiled copy of deleted code):
+//!   `gone_for_ever`. An empty folder, a subfolder or any other file: unknown.
+//! * **`.gradle`**: Gradle's user home (`~/.gradle`) holds `gradle.properties`
+//!   (settings, often credentials), `init.d/` and init scripts, all hand-made:
+//!   `gradle-user-home` marks it `gone_for_ever` so it is never deleted as a
+//!   whole, and caches, wrapper or daemon folders inside keep it out of any
+//!   project rule. A project's `.gradle` has no rule (above).
+//! * **User data inside** (any rule): a file named like `.env`, `*.sqlite`,
+//!   `*.db`, `*.pem`, `*.key`, an SSH key... makes the folder `gone_for_ever`,
+//!   because no build tool writes it. Templates such as `.env.example` do not
+//!   count. This errs on the side of keeping: a test fixture named `x.key` in
+//!   a `target` also keeps it. For kind (b) rules the whole-folder accounting
+//!   runs first and already keeps such a file as `unknown`.
+//!
+//! # What this does not know
+//!
+//! * A hand-made file in a kind (a) folder (see above).
+//! * What is not on the disk: a lockfile that pins a version no registry
+//!   serves any more. The command is named; whether it works offline is not
+//!   checked.
+//! * A `.venv` rule judges the files, not whether the interpreter in
+//!   `pyvenv.cfg` still exists.
+//!
+//! Git is asked separately, by [`crate::cleanup`] (`git_tracked`, the check
+//! for `build` and `dist` above); this module reads no repository.
 
 use crate::keep::{KeepReason, Kept};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -250,6 +320,13 @@ pub struct Rule {
     pub tool: String,
     pub names: Vec<String>,
     pub command: String,
+    /// Kind (a): the tool's own ordinary command that empties the WHOLE
+    /// folder, so nobody can expect a hand-made file to survive there.
+    #[serde(default)]
+    pub emptied_by: Option<String>,
+    /// Kind (a): where that is written down.
+    #[serde(default)]
+    pub emptied_source: Option<String>,
     #[serde(default)]
     pub beside_all: Vec<String>,
     #[serde(default)]
@@ -273,7 +350,7 @@ pub struct Rule {
 #[serde(rename_all = "snake_case")]
 pub enum Check {
     PycacheSources,
-    PythonPackagesListed,
+    VenvAccounted,
 }
 
 impl RuleSet {
@@ -306,6 +383,32 @@ impl RuleSet {
                     rule.id
                 ));
             }
+            // Kind (a) or kind (b), never neither: see the module docs.
+            match (&rule.emptied_by, &rule.emptied_source, rule.check) {
+                (None, _, None) => {
+                    return Err(format!(
+                        "rule {}: needs `emptied_by` (the ordinary command that empties the whole folder) or a full-accounting `check`; a folder that keeps hand-made files through a rebuild is not rebuilt",
+                        rule.id
+                    ))
+                }
+                (Some(by), source, _) => {
+                    if by.trim().is_empty()
+                        || source.as_deref().map_or(true, |s| s.trim().is_empty())
+                    {
+                        return Err(format!(
+                            "rule {}: `emptied_by` needs a command and a non-empty `emptied_source`",
+                            rule.id
+                        ));
+                    }
+                }
+                (None, Some(_), Some(_)) => {
+                    return Err(format!(
+                        "rule {}: `emptied_source` without `emptied_by`",
+                        rule.id
+                    ))
+                }
+                (None, None, Some(_)) => {}
+            }
             let has_condition = !(rule.beside_all.is_empty()
                 && rule.beside_one_of.is_empty()
                 && rule.inside_all.is_empty()
@@ -330,9 +433,9 @@ impl RuleSet {
                     return Err(format!("rule {}: bad entry {entry:?}", rule.id));
                 }
             }
-            if rule.check == Some(Check::PythonPackagesListed) && rule.beside_one_of.is_empty() {
+            if rule.check == Some(Check::VenvAccounted) && rule.beside_one_of.is_empty() {
                 return Err(format!(
-                    "rule {}: python_packages_listed needs beside_one_of (the files to read)",
+                    "rule {}: venv_accounted needs beside_one_of (the files to read)",
                     rule.id
                 ));
             }
@@ -508,6 +611,8 @@ pub fn rules_json() -> serde_json::Value {
                 "tool": r.tool,
                 "names": r.names,
                 "command": r.command,
+                "emptied_by": r.emptied_by,
+                "emptied_source": r.emptied_source,
                 "beside_all": r.beside_all,
                 "beside_one_of": r.beside_one_of,
                 "beside_none_of": r.beside_none_of,
@@ -616,7 +721,7 @@ pub fn judge_with(
         // Nothing vouches for it. A listing can still report a hand-made file
         // the snapshot knows about, which is the sharper answer.
         if let UserData::Snapshot(index) = &user_data {
-            if let Some(found) = index.find_under(listed, None) {
+            if let Some(found) = index.find_under(listed, Some(NO_RULE_USER_DATA_DEPTH)) {
                 return gone(user_data_detail(listed, Path::new(found)));
             }
         }
@@ -653,6 +758,10 @@ pub fn judge_with(
         evidence,
     })
 }
+
+/// How deep a listing looks for hand-made files in a folder no rule covers:
+/// where people keep them. Deeper, names like `cacert.pem` are package data.
+const NO_RULE_USER_DATA_DEPTH: usize = 3;
 
 fn user_data_detail(listed: &str, found: &Path) -> String {
     let shown = found
@@ -801,19 +910,24 @@ fn eval_rule(rule: &Rule, parent: &Path, candidate: &Path) -> Result<Eval, Doubt
             Checked::Fail(why) => return Ok(Eval::No(why)),
             Checked::Gone(detail) => return Ok(Eval::Gone(detail)),
         },
-        Some(Check::PythonPackagesListed) => {
+        Some(Check::VenvAccounted) => {
             let lists: Vec<&str> = rule
                 .beside_one_of
                 .iter()
                 .map(String::as_str)
                 .filter(|e| beside_found.contains(e))
                 .collect();
-            match check_python_packages(parent, candidate, &lists)? {
+            match check_venv(parent, candidate, &lists)? {
                 Checked::Pass(note) => evidence.push(note),
                 Checked::Fail(why) => return Ok(Eval::No(why)),
                 Checked::Gone(detail) => return Ok(Eval::Gone(detail)),
             }
         }
+    }
+    if let Some(by) = &rule.emptied_by {
+        evidence.push(format!(
+            "`{by}` also empties the whole folder, so a hand-made file in it would not survive a rebuild and is not looked for (only files named like secrets or databases keep it)"
+        ));
     }
     Ok(Eval::Match(evidence.join("; ")))
 }
@@ -908,12 +1022,11 @@ fn normalise_python_name(name: &str) -> String {
 /// Packages installed by `venv` itself, whatever the files say.
 const SEEDED_PACKAGES: [&str; 4] = ["pip", "setuptools", "wheel", "pkg-resources"];
 
-/// Every package installed in the venv is named in the files beside it.
-fn check_python_packages(
-    parent: &Path,
-    candidate: &Path,
-    lists: &[&str],
-) -> Result<Checked, Doubt> {
+/// A virtual environment, accounted for whole (kind b): every package installed
+/// is named in the files beside it, and every file in it is listed by an
+/// installed package, is bytecode of a file that is, or is made by the
+/// environment tool itself. See the module docs, "Virtual environments".
+fn check_venv(parent: &Path, candidate: &Path, lists: &[&str]) -> Result<Checked, Doubt> {
     let mut listed: BTreeSet<String> = SEEDED_PACKAGES.iter().map(|s| s.to_string()).collect();
     for own in own_project_names(parent)? {
         listed.insert(own);
@@ -935,77 +1048,112 @@ fn check_python_packages(
         }
     }
 
-    let lib = candidate.join("lib");
-    let pythons = match fs::read_dir(&lib) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(Checked::Fail(
-                "it has no lib folder, so what is installed cannot be listed".to_string(),
-            ))
-        }
-        Err(e) => return Err(Doubt(format!("cannot read {}: {e}", lib.display()))),
-    };
-    let mut installed: BTreeSet<String> = BTreeSet::new();
-    let mut site_packages_seen = false;
-    for python in pythons {
-        let python = python.map_err(|e| Doubt(format!("cannot read {}: {e}", lib.display())))?;
-        let site = python.path().join("site-packages");
-        let entries = match fs::read_dir(&site) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(Doubt(format!("cannot read {}: {e}", site.display()))),
-        };
-        site_packages_seen = true;
-        let mut top_level: Vec<String> = Vec::new();
-        let mut claimed: BTreeSet<String> = BTreeSet::new();
+    let read_dir = |dir: &Path| -> Result<DirEntries, Doubt> {
+        let entries =
+            fs::read_dir(dir).map_err(|e| Doubt(format!("cannot read {}: {e}", dir.display())))?;
+        let mut out = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|e| Doubt(format!("cannot read {}: {e}", site.display())))?;
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let stem = file_name
-                .strip_suffix(".dist-info")
-                .or_else(|| file_name.strip_suffix(".egg-info"));
-            if let Some(stem) = stem {
-                installed.insert(normalise_python_name(
-                    stem.split('-').next().unwrap_or(stem),
-                ));
-                claimed.insert(file_name.clone());
-                match names_an_installed_package_owns(&entry.path()) {
-                    Ok(Some(owned)) => claimed.extend(owned),
-                    Ok(None) => {
-                        return Ok(Checked::Fail(format!(
-                            "{file_name} has no RECORD or top_level.txt, so what it installed cannot be told from files put there by hand"
-                        )))
-                    }
-                    Err(why) => return Err(Doubt(why)),
-                }
-            } else {
-                top_level.push(file_name);
-            }
+            let entry = entry.map_err(|e| Doubt(format!("cannot read {}: {e}", dir.display())))?;
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| Doubt(format!("cannot look at {}: {e}", entry.path().display())))?;
+            out.push((entry.file_name().to_string_lossy().into_owned(), meta));
         }
-        // Something in site-packages that no installed package's own file
-        // list names was put there by hand (copied in, `pip` never saw it).
-        let stray: Vec<&String> = top_level
-            .iter()
-            .filter(|n| !claimed.contains(*n) && !VENV_OWN_FILES.contains(&n.as_str()))
-            .collect();
-        if !stray.is_empty() {
-            let shown: Vec<&str> = stray.iter().take(5).map(|s| s.as_str()).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    };
+
+    // 1. The top of the environment: only what venv/virtualenv/uv create.
+    let mut other_top_dirs: Vec<String> = Vec::new();
+    for (name, meta) in read_dir(candidate)? {
+        let kind_ok = match name.as_str() {
+            "pyvenv.cfg" | ".gitignore" | "CACHEDIR.TAG" | ".lock" => meta.is_file(),
+            "lib64" => {
+                meta.file_type().is_symlink()
+                    && fs::read_link(candidate.join("lib64")).is_ok_and(|t| t == Path::new("lib"))
+            }
+            "bin" | "lib" | "include" => meta.is_dir(),
+            _ if meta.is_dir() => {
+                other_top_dirs.push(name.clone());
+                true
+            }
+            _ => false,
+        };
+        if !kind_ok {
             return Ok(Checked::Fail(format!(
-                "{}{} in {} but no installed package lists it (copied in by hand?)",
-                shown.join(", "),
-                if stray.len() > shown.len() {
-                    format!(" and {} more", stray.len() - shown.len())
-                } else {
-                    String::new()
-                },
-                site.display()
+                "{name} is at the top of the environment, and no environment tool puts it there"
             )));
         }
     }
-    if !site_packages_seen {
+
+    // 2. lib/: only pythonX.Y/site-packages.
+    let lib = candidate.join("lib");
+    if !lib.is_dir() {
+        return Ok(Checked::Fail(
+            "it has no lib folder, so what is installed cannot be listed".to_string(),
+        ));
+    }
+    let mut sites: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for (name, meta) in read_dir(&lib)? {
+        if !(meta.is_dir() && is_python_lib_name(&name)) {
+            return Ok(Checked::Fail(format!(
+                "lib/{name} is not a Python library folder (pythonX.Y)"
+            )));
+        }
+        for (inner, meta) in read_dir(&lib.join(&name))? {
+            if inner != "site-packages" || !meta.is_dir() {
+                return Ok(Checked::Fail(format!(
+                    "lib/{name}/{inner} is not where an environment tool puts anything"
+                )));
+            }
+            sites.push((
+                lib.join(&name).join("site-packages"),
+                vec!["lib".into(), name.clone(), "site-packages".into()],
+            ));
+        }
+    }
+    if sites.is_empty() {
         return Ok(Checked::Fail(
             "it has no site-packages folder, so what is installed cannot be listed".to_string(),
         ));
+    }
+
+    // 3. What the installed packages say they own (RECORD), and who they are.
+    let mut claims: HashMap<Vec<String>, Option<u64>> = HashMap::new();
+    let mut installed: BTreeSet<String> = BTreeSet::new();
+    let mut packages = 0usize;
+    for (site, site_parts) in &sites {
+        for (name, meta) in read_dir(site)? {
+            if name.ends_with(".egg-info") || name.ends_with(".egg-link") {
+                return Ok(Checked::Fail(format!(
+                    "{name} is a legacy install with no RECORD, so what it put there cannot be told from what was added by hand"
+                )));
+            }
+            let Some(stem) = name.strip_suffix(".dist-info") else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            installed.insert(normalise_python_name(
+                stem.split('-').next().unwrap_or(stem),
+            ));
+            let record = site.join(&name).join("RECORD");
+            let text = match fs::read(&record) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Checked::Fail(format!(
+                        "{name} has no RECORD, so what it installed cannot be told from files put there by hand"
+                    )))
+                }
+                Err(e) => return Err(Doubt(format!("cannot read {}: {e}", record.display()))),
+            };
+            packages += 1;
+            for (path, size) in parse_record(&text) {
+                if let Some(parts) = resolve_below(site_parts, &path) {
+                    claims.insert(parts, size);
+                }
+            }
+        }
     }
     let extra: Vec<&String> = installed.iter().filter(|n| !listed.contains(*n)).collect();
     if !extra.is_empty() {
@@ -1022,58 +1170,211 @@ fn check_python_packages(
             lists.join(", ")
         )));
     }
+
+    // 4. Other top folders (share, etc, ...) only when a package claims them.
+    for name in &other_top_dirs {
+        if !claims.keys().any(|parts| parts.first() == Some(name)) {
+            return Ok(Checked::Fail(format!(
+                "{name} is at the top of the environment and no installed package lists anything in it"
+            )));
+        }
+    }
+
+    // 5. Walk bin, include, the claimed top folders and every site-packages.
+    let mut roots: Vec<Vec<String>> = vec![vec!["bin".to_string()], vec!["include".to_string()]];
+    roots.extend(other_top_dirs.iter().map(|n| vec![n.clone()]));
+    roots.extend(sites.iter().map(|(_, parts)| parts.clone()));
+    let mut files = 0usize;
+    for root in roots {
+        let dir = root.iter().fold(candidate.to_path_buf(), |p, c| p.join(c));
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Doubt(format!("cannot look at {}: {e}", dir.display()))),
+        }
+        if let Some(why) = account_for(&dir, &root, &claims, &read_dir, &mut files)? {
+            return Ok(Checked::Fail(why));
+        }
+    }
     Ok(Checked::Pass(format!(
-        "inside it: pyvenv.cfg, and each of the {} installed package(s) is named in {}",
-        installed.len(),
+        "each of the {} installed package(s) is named in {}; all {files} files in bin, include and site-packages are listed by those packages (same size), are their bytecode, or are made by the environment tool",
+        packages.max(installed.len()),
         lists.join(", ")
     )))
 }
 
-/// Files a virtual environment makes for itself in `site-packages`, listed in
-/// no package's `RECORD`.
-const VENV_OWN_FILES: [&str; 4] = [
-    "__pycache__",
-    "_virtualenv.py",
-    "_virtualenv.pth",
-    "distutils-precedence.pth",
-];
+fn is_python_lib_name(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("python")
+        .or_else(|| name.strip_prefix("pypy"));
+    rest.is_some_and(|r| {
+        let r = r.strip_suffix('t').unwrap_or(r);
+        let mut parts = r.split('.');
+        let (a, b) = (parts.next(), parts.next());
+        matches!((a, b, parts.next()), (Some(a), Some(b), None)
+            if !a.is_empty() && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
+    })
+}
 
-/// The top-level names (files and folders of `site-packages`) one installed
-/// package says it owns: the first part of each path in its `RECORD`, and the
-/// lines of `top_level.txt`. `None` when it has neither.
-fn names_an_installed_package_owns(info: &Path) -> Result<Option<Vec<String>>, String> {
-    let mut owned: Vec<String> = Vec::new();
-    let mut found = false;
-    for (file, is_record) in [("RECORD", true), ("top_level.txt", false)] {
-        let path = info.join(file);
-        let text = match fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-        };
-        found = true;
-        for line in text.lines() {
-            // RECORD is CSV: `path,hash,size`; a path with a comma is quoted.
-            let entry = if is_record {
-                match line.strip_prefix('"') {
-                    Some(quoted) => quoted.split("\",").next().unwrap_or(quoted),
-                    None => line.split(',').next().unwrap_or(line),
+/// The entries of a RECORD: `path,hash,size`, CSV with `"` quoting. The size
+/// is `None` when the column is empty (the RECORD itself, bytecode).
+fn parse_record(text: &str) -> Vec<(String, Option<u64>)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (path, rest) = if let Some(quoted) = line.strip_prefix('"') {
+            let mut path = String::new();
+            let mut chars = quoted.char_indices().peekable();
+            let mut end = quoted.len();
+            while let Some((i, c)) = chars.next() {
+                if c == '"' {
+                    if matches!(chars.peek(), Some((_, '"'))) {
+                        path.push('"');
+                        chars.next();
+                    } else {
+                        end = i + 1;
+                        break;
+                    }
+                } else {
+                    path.push(c);
                 }
-            } else {
-                line.trim()
-            };
-            let first = entry.split('/').next().unwrap_or(entry);
-            if first.is_empty() || first == ".." {
-                continue;
             }
-            owned.push(first.to_string());
-            // A `top_level.txt` name is a module: its file may be `name.py`.
-            if !is_record {
-                owned.push(format!("{first}.py"));
+            (path, quoted.get(end..).unwrap_or(""))
+        } else {
+            match line.split_once(',') {
+                Some((p, r)) => (p.to_string(), r),
+                None => (line.to_string(), ""),
             }
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let size = rest
+            .rsplit(',')
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        out.push((path, size));
+    }
+    out
+}
+
+/// `path` as a RECORD writes it (relative to `base`, `..` allowed) as parts
+/// below the environment root; `None` when it leaves the environment.
+fn resolve_below(base: &[String], path: &str) -> Option<Vec<String>> {
+    let mut parts: Vec<String> = base.to_vec();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c.to_string()),
         }
     }
-    Ok(found.then_some(owned))
+    Some(parts)
+}
+
+/// Names the environment tool makes in `bin`.
+fn is_environment_script(name: &str) -> bool {
+    const FIXED: [&str; 15] = [
+        "python",
+        "python3",
+        "pythonw",
+        "\u{1D70B}thon",
+        "activate",
+        "activate.csh",
+        "activate.fish",
+        "activate.nu",
+        "activate.ps1",
+        "activate.bat",
+        "activate.xsh",
+        "Activate.ps1",
+        "activate_this.py",
+        "deactivate.bat",
+        "pydoc.bat",
+    ];
+    if FIXED.contains(&name) {
+        return true;
+    }
+    // python3.12, pip, pip3, pip3.12
+    let versioned = |prefix: &str| {
+        name.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('3').is_some_and(|r| {
+                    r.is_empty()
+                        || r.strip_prefix('.').is_some_and(|v| {
+                            !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit() || c == b't')
+                        })
+                })
+        })
+    };
+    versioned("python") || versioned("pip")
+}
+
+/// The names and metadata of what a folder holds.
+type DirEntries = Vec<(String, fs::Metadata)>;
+
+/// Walks `dir` (below the environment root as `parts`) and returns why a file
+/// in it is not accounted for, or `None` when all are.
+fn account_for(
+    dir: &Path,
+    parts: &[String],
+    claims: &HashMap<Vec<String>, Option<u64>>,
+    read_dir: &dyn Fn(&Path) -> Result<DirEntries, Doubt>,
+    files: &mut usize,
+) -> Result<Option<String>, Doubt> {
+    for (name, meta) in read_dir(dir)? {
+        let mut here = parts.to_vec();
+        here.push(name.clone());
+        let shown = here.join("/");
+        if meta.is_dir() {
+            if let Some(why) = account_for(&dir.join(&name), &here, claims, read_dir, files)? {
+                return Ok(Some(why));
+            }
+            continue;
+        }
+        *files += 1;
+        if let Some(size) = claims.get(&here) {
+            if meta.is_file() && size.is_some_and(|s| s != meta.len()) {
+                return Ok(Some(format!(
+                    "{shown} is {} bytes but its package's RECORD says {}: it was edited by hand",
+                    meta.len(),
+                    size.unwrap_or(0)
+                )));
+            }
+            continue;
+        }
+        // Bytecode of a file that is listed.
+        if parts.last().map(String::as_str) == Some("__pycache__") && name.ends_with(".pyc") {
+            if let Some(module) = name.split('.').next().filter(|m| !m.is_empty()) {
+                let mut source = parts[..parts.len() - 1].to_vec();
+                source.push(format!("{module}.py"));
+                if claims.contains_key(&source) {
+                    continue;
+                }
+            }
+        }
+        // Made by the environment tool itself.
+        let made_by_environment = match here.as_slice() {
+            [bin, script] if bin == "bin" => is_environment_script(script),
+            [lib, _, site, file] if lib == "lib" && site == "site-packages" => {
+                matches!(file.as_str(), "_virtualenv.py" | "_virtualenv.pth")
+            }
+            [lib, _, site, pycache, file]
+                if lib == "lib" && site == "site-packages" && pycache == "__pycache__" =>
+            {
+                file.starts_with("_virtualenv.") && file.ends_with(".pyc")
+            }
+            _ => false,
+        };
+        if made_by_environment {
+            continue;
+        }
+        return Ok(Some(format!(
+            "{shown} is in the environment but no installed package lists it and no environment tool makes it (put there by hand?)"
+        )));
+    }
+    Ok(None)
 }
 
 /// The project's own name from `pyproject.toml` (an editable install puts it
@@ -1338,9 +1639,106 @@ mod tests {
             tool = "x"
             names = ["build"]
             command = "make"
+            emptied_by = "make clean"
+            emptied_source = "the Makefile"
         "#;
         let err = RuleSet::parse(text).unwrap_err();
         assert!(err.contains("name alone"), "{err}");
+    }
+
+    #[test]
+    fn a_rule_needs_a_command_that_empties_the_folder_or_a_full_accounting_check() {
+        let head = r#"
+            version = 1
+            skip_inside = []
+            [user_data]
+            names = [".env"]
+            extensions = []
+            prefixes = []
+            [[rebuilt]]
+            id = "tsc"
+            tool = "tsc"
+            names = ["dist"]
+            command = "tsc --build"
+            beside_all = ["tsconfig.json"]
+        "#;
+        // Evidence alone, however good, is not enough: tsc leaves a hand-made file there.
+        let err = RuleSet::parse(head).unwrap_err();
+        assert!(err.contains("emptied_by"), "{err}");
+        // A command with no source, or an empty one, is refused too.
+        let err = RuleSet::parse(&format!("{head}emptied_by = \"tsc --clean\"\n")).unwrap_err();
+        assert!(err.contains("emptied_source"), "{err}");
+        let err = RuleSet::parse(&format!(
+            "{head}emptied_by = \"tsc --clean\"\nemptied_source = \" \"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("emptied_source"), "{err}");
+        assert!(RuleSet::parse(&format!(
+            "{head}emptied_by = \"x\"\nemptied_source = \"docs\"\n"
+        ))
+        .is_ok());
+        // A full-accounting check stands in for the command.
+        assert!(RuleSet::parse(&format!("{head}check = \"pycache_sources\"\n")).is_ok());
+        // A source with no command.
+        assert!(RuleSet::parse(&format!(
+            "{head}emptied_source = \"docs\"\ncheck = \"pycache_sources\"\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn every_shipped_rule_is_kind_a_with_a_source_or_kind_b_with_a_check() {
+        let mut kind_a: Vec<&str> = Vec::new();
+        let mut kind_b: Vec<&str> = Vec::new();
+        for rule in &rules().unwrap().rebuilt {
+            match (&rule.emptied_by, rule.check) {
+                (Some(by), _) => {
+                    assert!(!by.trim().is_empty(), "{}", rule.id);
+                    assert!(
+                        rule.emptied_source.as_deref().is_some_and(|s| s.len() > 20),
+                        "{} needs a source for what {by} does",
+                        rule.id
+                    );
+                    kind_a.push(&rule.id);
+                }
+                (None, Some(_)) => kind_b.push(&rule.id),
+                (None, None) => panic!("{} is neither kind a nor kind b", rule.id),
+            }
+        }
+        assert_eq!(
+            kind_a,
+            [
+                "node_modules-npm",
+                "target-cargo",
+                "target-maven",
+                "build-gradle"
+            ]
+        );
+        assert_eq!(
+            kind_b,
+            [
+                "venv-uv",
+                "venv-poetry",
+                "venv-pdm",
+                "venv-pipenv",
+                "venv-pip-requirements",
+                "pycache"
+            ]
+        );
+        // Tools whose command does not empty the folder have no rule.
+        for id in [
+            "typescript-output",
+            "build-cmake",
+            "build-meson",
+            "node_modules-pnpm",
+            "node_modules-yarn-classic",
+            "node_modules-yarn-berry",
+            "next",
+            "pytest-cache",
+            "gradle-project-cache",
+        ] {
+            assert!(!rules().unwrap().rebuilt.iter().any(|r| r.id == id), "{id}");
+        }
     }
 
     #[test]
@@ -1357,6 +1755,8 @@ mod tests {
             tool = "x"
             names = ["build"]
             command = "make"
+            emptied_by = "make clean"
+            emptied_source = "the Makefile"
             beside_none_of = ["README"]
         "#;
         assert!(RuleSet::parse(text).is_err());
@@ -1374,7 +1774,7 @@ mod tests {
         "#;
         let rule = |extra: &str| {
             format!(
-                "{head}[[rebuilt]]\nid = \"a\"\ntool = \"x\"\nnames = [\"build\"]\ncommand = \"make\"\nbeside_all = [\"Makefile\"]\n{extra}"
+                "{head}[[rebuilt]]\nid = \"a\"\ntool = \"x\"\nnames = [\"build\"]\ncommand = \"make\"\nemptied_by = \"make clean\"\nemptied_source = \"the Makefile\"\nbeside_all = [\"Makefile\"]\n{extra}"
             )
         };
         assert!(RuleSet::parse(&rule("")).is_ok());
@@ -1387,7 +1787,7 @@ mod tests {
         assert!(RuleSet::parse(&rule("check = \"made_up\"")).is_err());
         assert!(RuleSet::parse(&rule("user_data_depth = 0")).is_err());
         let twice = format!(
-            "{}\n[[rebuilt]]\nid = \"a\"\ntool = \"y\"\nnames = [\"dist\"]\ncommand = \"make\"\nbeside_all = [\"Makefile\"]\n",
+            "{}\n[[rebuilt]]\nid = \"a\"\ntool = \"y\"\nnames = [\"dist\"]\ncommand = \"make\"\nemptied_by = \"make clean\"\nemptied_source = \"the Makefile\"\nbeside_all = [\"Makefile\"]\n",
             rule("")
         );
         assert!(RuleSet::parse(&twice).unwrap_err().contains("duplicate"));
@@ -1410,6 +1810,8 @@ mod tests {
             tool = "zig"
             names = ["zig-out"]
             command = "zig build"
+            emptied_by = "rm -rf zig-out"
+            emptied_source = "the zig build system removes zig-out on `zig build uninstall`"
             beside_all = ["build.zig"]
             inside_one_of = ["bin/"]
         "#;
@@ -1493,7 +1895,7 @@ mod tests {
                 }
                 t.file(&format!("{inside}/mod.cpython-311.pyc"), "x");
             }
-            Some(Check::PythonPackagesListed) => {
+            Some(Check::VenvAccounted) => {
                 let site = format!("{inside}/lib/python3.11/site-packages");
                 installed_package(t, &site, "requests-2.0");
                 installed_package(t, &site, "pip-24.0");
@@ -1547,7 +1949,7 @@ mod tests {
             }
             match rule.check {
                 Some(Check::PycacheSources) => drops.push("<source>".into()),
-                Some(Check::PythonPackagesListed) => drops.push("<hand-installed>".into()),
+                Some(Check::VenvAccounted) => drops.push("<hand-installed>".into()),
                 None => {}
             }
             assert!(!drops.is_empty(), "{} asks for nothing", rule.id);
@@ -1642,28 +2044,20 @@ mod tests {
     }
 
     #[test]
-    fn pnpm_and_yarn_projects_name_their_own_commands() {
+    fn pnpm_and_yarn_projects_are_unknown_because_their_install_does_not_empty_node_modules() {
         let cases = [
-            (
-                "pnpm-lock.yaml",
-                ".modules.yaml",
-                "pnpm install --frozen-lockfile",
-            ),
-            (
-                "yarn.lock",
-                ".yarn-integrity",
-                "yarn install --frozen-lockfile",
-            ),
-            ("yarn.lock", ".yarn-state.yml", "yarn install --immutable"),
+            ("pnpm-lock.yaml", ".modules.yaml"),
+            ("yarn.lock", ".yarn-integrity"),
+            ("yarn.lock", ".yarn-state.yml"),
         ];
-        for (lock, marker, command) in cases {
+        for (lock, marker) in cases {
             let t = Tree::new();
             t.file("app/package.json", "{}")
                 .file(&format!("app/{lock}"), "x")
                 .file(&format!("app/node_modules/{marker}"), "x");
-            assert_eq!(
-                rebuilt(t.judge("app/node_modules")).rebuild_command,
-                command
+            assert_unknown(
+                t.judge("app/node_modules"),
+                "no package-lock.json or npm-shrinkwrap.json beside it",
             );
         }
     }
@@ -1679,9 +2073,7 @@ mod tests {
         );
         // Every manager is named in what was looked for.
         let detail = kept(t.judge("app/node_modules")).detail;
-        for tool in ["npm", "pnpm", "yarn"] {
-            assert!(detail.contains(tool), "{detail}");
-        }
+        assert!(detail.contains("npm:"), "{detail}");
     }
 
     #[test]
@@ -1703,7 +2095,10 @@ mod tests {
         t.file("b/package.json", "{}")
             .file("b/pnpm-lock.yaml", "x")
             .file("b/node_modules/.package-lock.json", "{}");
-        assert_unknown(t.judge("b/node_modules"), "no .modules.yaml inside it");
+        assert_unknown(
+            t.judge("b/node_modules"),
+            "no package-lock.json or npm-shrinkwrap.json beside it",
+        );
     }
 
     #[test]
@@ -1807,7 +2202,19 @@ mod tests {
         assert_eq!(rebuilt(t.judge("m/target")).rebuild_command, "mvn package");
         t.file("n/pom.xml", "<project/>")
             .file("n/target/readme.txt", "x");
-        assert_unknown(t.judge("n/target"), "no maven-status/");
+        assert_unknown(
+            t.judge("n/target"),
+            "no maven-status/ or maven-archiver/ inside it",
+        );
+        // classes/ and generated-sources/ prove nothing: anything can make them.
+        for weak in ["classes", "generated-sources"] {
+            t.file("w/pom.xml", "<project/>")
+                .dir(&format!("w/target/{weak}"));
+            assert_unknown(t.judge("w/target"), "no maven-status/ or maven-archiver/");
+        }
+        t.dir("a/target/maven-archiver");
+        t.file("a/pom.xml", "<project/>");
+        assert!(matches!(t.judge("a/target"), Verdict::Rebuilt(_)));
     }
 
     // --- virtual environments ------------------------------------------------
@@ -1828,53 +2235,207 @@ mod tests {
             );
     }
 
-    #[test]
-    fn a_package_copied_into_site_packages_by_hand_makes_the_venv_unknown() {
+    const SITE: &str = "p/.venv/lib/python3.12/site-packages";
+
+    fn rebuilt_venv() -> Tree {
         let t = Tree::new();
         locked_project(&t);
         venv(&t, "p/.venv", &["requests-2.0"]);
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        t
+    }
+
+    #[test]
+    fn a_package_copied_into_site_packages_by_hand_makes_the_venv_unknown() {
+        let t = rebuilt_venv();
         // A folder and a lone module nobody installed.
-        t.file(
-            "p/.venv/lib/python3.12/site-packages/mything/__init__.py",
-            "x",
-        );
-        assert_unknown(t.judge("p/.venv"), "mything");
-        assert_unknown(t.judge("p/.venv"), "copied in by hand");
-        fs::remove_dir_all(t.path("p/.venv/lib/python3.12/site-packages/mything")).unwrap();
-        t.file("p/.venv/lib/python3.12/site-packages/helper.py", "x");
+        t.file(&format!("{SITE}/mything/__init__.py"), "x");
+        assert_unknown(t.judge("p/.venv"), "mything/__init__.py");
+        assert_unknown(t.judge("p/.venv"), "no installed package lists it");
+        fs::remove_dir_all(t.path(&format!("{SITE}/mything"))).unwrap();
+        t.file(&format!("{SITE}/helper.py"), "x");
         assert_unknown(t.judge("p/.venv"), "helper.py");
     }
 
     #[test]
-    fn what_a_venv_makes_for_itself_and_pycache_are_not_stray() {
-        let t = Tree::new();
-        locked_project(&t);
-        venv(&t, "p/.venv", &["requests-2.0"]);
-        let site = "p/.venv/lib/python3.12/site-packages";
-        t.file(&format!("{site}/_virtualenv.py"), "x")
-            .file(&format!("{site}/_virtualenv.pth"), "x")
-            .file(&format!("{site}/distutils-precedence.pth"), "x")
-            .file(&format!("{site}/__pycache__/a.pyc"), "x");
+    fn a_hand_made_file_inside_an_installed_package_makes_the_venv_unknown() {
+        let t = rebuilt_venv();
+        t.file(&format!("{SITE}/requests/patch_notes.txt"), "mine");
+        assert_unknown(t.judge("p/.venv"), "requests/patch_notes.txt");
+    }
+
+    #[test]
+    fn a_file_hand_edited_after_install_makes_the_venv_unknown() {
+        let t = rebuilt_venv();
+        // RECORD says 1 byte.
+        t.file(&format!("{SITE}/requests/__init__.py"), "patched = True\n");
+        let detail = kept(t.judge("p/.venv")).detail;
+        assert!(detail.contains("edited by hand"), "{detail}");
+        assert!(detail.contains("requests/__init__.py"), "{detail}");
+    }
+
+    #[test]
+    fn a_script_or_folder_dropped_in_the_environment_makes_the_venv_unknown() {
+        let t = rebuilt_venv();
+        // venv/bin/deploy.sh
+        t.file("p/.venv/bin/deploy.sh", "#!/bin/sh\n");
+        assert_unknown(t.judge("p/.venv"), "bin/deploy.sh");
+        fs::remove_file(t.path("p/.venv/bin/deploy.sh")).unwrap();
+        // venv/myproject/app.py
+        t.file("p/.venv/myproject/app.py", "x = 1");
+        assert_unknown(
+            t.judge("p/.venv"),
+            "myproject is at the top of the environment",
+        );
+        fs::remove_dir_all(t.path("p/.venv/myproject")).unwrap();
+        // a file at the top, and something odd in lib/
+        t.file("p/.venv/notes.txt", "mine");
+        assert_unknown(t.judge("p/.venv"), "notes.txt is at the top");
+        fs::remove_file(t.path("p/.venv/notes.txt")).unwrap();
+        t.file("p/.venv/lib/python3.12/data.csv", "x");
+        assert_unknown(t.judge("p/.venv"), "lib/python3.12/data.csv");
+        fs::remove_file(t.path("p/.venv/lib/python3.12/data.csv")).unwrap();
+        t.file("p/.venv/lib/mine/x.py", "x");
+        assert_unknown(t.judge("p/.venv"), "lib/mine");
+        fs::remove_dir_all(t.path("p/.venv/lib/mine")).unwrap();
+        // include/ files only when a package lists them
+        t.file("p/.venv/include/mine.h", "x");
+        assert_unknown(t.judge("p/.venv"), "include/mine.h");
+        fs::remove_file(t.path("p/.venv/include/mine.h")).unwrap();
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
     }
 
     #[test]
-    fn a_dist_info_with_no_file_list_makes_the_venv_unknown() {
-        let t = Tree::new();
-        locked_project(&t);
-        venv(&t, "p/.venv", &["requests-2.0"]);
-        fs::remove_file(
-            t.path("p/.venv/lib/python3.12/site-packages/requests-2.0.dist-info/RECORD"),
-        )
-        .unwrap();
-        assert_unknown(t.judge("p/.venv"), "no RECORD or top_level.txt");
-        // A top_level.txt names what it owns instead.
+    fn what_an_environment_tool_makes_itself_is_accounted_for() {
+        let t = rebuilt_venv();
+        for top in ["pyvenv.cfg", ".gitignore", "CACHEDIR.TAG", ".lock"] {
+            t.file(&format!("p/.venv/{top}"), "x");
+        }
+        std::os::unix::fs::symlink("lib", t.path("p/.venv/lib64")).unwrap();
+        for script in [
+            "activate",
+            "activate.fish",
+            "activate.nu",
+            "activate.xsh",
+            "Activate.ps1",
+            "activate_this.py",
+            "pip",
+            "pip3",
+            "pip3.12",
+            "pydoc.bat",
+            "python3.12",
+        ] {
+            t.file(&format!("p/.venv/bin/{script}"), "x");
+        }
+        std::os::unix::fs::symlink("python3", t.path("p/.venv/bin/python")).unwrap();
+        t.file(&format!("{SITE}/_virtualenv.py"), "x")
+            .file(&format!("{SITE}/_virtualenv.pth"), "x")
+            .file(
+                &format!("{SITE}/__pycache__/_virtualenv.cpython-312.pyc"),
+                "x",
+            )
+            // Python writes bytecode of a listed file when it imports it.
+            .file(
+                &format!("{SITE}/requests/__pycache__/__init__.cpython-312.pyc"),
+                "x",
+            )
+            .dir("p/.venv/include/site");
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // lib64 that is not the usual link to lib, a link nobody makes, and
+        // bytecode of a file nobody lists are not.
+        fs::remove_file(t.path("p/.venv/lib64")).unwrap();
+        std::os::unix::fs::symlink("/etc", t.path("p/.venv/lib64")).unwrap();
+        assert_unknown(t.judge("p/.venv"), "lib64");
+        fs::remove_file(t.path("p/.venv/lib64")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", t.path("p/.venv/bin/deploy")).unwrap();
+        assert_unknown(t.judge("p/.venv"), "bin/deploy");
+        fs::remove_file(t.path("p/.venv/bin/deploy")).unwrap();
+        t.file(&format!("{SITE}/__pycache__/helper.cpython-312.pyc"), "x");
+        assert_unknown(t.judge("p/.venv"), "helper.cpython-312.pyc");
+    }
+
+    #[test]
+    fn share_and_etc_are_accepted_only_when_a_package_lists_what_is_in_them() {
+        let t = rebuilt_venv();
+        t.file("p/.venv/share/doc/readme.txt", "x");
+        assert_unknown(t.judge("p/.venv"), "share is at the top");
+        // A package lists it (paths in RECORD climb out of site-packages).
         t.file(
-            "p/.venv/lib/python3.12/site-packages/requests-2.0.dist-info/top_level.txt",
-            "requests\n",
+            &format!("{SITE}/requests-2.0.dist-info/RECORD"),
+            "requests/__init__.py,sha256=x,1\nrequests-2.0.dist-info/RECORD,,\n../../../share/doc/readme.txt,sha256=x,1\n",
         );
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // ...and one more file there that it does not list.
+        t.file("p/.venv/share/doc/mine.txt", "x");
+        assert_unknown(t.judge("p/.venv"), "share/doc/mine.txt");
+        fs::remove_file(t.path("p/.venv/share/doc/mine.txt")).unwrap();
+        // A RECORD cannot vouch for a file outside the environment.
+        t.file(
+            &format!("{SITE}/requests-2.0.dist-info/RECORD"),
+            "requests/__init__.py,sha256=x,1\n../../../../../../etc/passwd,,\n",
+        );
+        assert_unknown(t.judge("p/.venv"), "share is at the top");
+    }
+
+    #[test]
+    fn editable_installs_are_accounted_for_only_through_their_record() {
+        let t = rebuilt_venv();
+        // What uv and pip leave for an editable install: a .pth (or a finder
+        // module) and direct_url.json, all in the project's own RECORD.
+        t.file(&format!("{SITE}/__editable__.proj-0.1.pth"), "/src/proj\n")
+            .file(&format!("{SITE}/__editable___proj_0_1_finder.py"), "x")
+            .file(
+                &format!("{SITE}/requests-2.0.dist-info/direct_url.json"),
+                "{}",
+            );
+        t.file(
+            &format!("{SITE}/requests-2.0.dist-info/RECORD"),
+            "requests/__init__.py,sha256=x,1\nrequests-2.0.dist-info/RECORD,,\n__editable__.proj-0.1.pth,sha256=x,10\n__editable___proj_0_1_finder.py,sha256=x,1\nrequests-2.0.dist-info/direct_url.json,sha256=x,2\n",
+        );
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // A .pth nobody installed can put any folder on the path: hand-made.
+        t.file(&format!("{SITE}/mypaths.pth"), "/home/me/code\n");
+        assert_unknown(t.judge("p/.venv"), "mypaths.pth");
+        fs::remove_file(t.path(&format!("{SITE}/mypaths.pth"))).unwrap();
+        // The legacy `setup.py develop` leftovers have no RECORD.
+        t.file(&format!("{SITE}/proj.egg-link"), "/src/proj\n");
+        assert_unknown(t.judge("p/.venv"), "proj.egg-link");
+        fs::remove_file(t.path(&format!("{SITE}/proj.egg-link"))).unwrap();
+        t.file(&format!("{SITE}/old.egg-info/PKG-INFO"), "x");
+        assert_unknown(t.judge("p/.venv"), "old.egg-info");
+    }
+
+    #[test]
+    fn a_dist_info_with_no_file_list_makes_the_venv_unknown() {
+        let t = rebuilt_venv();
+        fs::remove_file(t.path(&format!("{SITE}/requests-2.0.dist-info/RECORD"))).unwrap();
+        assert_unknown(t.judge("p/.venv"), "requests-2.0.dist-info has no RECORD");
+        // top_level.txt does not account for files: only RECORD does.
+        t.file(
+            &format!("{SITE}/requests-2.0.dist-info/top_level.txt"),
+            "requests\n",
+        );
+        assert_unknown(t.judge("p/.venv"), "has no RECORD");
+    }
+
+    #[test]
+    fn record_paths_with_commas_and_quotes_are_read() {
+        let rows =
+            parse_record("a/b.py,sha256=x,12\n\"c,d/e.py\",sha256=y,3\n\"q\"\"x.py\",,\nf.py,,\n");
+        assert_eq!(
+            rows,
+            [
+                ("a/b.py".to_string(), Some(12)),
+                ("c,d/e.py".to_string(), Some(3)),
+                ("q\"x.py".to_string(), None),
+                ("f.py".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            resolve_below(&["lib".into(), "p".into(), "site".into()], "../../../bin/x"),
+            Some(vec!["bin".to_string(), "x".to_string()])
+        );
+        assert_eq!(resolve_below(&["lib".into()], "../../x"), None);
     }
 
     #[test]
@@ -2017,16 +2578,17 @@ mod tests {
         assert_unknown(t.judge("d/__pycache__"), "not a plain file");
     }
 
-    // --- .gradle, .next, .pytest_cache ---------------------------------------
+    // --- .gradle, .next, .pytest_cache: no rule ------------------------------
 
     #[test]
-    fn a_project_gradle_cache_is_rebuilt_but_gradles_user_home_is_never_deleted() {
+    fn a_project_gradle_cache_is_unknown_and_gradles_user_home_is_gone_for_ever() {
         let t = Tree::new();
+        // `gradle clean` deletes build/, not .gradle: no command empties it.
         t.file("proj/build.gradle", "x")
             .dir("proj/.gradle/buildOutputCleanup");
-        assert_eq!(
-            rebuilt(t.judge("proj/.gradle")).rebuild_command,
-            "gradle build"
+        assert_unknown(
+            t.judge("proj/.gradle"),
+            "no rule covers folders named .gradle",
         );
 
         // ~/.gradle: settings, credentials and init scripts written by hand.
@@ -2036,61 +2598,69 @@ mod tests {
         t.file("home2/.gradle/init.d/x.gradle", "x")
             .dir("home2/.gradle/wrapper");
         assert_gone(t.judge("home2/.gradle"), "init.d/");
-        // A user home with only caches and a build file beside it by chance.
-        t.file("home3/build.gradle", "x")
-            .dir("home3/.gradle/caches")
-            .dir("home3/.gradle/buildOutputCleanup");
-        assert_unknown(t.judge("home3/.gradle"), "caches/ is inside it");
-        // No build file beside: unknown.
-        t.dir("lone/.gradle/buildOutputCleanup");
-        assert_unknown(t.judge("lone/.gradle"), "no build.gradle");
     }
 
     #[test]
-    fn next_and_pytest_caches_are_rebuilt_only_with_their_tools_marker() {
+    fn next_and_pytest_caches_are_unknown_because_no_ordinary_command_empties_them() {
+        // `next build` keeps .next/cache; `pytest --cache-clear` keeps README.md,
+        // .gitignore and CACHEDIR.TAG: a hand-made file there would survive.
         let t = Tree::new();
         t.file("web/package.json", "{}")
             .file("web/.next/BUILD_ID", "x");
-        assert_eq!(rebuilt(t.judge("web/.next")).rebuild_command, "next build");
-        t.file("web2/.next/BUILD_ID", "x");
-        assert_unknown(t.judge("web2/.next"), "no package.json beside it");
-        t.file("web3/package.json", "{}")
-            .file("web3/.next/notes.md", "mine");
-        assert_unknown(t.judge("web3/.next"), "BUILD_ID");
-
+        assert_unknown(t.judge("web/.next"), "no rule covers folders named .next");
         t.file(
             "t/.pytest_cache/CACHEDIR.TAG",
             "Signature: 8a477f597d28d172789f06886806bc55",
         )
         .dir("t/.pytest_cache/v/cache");
-        assert_eq!(
-            rebuilt(t.judge("t/.pytest_cache")).rebuild_command,
-            "pytest"
+        assert_unknown(
+            t.judge("t/.pytest_cache"),
+            "no rule covers folders named .pytest_cache",
         );
-        t.file("u/.pytest_cache/todo.txt", "mine");
-        assert_unknown(t.judge("u/.pytest_cache"), "no CACHEDIR.TAG inside it");
     }
 
     // --- build and dist: generic names --------------------------------------
 
     #[test]
-    fn build_folders_need_their_tools_marker() {
+    fn gradle_build_needs_a_marker_only_gradles_compile_tasks_write() {
         let t = Tree::new();
-        t.file("g/build.gradle", "x").dir("g/build/classes");
-        assert_eq!(rebuilt(t.judge("g/build")).rebuild_command, "gradle build");
+        for marker in ["classes", "intermediates", "kotlin"] {
+            t.file(&format!("g-{marker}/build.gradle"), "x")
+                .dir(&format!("g-{marker}/build/{marker}"));
+            let r = rebuilt(t.judge(&format!("g-{marker}/build")));
+            assert_eq!(r.rebuild_command, "gradle build");
+            // Kind (a): the evidence names the command that also empties it.
+            assert!(
+                r.evidence.contains("`gradle clean` also empties"),
+                "{}",
+                r.evidence
+            );
+        }
+        // libs/, tmp/ and generated/ can be made by anyone.
+        for weak in ["libs", "tmp", "generated"] {
+            t.file(&format!("w-{weak}/build.gradle"), "x")
+                .file(&format!("w-{weak}/build/{weak}/only.jar"), "x");
+            assert_unknown(
+                t.judge(&format!("w-{weak}/build")),
+                "no classes/, intermediates/ or kotlin/ inside it",
+            );
+        }
+    }
+
+    #[test]
+    fn cmake_meson_and_tsc_output_folders_are_unknown_because_their_tools_do_not_empty_them() {
+        let t = Tree::new();
         t.file("c/CMakeLists.txt", "x")
-            .file("c/build/CMakeCache.txt", "x");
-        assert!(rebuilt(t.judge("c/build"))
-            .rebuild_command
-            .contains("cmake"));
+            .file("c/build/CMakeCache.txt", "x")
+            .file("c/build/my_toolchain.cmake", "mine");
+        assert_unknown(t.judge("c/build"), "gradle: no build.gradle");
         t.file("m/meson.build", "x").dir("m/build/meson-private");
-        assert!(rebuilt(t.judge("m/build"))
-            .rebuild_command
-            .contains("meson"));
+        assert_unknown(t.judge("m/build"), "gradle: no build.gradle");
         t.file("ts/package.json", "{}")
             .file("ts/tsconfig.json", "{}")
-            .file("ts/dist/tsconfig.tsbuildinfo", "{}");
-        assert_eq!(rebuilt(t.judge("ts/dist")).rebuild_command, "tsc --build");
+            .file("ts/dist/tsconfig.tsbuildinfo", "{}")
+            .file("ts/dist/logo.psd", "mine");
+        assert_unknown(t.judge("ts/dist"), "no rule covers folders named dist");
     }
 
     #[test]
@@ -2099,20 +2669,23 @@ mod tests {
         // package.json beside: some script may write dist/, may not.
         t.file("js/package.json", "{}")
             .file("js/dist/bundle.js", "x");
-        assert_unknown(t.judge("js/dist"), "no tsconfig.json beside it");
+        assert_unknown(t.judge("js/dist"), "no rule covers folders named dist");
         t.file("js/build/out.js", "x");
         assert_unknown(t.judge("js/build"), "Looked for");
         // Python release files.
         t.file("py/pyproject.toml", "[project]\nname='x'\n")
             .file("py/dist/x-1.0-py3-none-any.whl", "x");
-        assert_unknown(t.judge("py/dist"), "Looked for");
+        assert_unknown(t.judge("py/dist"), "no rule covers folders named dist");
         // A gradle build file beside, but nothing in build/ shows gradle wrote it.
         t.file("g/build.gradle", "x")
             .file("g/build/my-release-notes.txt", "mine");
-        assert_unknown(t.judge("g/build"), "no classes/");
+        assert_unknown(t.judge("g/build"), "no classes/, intermediates/ or kotlin/");
         // Nothing at all.
         t.dir("bare/build");
-        assert_unknown(t.judge("bare/build"), "no CMakeLists.txt beside it");
+        assert_unknown(
+            t.judge("bare/build"),
+            "no build.gradle or build.gradle.kts beside it",
+        );
     }
 
     #[test]
@@ -2120,14 +2693,13 @@ mod tests {
         let t = Tree::new();
         t.dir("p/node_modules");
         let detail = kept(t.judge("p/node_modules")).detail;
-        // The four managers share one reason: it is told once, with all names.
         assert_eq!(
             detail.matches("no package.json beside it").count(),
             1,
             "{detail}"
         );
         assert!(
-            detail.contains("npm, pnpm, yarn, yarn (berry): no package.json beside it"),
+            detail.contains("npm: no package.json beside it"),
             "{detail}"
         );
     }
@@ -2198,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn a_venv_holding_a_hand_made_file_next_to_site_packages_is_gone_for_ever() {
+    fn a_venv_holding_a_hand_made_file_next_to_site_packages_is_kept() {
         let t = Tree::new();
         t.file("p/pyproject.toml", "[project]\nname = \"proj\"\n")
             .file(
@@ -2208,7 +2780,8 @@ mod tests {
         venv(&t, "p/.venv", &["requests-2.0"]);
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
         t.file("p/.venv/lib/python3.12/prod.db", "x");
-        assert_gone(t.judge("p/.venv"), "prod.db");
+        // The whole-folder accounting stops it before the user-data search.
+        assert_unknown(t.judge("p/.venv"), "lib/python3.12/prod.db");
     }
 
     #[test]
