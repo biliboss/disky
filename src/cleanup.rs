@@ -285,14 +285,21 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
              name TEXT NOT NULL
          );",
     )?;
-    {
-        let mut app = conn.appender("_cleanup_targets")?;
-        for (path, name) in &target_dirs {
-            let lo = format!("{}/", path);
-            let hi = format!("{}0", path);
-            app.append_row(duckdb::params![path, lo, hi, name])?;
+    // Multi-row INSERT, not an Appender: DuckDB refuses Appender writes on a
+    // read-only database even for a TEMP table, and snapshots open read-only.
+    for chunk in target_dirs.chunks(200) {
+        let placeholders = vec!["(?, ?, ?, ?)"; chunk.len()].join(", ");
+        let mut values: Vec<String> = Vec::with_capacity(chunk.len() * 4);
+        for (path, name) in chunk {
+            values.push(path.clone());
+            values.push(format!("{}/", path));
+            values.push(format!("{}0", path));
+            values.push(name.clone());
         }
-        app.flush()?;
+        conn.execute(
+            &format!("INSERT INTO _cleanup_targets VALUES {placeholders}"),
+            duckdb::params_from_iter(values.iter()),
+        )?;
     }
 
     // Stage 3: one grouped range-join. DuckDB plans this as an IEJoin
