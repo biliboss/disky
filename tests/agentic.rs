@@ -1341,6 +1341,13 @@ mod cleanup_links {
             let root = fs::canonicalize(tmp.path()).unwrap();
             Sandbox { _tmp: tmp, root }
         }
+        /// The temp folder exactly as the OS names it. On macOS that is
+        /// `/var/folders/…`, and `/var` is a link into `/private`.
+        fn not_canonicalized() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_path_buf();
+            Sandbox { _tmp: tmp, root }
+        }
         fn dir(&self, rel: &str) -> PathBuf {
             let p = self.root.join(rel);
             fs::create_dir_all(&p).unwrap();
@@ -1411,6 +1418,14 @@ mod cleanup_links {
                     != fs::metadata(&sb.root).unwrap().dev() =>
             {
                 Some(v)
+            }
+            _ if std::env::var_os("CI").is_some() => {
+                // CI has a second volume (ext4 disk against tmpfs /dev/shm).
+                // A skip there would let these tests pass without running.
+                panic!(
+                    "CI: /dev/shm and {} are not on different devices; the second-volume tests cannot run",
+                    sb.root.display()
+                );
             }
             _ => {
                 eprintln!(
@@ -1573,6 +1588,59 @@ mod cleanup_links {
                 !gone,
                 "{label}: folder presence"
             );
+        }
+    }
+
+    #[test]
+    fn same_volume_link_at_the_path_itself_is_kept_because_deleting_it_frees_nothing() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("proj/node_modules");
+            let target = sb.filled("elsewhere");
+            sb.scan(&sb.root.join("proj"));
+            fs::remove_dir_all(sb.root.join("proj/node_modules")).unwrap();
+            symlink(&target, sb.root.join("proj/node_modules")).unwrap();
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert_nothing_counted(&v);
+            let kept = &v["kept"][0];
+            assert_eq!(kept["reason"], "path_is_link", "{label}: {v}");
+            assert_eq!(
+                kept["link"],
+                sb.root
+                    .join("proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert_eq!(kept["real_path"], target.display().to_string().as_str());
+            assert!(target.join("big.js").exists(), "{label}: target untouched");
+            assert!(
+                fs::symlink_metadata(sb.root.join("proj/node_modules")).is_ok(),
+                "{label}: the link stays where it was"
+            );
+        }
+    }
+
+    /// On macOS `/var` (where temp folders live) is a link into `/private`,
+    /// on another volume than `/`. Paths through it must still be cleaned.
+    #[test]
+    fn a_temp_path_that_is_not_canonicalized_is_cleaned() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::not_canonicalized();
+            sb.filled("proj/node_modules");
+            sb.scan(&sb.root.join("proj"));
+
+            let v = sb.cleanup(mode, &[], &sb.home());
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+            let gone = mode.contains(&"--apply");
+            assert_eq!(
+                v["removed"].as_array().unwrap().len(),
+                usize::from(gone),
+                "{label}: {v}"
+            );
+            assert_eq!(sb.root.join("proj/node_modules").exists(), !gone, "{label}");
         }
     }
 
