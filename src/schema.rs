@@ -147,7 +147,7 @@ fn records() -> Value {
         "Scalar":     { "bytes": "u64", "files": "u64" },
         "Snapshot":   { "path": "string", "id": "string?", "bytes": "u64" },
         "CleanupHit":      { "category": "string", "path": "string", "bytes": "u64", "files": "u64", "link": "string? (outermost symlink on the way to path, same volume only)", "real_path": "string? (where path really is; present with link)" },
-        "Kept":            { "path": "string", "reason": "link_to_other_volume|unresolvable|changed_since_listing", "detail": "string", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)" },
+        "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing", "detail": "string", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)" },
         "CategorySummary": { "category": "string", "paths": "u64", "bytes": "u64", "files": "u64" },
         "DiffRow":    { "path": "string", "kind": "added|removed|grew|shrank", "size_a": "u64", "size_b": "u64", "delta": "i64" },
         "GrowthRow":  { "path": "string", "kind": "grew|shrank|added|removed", "size_a": "u64", "size_b": "u64", "delta_bytes": "i64", "rate_bytes_per_day": "f64", "days_between": "f64" },

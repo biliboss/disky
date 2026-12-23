@@ -22,6 +22,11 @@ pub enum KeepReason {
     /// A symlink on the way to the path leads to a different volume than the
     /// folder holding the link. Deleting would reach into that other volume.
     LinkToOtherVolume,
+    /// The path itself is a symlink that stays on the same volume. Deleting
+    /// or moving it would only remove the link, so nothing would be freed and
+    /// the reported bytes would be wrong. (A link in a folder *above* the
+    /// path is fine: the delete lands on the real folder.)
+    PathIsLink,
     /// The path, or a link on the way to it, could not be read or resolved
     /// (missing, dangling link, permission denied, link loop). Kept because
     /// nothing can be said about where a delete would land.
@@ -33,8 +38,9 @@ pub enum KeepReason {
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 3] = [
+    pub const ALL: [KeepReason; 4] = [
         KeepReason::LinkToOtherVolume,
+        KeepReason::PathIsLink,
         KeepReason::Unresolvable,
         KeepReason::ChangedSinceListing,
     ];
@@ -42,6 +48,7 @@ impl KeepReason {
     pub fn as_str(self) -> &'static str {
         match self {
             KeepReason::LinkToOtherVolume => "link_to_other_volume",
+            KeepReason::PathIsLink => "path_is_link",
             KeepReason::Unresolvable => "unresolvable",
             KeepReason::ChangedSinceListing => "changed_since_listing",
         }
@@ -170,6 +177,13 @@ fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept
             kept.link = Some(walked.display().to_string());
             kept
         })?;
+        // macOS keeps /tmp, /var and /etc as links into /private on another
+        // volume (the sealed system volume against the Data volume). They are
+        // plumbing every temp folder goes through, not something the user
+        // linked: let them pass without a report.
+        if is_macos_system_link(&walked, &link_real) {
+            continue;
+        }
         let holder = walked.parent().unwrap_or(&walked);
         let (holder_dev, real_dev) = match (device_of(holder), device_of(&link_real)) {
             (Ok(h), Ok(r)) => (h, r),
@@ -205,6 +219,25 @@ fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept
         outermost_link.get_or_insert_with(|| walked.clone());
     }
 
+    // The path itself is a same-volume link (an other-volume or unreadable one
+    // returned above): deleting it would only unlink it.
+    let path_is_link = std::fs::symlink_metadata(&walked)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if path_is_link {
+        let real_path = std::fs::canonicalize(&walked).ok();
+        let mut kept = Kept::new(
+            path,
+            KeepReason::PathIsLink,
+            format!(
+                "{path} is itself a link; deleting it would only remove the link and free nothing"
+            ),
+        );
+        kept.link = Some(walked.display().to_string());
+        kept.real_path = real_path.map(|p| p.display().to_string());
+        return Err(kept);
+    }
+
     match outermost_link {
         None => Ok(None),
         Some(link) => {
@@ -216,6 +249,16 @@ fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept
             }))
         }
     }
+}
+
+/// `/tmp`, `/var` and `/etc` on macOS, which resolve to `/private/<same name>`.
+/// Exactly these three, and only when they resolve there.
+fn is_macos_system_link(link: &Path, real: &Path) -> bool {
+    matches!(link.to_str(), Some("/tmp" | "/var" | "/etc"))
+        && link
+            .file_name()
+            .map(|name| Path::new("/private").join(name))
+            == Some(real.to_path_buf())
 }
 
 /// The topmost folder on the same device as `real`: its mount point, or close
@@ -364,6 +407,57 @@ mod tests {
     }
 
     #[test]
+    fn same_volume_link_at_the_path_itself_is_kept_as_path_is_link() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real")).unwrap();
+        symlink(t.p("home/real"), t.p("home/node_modules")).unwrap();
+        let dev = t.device_of();
+        let path = t.s("home/node_modules");
+        let Checked::Keep(kept) = check_with(&path, &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::PathIsLink);
+        assert_eq!(kept.link.as_deref(), Some(path.as_str()));
+        assert_eq!(kept.real_path, Some(t.s("home/real")));
+    }
+
+    #[test]
+    fn link_above_and_link_at_the_path_itself_on_the_same_volume_is_kept_as_path_is_link() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/inner")).unwrap();
+        symlink(t.p("home/real"), t.p("home/alias")).unwrap();
+        symlink(t.p("home/real/inner"), t.p("home/real/node_modules")).unwrap();
+        let dev = t.device_of();
+        let Checked::Keep(kept) = check_with(&t.s("home/alias/node_modules"), &dev) else {
+            panic!("expected keep");
+        };
+        assert_eq!(kept.reason, KeepReason::PathIsLink);
+    }
+
+    #[test]
+    fn only_tmp_var_and_etc_resolving_into_private_are_system_links() {
+        for name in ["tmp", "var", "etc"] {
+            let link = PathBuf::from(format!("/{name}"));
+            let real = PathBuf::from(format!("/private/{name}"));
+            assert!(is_macos_system_link(&link, &real), "{name}");
+            // A different target, or another name, is judged like any link.
+            assert!(!is_macos_system_link(&link, Path::new("/Volumes/X/tmp")));
+            assert!(!is_macos_system_link(
+                &link,
+                &PathBuf::from("/private/other")
+            ));
+        }
+        assert!(!is_macos_system_link(
+            Path::new("/home/me/tmp"),
+            Path::new("/private/tmp")
+        ));
+        assert!(!is_macos_system_link(
+            Path::new("/usr"),
+            Path::new("/private/usr")
+        ));
+    }
+
+    #[test]
     fn dangling_link_is_kept_as_unresolvable() {
         let t = Tree::new();
         symlink(t.p("home/nowhere"), t.p("home/node_modules")).unwrap();
@@ -499,6 +593,7 @@ mod tests {
             names,
             [
                 "link_to_other_volume",
+                "path_is_link",
                 "unresolvable",
                 "changed_since_listing"
             ]
