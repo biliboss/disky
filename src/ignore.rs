@@ -1042,9 +1042,13 @@ mod tests {
 
         // Read once: the cache answers after the file is fixed.
         let mut cache = FolderCache::default();
-        assert!(rules.applicable(&[path.clone()], &mut cache).is_err());
+        assert!(rules
+            .applicable(std::slice::from_ref(&path), &mut cache)
+            .is_err());
         fs::write(work.join("proj/.diskyignore"), "x\n").unwrap();
-        assert!(rules.applicable(&[path.clone()], &mut cache).is_err());
+        assert!(rules
+            .applicable(std::slice::from_ref(&path), &mut cache)
+            .is_err());
         assert!(rules
             .applicable(&[path], &mut FolderCache::default())
             .is_ok());
