@@ -13,6 +13,7 @@
 //! [`check_with`] (or for [`from_usage`]); the listing, the apply step, the
 //! JSON and the table pick it up from there.
 
+use crate::git_check::Finding;
 use crate::in_use::Usage;
 use serde::Serialize;
 use std::io;
@@ -45,17 +46,26 @@ pub enum KeepReason {
     /// table could not be read in time, or the path could not be resolved).
     /// Kept: only a positive "nothing found" lets a delete go on.
     InUseUnknown,
+    /// Files under the path are tracked by git (in the index of the repository
+    /// that contains it, and still on disk), or a git repository lives inside
+    /// it. Deleting it would lose work that may exist nowhere else.
+    GitTracked,
+    /// Whether git tracks anything under the path could not be determined
+    /// (git missing, broken repository, refused, timed out, ...).
+    GitUnknown,
 }
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 6] = [
+    pub const ALL: [KeepReason; 8] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
         KeepReason::ChangedSinceListing,
         KeepReason::InUse,
         KeepReason::InUseUnknown,
+        KeepReason::GitTracked,
+        KeepReason::GitUnknown,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -66,6 +76,8 @@ impl KeepReason {
             KeepReason::ChangedSinceListing => "changed_since_listing",
             KeepReason::InUse => "in_use",
             KeepReason::InUseUnknown => "in_use_unknown",
+            KeepReason::GitTracked => "git_tracked",
+            KeepReason::GitUnknown => "git_unknown",
         }
     }
 }
@@ -174,6 +186,42 @@ pub fn from_usage(path: &str, usage: Usage) -> Option<Kept> {
             path,
             KeepReason::InUseUnknown,
             format!("could not tell whether a process is using it: {why}"),
+        )),
+    }
+}
+
+/// The reason to keep `path` given what [`crate::git_check`] found, or `None`
+/// when git has nothing to say about it. `Unknown` is kept too.
+pub fn from_git(path: &str, finding: Finding) -> Option<Kept> {
+    match finding {
+        Finding::Clear => None,
+        Finding::Tracked {
+            count,
+            example,
+            repo,
+        } => Some(Kept::new(
+            path,
+            KeepReason::GitTracked,
+            format!(
+                "{count} {} tracked by git in {} (for example {example}); deleting it would delete {}",
+                if count == 1 { "file is" } else { "files are" },
+                repo.display(),
+                if count == 1 { "it" } else { "them" },
+            ),
+        )),
+        Finding::NestedRepo { repo, bare } => Some(Kept::new(
+            path,
+            KeepReason::GitTracked,
+            format!(
+                "contains a {}git repository at {}; its commits and changes may exist nowhere else",
+                if bare { "bare " } else { "" },
+                repo.display()
+            ),
+        )),
+        Finding::Unknown(why) => Some(Kept::new(
+            path,
+            KeepReason::GitUnknown,
+            format!("could not tell whether git tracks anything in it: {why}"),
         )),
     }
 }
@@ -646,7 +694,9 @@ mod tests {
                 "unresolvable",
                 "changed_since_listing",
                 "in_use",
-                "in_use_unknown"
+                "in_use_unknown",
+                "git_tracked",
+                "git_unknown"
             ]
         );
         for r in KeepReason::ALL {
@@ -705,6 +755,89 @@ mod tests {
             let kept = from_usage("/p", Usage::Unknown("timed out".into())).unwrap();
             assert_eq!(kept.reason, KeepReason::InUseUnknown);
             assert!(kept.detail.contains("timed out"), "{}", kept.detail);
+        }
+    }
+
+    mod git {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[test]
+        fn clear_keeps_nothing() {
+            assert_eq!(from_git("/p", Finding::Clear), None);
+        }
+
+        #[test]
+        fn tracked_detail_has_the_count_an_example_and_the_repository() {
+            let kept = from_git(
+                "/r/build",
+                Finding::Tracked {
+                    count: 3,
+                    example: "build/a.js".into(),
+                    repo: PathBuf::from("/r"),
+                },
+            )
+            .unwrap();
+            assert_eq!(kept.reason, KeepReason::GitTracked);
+            assert!(
+                kept.detail.contains("3 files are tracked by git in /r"),
+                "{}",
+                kept.detail
+            );
+            assert!(kept.detail.contains("build/a.js"), "{}", kept.detail);
+            let one = from_git(
+                "/r/build",
+                Finding::Tracked {
+                    count: 1,
+                    example: "build/a.js".into(),
+                    repo: PathBuf::from("/r"),
+                },
+            )
+            .unwrap();
+            assert!(one.detail.contains("1 file is tracked"), "{}", one.detail);
+        }
+
+        #[test]
+        fn nested_repository_is_git_tracked_with_a_clear_detail() {
+            let kept = from_git(
+                "/p/build",
+                Finding::NestedRepo {
+                    repo: PathBuf::from("/p/build/clone"),
+                    bare: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(kept.reason, KeepReason::GitTracked);
+            assert!(
+                kept.detail.contains("git repository at /p/build/clone"),
+                "{}",
+                kept.detail
+            );
+            assert!(kept.detail.contains("nowhere else"), "{}", kept.detail);
+            let bare = from_git(
+                "/p/build",
+                Finding::NestedRepo {
+                    repo: PathBuf::from("/p/build/m.git"),
+                    bare: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                bare.detail.contains("bare git repository"),
+                "{}",
+                bare.detail
+            );
+        }
+
+        #[test]
+        fn unknown_is_git_unknown_with_its_reason() {
+            let kept = from_git("/p", Finding::Unknown("git is not installed".into())).unwrap();
+            assert_eq!(kept.reason, KeepReason::GitUnknown);
+            assert!(
+                kept.detail.contains("git is not installed"),
+                "{}",
+                kept.detail
+            );
         }
     }
 }

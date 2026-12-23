@@ -1,6 +1,7 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
+use crate::git_check::{self, GitCheck, Lookahead};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Checked, Kept};
 use anyhow::Result;
@@ -546,6 +547,194 @@ mod tests {
             assert_eq!(listing.kept[0].path, big.display().to_string());
         }
 
+        /// Runs real git in `cwd` with a HOME and config of its own.
+        fn git(home: &Path, cwd: &Path, args: &[&str]) {
+            fs::create_dir_all(home).unwrap();
+            fs::write(
+                home.join(".gitconfig"),
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n",
+            )
+            .unwrap();
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn free(_: &Path) -> Usage {
+            Usage::Free
+        }
+
+        #[test]
+        fn file_added_to_git_between_listing_and_delete_is_kept_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let home = root.join("home");
+                let repo = root.join("repo");
+                let nm = repo.join("build");
+                fs::create_dir_all(&nm).unwrap();
+                git(&home, &repo, &["init", "-q"]);
+                fs::write(nm.join("a.js"), b"x").unwrap();
+                // Listed while nothing in it was tracked...
+                let hit = plain_hit(&nm);
+                // ...then the user adds a file to git.
+                git(&home, &repo, &["add", "build/a.js"]);
+
+                let applied = apply_with(&[hit], mode, &|_| Usage::Free).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept.len(), 1, "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::GitTracked, "{mode:?}");
+                assert!(
+                    applied.kept[0].detail.contains("build/a.js"),
+                    "{}",
+                    applied.kept[0].detail
+                );
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn git_is_asked_before_the_process_table_and_unknown_is_kept() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let nm = repo.join("build");
+            fs::create_dir_all(&nm).unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(nm.join("a.js"), b"x").unwrap();
+            let broken = GitCheck::with_program("/nonexistent/git");
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                // The cheaper check answers first: the process table is not read.
+                let applied =
+                    apply_with_git(&[plain_hit(&nm)], mode, &never_free, &broken).unwrap();
+                assert_eq!(applied.kept[0].reason, KeepReason::GitUnknown, "{mode:?}");
+                assert!(applied.kept[0].detail.contains("not installed"));
+                assert!(nm.join("a.js").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn candidate_behind_a_same_volume_link_is_checked_at_its_real_repository() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            fs::create_dir_all(repo.join("proj/build")).unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(repo.join("proj/build/a.js"), b"x").unwrap();
+            git(&root.join("home"), &repo, &["add", "proj"]);
+            // The link sits outside any repository; the target is inside one.
+            fs::create_dir_all(root.join("plain")).unwrap();
+            symlink(repo.join("proj"), root.join("plain/proj")).unwrap();
+            let via = match crate::keep::check(&root.join("plain/proj/build").display().to_string())
+            {
+                Checked::Clear { via: Some(via) } => via,
+                other => panic!("expected a same-volume link, got {other:?}"),
+            };
+            let hit = CleanupHit {
+                link: Some(via.link),
+                real_path: Some(via.real_path),
+                ..plain_hit(&root.join("plain/proj/build"))
+            };
+            let applied = apply_with(&[hit], ApplyMode::Delete, &free).unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::GitTracked);
+            assert!(repo.join("proj/build/a.js").exists());
+        }
+
+        #[test]
+        fn listing_keeps_tracked_candidates_and_does_not_let_them_use_up_the_limit() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let big = repo.join("big/node_modules");
+            let small = repo.join("small/node_modules");
+            fs::create_dir_all(&big).unwrap();
+            fs::create_dir_all(&small).unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            fs::write(big.join("t.js"), b"x").unwrap();
+            fs::write(small.join("u.js"), b"x").unwrap();
+            git(&root.join("home"), &repo, &["add", "big"]);
+            let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
+            let listing = list_with(&conn, &targets(), 1, &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, small.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::GitTracked);
+            assert_eq!(listing.kept[0].path, big.display().to_string());
+        }
+
+        #[test]
+        fn listing_with_a_broken_git_keeps_candidates_in_repositories_only() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            let inside = repo.join("a/node_modules");
+            let outside = root.join("plain/node_modules");
+            fs::create_dir_all(&inside).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            git(&root.join("home"), &repo, &["init", "-q"]);
+            let conn = snapshot_of(&[(&inside, 20), (&outside, 10)]);
+            let broken = GitCheck::with_program("/nonexistent/git");
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &broken,
+            )
+            .unwrap();
+            // No repository above: git is not needed, so the answer is still free.
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, outside.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::GitUnknown);
+        }
+
+        #[test]
+        fn git_is_asked_once_per_repository_for_the_whole_listing() {
+            let (_tmp, root) = temp_root();
+            let repo = root.join("repo");
+            git(&root.join("home"), &root, &["init", "-q", "repo"]);
+            let mut folders = Vec::new();
+            for n in 0..5 {
+                let nm = repo.join(format!("p{n}/node_modules"));
+                fs::create_dir_all(&nm).unwrap();
+                folders.push(nm);
+            }
+            let log = root.join("calls.log");
+            let wrapper = root.join("counting-git");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\necho call >> {}\nexec git \"$@\"\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(
+                &wrapper,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+            let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
+            let listing = list_with_git(
+                &conn,
+                &targets(),
+                10,
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &GitCheck::with_program(&wrapper),
+            )
+            .unwrap();
+            assert_eq!(listing.hits.len(), 5);
+            assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        }
+
         /// A plain folder swapped for a link to another volume between listing
         /// and delete (Linux: /dev/shm is a second device).
         #[cfg(target_os = "linux")]
@@ -645,8 +834,13 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
     Ok(out)
 }
 
-/// Snapshot matches, biggest first, each run through [`keep::check`] (links)
-/// and then through the in-use check. Kept paths go to `kept`; `limit` counts
+/// Snapshot matches, biggest first, each run through [`keep::check`] (links),
+/// then the git check ([`crate::git_check`]: tracked files, a repository
+/// inside), then the in-use check. The git check goes before the process
+/// table because it is far cheaper (a few ms against a full process read)
+/// and its answer does not change from one minute to the next; every check
+/// must pass, so the order never changes what is deleted, only which reason
+/// is reported first. Kept paths go to `kept`; `limit` counts
 /// candidates only, so a kept path never hides a valid one. The walk stops once
 /// `limit` candidates are found, so `kept` holds the kept paths bigger than
 /// the smallest candidate listed.
@@ -667,13 +861,30 @@ pub fn list_with(
     limit: usize,
     take_snapshot: &SnapshotSource<'_>,
 ) -> Result<Listing> {
+    list_with_git(conn, targets, limit, take_snapshot, &GitCheck::new())
+}
+
+/// [`list_with`] with the git program supplied, so tests can break it.
+pub fn list_with_git(
+    conn: &Connection,
+    targets: &[String],
+    limit: usize,
+    take_snapshot: &SnapshotSource<'_>,
+    git: &GitCheck,
+) -> Result<Listing> {
     let mut listing = Listing {
         hits: Vec::new(),
         kept: Vec::new(),
         not_inspected: NotInspectedCount::default(),
     };
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
-    for mut hit in find_all(conn, targets)? {
+    let all = find_all(conn, targets)?;
+    let mut git_answers = Lookahead::new(
+        git,
+        all.iter().map(|h| h.path.clone().into()).collect(),
+        git_check::DEFAULT_TIMEOUT,
+    );
+    for (index, mut hit) in all.into_iter().enumerate() {
         if listing.hits.len() >= limit {
             break;
         }
@@ -688,6 +899,11 @@ pub fn list_with(
                 listing.kept.push(kept);
                 continue;
             }
+        }
+        let finding = git_answers.finding(index, limit - listing.hits.len());
+        if let Some(kept) = keep::from_git(&hit.path, finding) {
+            listing.kept.push(kept);
+            continue;
         }
         let taken = snapshot.get_or_insert_with(|| {
             let taken = take_snapshot();
@@ -871,11 +1087,12 @@ pub struct Applied {
 
 /// Remove or trash the listed paths. Each path is checked again immediately
 /// before it is touched: the tree may have changed since it was listed, and a
-/// process may have started in it. First the links ([`keep::recheck`]), then a
+/// process may have started in it, or a file been added to git. First the
+/// links ([`keep::recheck`]), then git ([`GitCheck::check`], fresh), then a
 /// fresh read of the process table for that one path ([`in_use::check_now`]).
-/// A path that fails either check is skipped and returned in
-/// [`Applied::kept`]. Both modes do both checks; each costs a full read of
-/// the process table, which is the price of an answer that is current.
+/// A path that fails any check is skipped and returned in [`Applied::kept`].
+/// Both modes do all the checks; the process read costs a full pass over the
+/// process table, which is the price of an answer that is current.
 pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Applied> {
     apply_with(hits, mode, &|path| {
         in_use::check_now(path, in_use::DEFAULT_TIMEOUT)
@@ -885,9 +1102,24 @@ pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Applied> {
 /// [`apply`] with the fresh in-use check supplied, so tests can make a process
 /// appear between listing and delete, or make the check fail.
 pub fn apply_with(hits: &[CleanupHit], mode: ApplyMode, fresh: &FreshCheck<'_>) -> Result<Applied> {
+    apply_with_git(hits, mode, fresh, &GitCheck::new())
+}
+
+/// [`apply_with`] with the git program supplied, so tests can break it.
+pub fn apply_with_git(
+    hits: &[CleanupHit],
+    mode: ApplyMode,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
+) -> Result<Applied> {
     let mut applied = Applied::default();
     for h in hits {
         if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+            applied.kept.push(kept);
+            continue;
+        }
+        let finding = git.check(Path::new(checked_path(h)), git_check::DEFAULT_TIMEOUT);
+        if let Some(kept) = keep::from_git(&h.path, finding) {
             applied.kept.push(kept);
             continue;
         }
