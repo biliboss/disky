@@ -17,12 +17,12 @@ use crate::git_check::Finding;
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache, Relation};
 use crate::in_use::Usage;
 use crate::rebuild::Label;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// Why a path was kept. Serialised as `snake_case`; agents dispatch on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeepReason {
     /// A symlink on the way to the path leads to a different volume than the
@@ -109,7 +109,7 @@ impl KeepReason {
 }
 
 /// A path cleanup left alone, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub path: String,
     pub reason: KeepReason,

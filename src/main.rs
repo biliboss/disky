@@ -77,7 +77,40 @@ struct CleanupPathsArgs {
     apply: bool,
     raw: bool,
     exclude: Vec<String>,
+    plan: Option<String>,
     format: Format,
+}
+
+/// `disky cleanup --plan FILE`: make the plan of this dry run and write it to
+/// a file that does not exist yet. Nothing is printed here; a plan that cannot
+/// be made or written is an error before the normal report is shown.
+fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<disky::plan::Plan> {
+    let plan = disky::plan::Plan::build(parts)
+        .map_err(|e| DiskyError::generic(format!("cannot make a plan: {e}")))?;
+    plan.write_new(std::path::Path::new(file)).map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "; a plan never replaces a file, choose one that does not exist"
+        } else {
+            ""
+        };
+        let mut error = DiskyError::io(format!("cannot write the plan to {file}: {e}{hint}"));
+        // The same command never succeeds against a file that is there.
+        error.retryable = e.kind() != std::io::ErrorKind::AlreadyExists;
+        error
+    })?;
+    Ok(plan)
+}
+
+/// The line the text report ends with after a plan was written.
+fn plan_written_note(file: &str, plan: &disky::plan::Plan) {
+    println!();
+    println!(
+        "Plan written to {file}: {} step(s), {} bytes ({}), {} path(s) kept. A plan is data, not permission: whatever reads it must check everything again.",
+        plan.totals.steps,
+        plan.totals.bytes,
+        plan.bytes_basis.as_str(),
+        plan.kept.len()
+    );
 }
 
 /// `disky cleanup --path / --paths-stdin0`: the cleanup checks for folders the
@@ -107,6 +140,19 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
                     "--tool-cache {0} cannot be used with --apply: {0} removes its own cache and disky never does. Without --apply disky checks and measures the folder; then run {0}'s own command ({1})",
                     tool.name(),
                     if tool == disky::cleanup_paths::ToolCache::Uv { "`uv cache prune`" } else { "`pnpm store prune`" }
+                ),
+            )
+            .into());
+        }
+    }
+    if let (Some(tool), Some(_)) = (args.tool_cache, &args.plan) {
+        if tool.removed_by_the_tool() {
+            return Err(DiskyError::new(
+                ExitCode::Usage,
+                "usage error",
+                format!(
+                    "--tool-cache {0} cannot be used with --plan: {0} removes its own cache and disky never does, so there is nothing to plan. Without --plan disky checks and measures the folder",
+                    tool.name()
                 ),
             )
             .into());
@@ -151,6 +197,23 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
     );
     let mut hits = listing.hits;
     kept.extend(listing.kept);
+    let plan = match &args.plan {
+        Some(file) => Some(write_plan(
+            file,
+            disky::plan::PlanParts {
+                created_at: chrono::Utc::now(),
+                source: disky::plan::PlanSource::Paths {
+                    paths: paths.clone(),
+                    tool_cache: args.tool_cache.map(|t| t.name().to_string()),
+                },
+                exclusions: rules.in_force(),
+                hits: &hits,
+                kept: &kept,
+                not_inspected: listing.not_inspected,
+            },
+        )?),
+        None => None,
+    };
     let mut failed = Vec::new();
     let removed = if args.apply {
         let applied = by_path::apply_paths(
@@ -195,6 +258,9 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
                 .map(|t| t.name()),
             args.format,
         )?;
+        if let (Some(file), Some(plan), false) = (&args.plan, &plan, args.format.is_machine()) {
+            plan_written_note(file, plan);
+        }
     }
     if let Some(first) = failed.first() {
         return Err(DiskyError::io(format!(
@@ -348,6 +414,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             paths_stdin0,
             tool_cache,
             raw,
+            plan,
         } => {
             if !path.is_empty() || paths_stdin0 {
                 return cleanup_paths(CleanupPathsArgs {
@@ -357,6 +424,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                     apply,
                     raw,
                     exclude,
+                    plan,
                     format,
                 });
             }
@@ -368,13 +436,16 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 )
                 .into());
             }
-            let conn = open_snapshot(&snapshot)?;
+            let snapshot_path = snapshots::resolve(&snapshot)?;
+            let conn = db::open_read_only(&snapshot_path)?;
             // Read the ignore files first: if one cannot be read, nothing is
             // listed and nothing is deleted.
             // A relative root (an old snapshot) means nothing from here: the
             // candidates are all kept as `relative_path`, so read only HOME's file.
-            let scan_root = db::read_scan_meta(&conn)
-                .map(|m| std::path::PathBuf::from(m.root))
+            let scan_meta = db::read_scan_meta(&conn);
+            let scan_root = scan_meta
+                .as_ref()
+                .map(|m| std::path::PathBuf::from(&m.root))
                 .filter(|root| root.is_absolute());
             let rules = disky::ignore::Exclusions::load(scan_root.as_deref(), &exclude)?;
             let targets: Vec<String> = if target.is_empty() {
@@ -389,6 +460,38 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let mut hits = listing.hits;
             let mut kept = listing.kept;
             let not_inspected = listing.not_inspected;
+            let plan_made = match &plan {
+                Some(file) => {
+                    let snapshot_file = scan::absolute_root(&snapshot_path).map_err(|e| {
+                        DiskyError::io(format!("cannot resolve the snapshot {snapshot_path}: {e}"))
+                    })?;
+                    let scanned_at = scan_meta
+                        .as_ref()
+                        .and_then(|m| {
+                            chrono::DateTime::<chrono::Utc>::from_timestamp(m.started_at, 0)
+                        })
+                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                    Some(write_plan(
+                        file,
+                        disky::plan::PlanParts {
+                            created_at: chrono::Utc::now(),
+                            source: disky::plan::PlanSource::Snapshot {
+                                snapshot: snapshot_file,
+                                scan_root: scan_meta.as_ref().map(|m| m.root.clone()),
+                                scanned_at,
+                                scan_complete: scan_meta.as_ref().map(|m| m.completed),
+                                targets: targets.clone(),
+                                limit,
+                            },
+                            exclusions: rules.in_force(),
+                            hits: &hits,
+                            kept: &kept,
+                            not_inspected,
+                        },
+                    )?)
+                }
+                None => None,
+            };
             let removed = if apply {
                 let mode = if reversible {
                     cleanup::ApplyMode::Trash
@@ -413,6 +516,9 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 None,
                 format,
             )?;
+            if let (Some(file), Some(plan_made), false) = (&plan, &plan_made, format.is_machine()) {
+                plan_written_note(file, plan_made);
+            }
         }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;
@@ -420,8 +526,13 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let rows = query::diff(&path_a, &path_b, limit)?;
             render::diff(&rows, format)?;
         }
-        Command::Schema => {
-            println!("{}", serde_json::to_string_pretty(&schema::document())?);
+        Command::Schema { plan } => {
+            let document = if plan {
+                disky::plan::schema().clone()
+            } else {
+                schema::document()
+            };
+            println!("{}", serde_json::to_string_pretty(&document)?);
         }
         Command::Tui { snapshot } => {
             tui::run(snapshot)?;

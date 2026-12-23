@@ -319,6 +319,17 @@ impl Exclusions {
         self.rules.is_empty()
     }
 
+    /// Every rule of the run as `(pattern as written, source)`, in the order
+    /// they were read: the `.diskyignore` files, then the `--exclude` flags
+    /// (source `--exclude`). Files between the scan root and a candidate are
+    /// not here: they are read per candidate.
+    pub fn in_force(&self) -> Vec<(String, String)> {
+        self.rules
+            .iter()
+            .map(|r| (r.text.clone(), r.source.clone()))
+            .collect()
+    }
+
     /// Does any rule name a folder by a part of its name?
     pub fn has_name_rules(&self) -> bool {
         self.rules

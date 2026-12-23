@@ -19,6 +19,7 @@ pub mod ignore;
 pub mod in_use;
 pub mod keep;
 pub mod pattern;
+pub mod plan;
 pub mod policy;
 pub mod predict;
 pub mod query;
