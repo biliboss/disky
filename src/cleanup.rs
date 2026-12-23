@@ -573,6 +573,134 @@ mod tests {
             assert_eq!(listing.kept[0].path, big.display().to_string());
         }
 
+        fn list_now(conn: &Connection, limit: usize) -> Listing {
+            list_with(conn, &targets(), limit, &Exclusions::default(), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap()
+        }
+
+        #[test]
+        fn a_listed_candidate_carries_its_label_command_and_evidence() {
+            let (_tmp, root) = temp_root();
+            let nm = root.join("proj/node_modules");
+            make_nm(&nm);
+            let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+            let rebuilt = listing.hits[0].rebuild.as_ref().expect("labelled");
+            assert_eq!(rebuilt.label, crate::rebuild::Label::Rebuilt);
+            assert_eq!(rebuilt.rebuild_command, "npm ci");
+            assert!(rebuilt.evidence.contains("package-lock.json"));
+            let json = serde_json::to_value(&listing.hits[0]).unwrap();
+            assert_eq!(json["label"], "rebuilt");
+            assert_eq!(json["rebuild_command"], "npm ci");
+            assert!(json["evidence"].as_str().unwrap().contains("package.json"));
+            // The fields that were there stay, flat.
+            assert_eq!(json["category"], "node_modules");
+            assert!(json["bytes"].is_u64());
+        }
+
+        #[test]
+        fn a_folder_without_evidence_is_kept_and_does_not_use_up_the_limit() {
+            let (_tmp, root) = temp_root();
+            let bare = root.join("bare/node_modules");
+            let real = root.join("real/node_modules");
+            fs::create_dir_all(&bare).unwrap();
+            make_nm(&real);
+            let conn = snapshot_of(&[(&bare, 1000), (&real, 1)]);
+            let listing = list_now(&conn, 1);
+            assert_eq!(listing.hits.len(), 1);
+            assert_eq!(listing.hits[0].path, real.display().to_string());
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            assert_eq!(listing.kept[0].path, bare.display().to_string());
+        }
+
+        #[test]
+        fn evidence_gone_between_listing_and_delete_keeps_the_path_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                for evidence in [
+                    "proj/package-lock.json",
+                    "proj/node_modules/.package-lock.json",
+                ] {
+                    let (_tmp, root) = temp_root();
+                    let nm = root.join("proj/node_modules");
+                    make_nm(&nm);
+                    fs::write(nm.join("a.js"), b"x").unwrap();
+                    let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+                    assert_eq!(listing.hits.len(), 1);
+
+                    fs::remove_file(root.join(evidence)).unwrap();
+
+                    let applied = apply(&listing.hits, mode, &Exclusions::default()).unwrap();
+                    assert!(applied.handled.is_empty(), "{mode:?} {evidence}");
+                    assert_eq!(applied.kept.len(), 1, "{mode:?} {evidence}");
+                    assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+                    assert!(nm.join("a.js").exists(), "{mode:?} {evidence}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_hand_made_file_added_after_listing_keeps_the_path_in_both_modes() {
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let (_tmp, root) = temp_root();
+                let nm = root.join("proj/node_modules");
+                make_nm(&nm);
+                let listing = list_now(&snapshot_of(&[(&nm, 10)]), 10);
+                assert_eq!(listing.hits.len(), 1);
+
+                // After the scan, somebody drops a database in.
+                fs::write(nm.join("notes.sqlite"), b"mine").unwrap();
+
+                let applied = apply(&listing.hits, mode, &Exclusions::default()).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::NotRebuildable);
+                assert!(applied.kept[0].detail.contains("notes.sqlite"));
+                assert!(nm.join("notes.sqlite").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn the_evidence_is_checked_again_at_the_real_path_behind_a_link() {
+            let (_tmp, root) = temp_root();
+            make_nm(&root.join("one/node_modules"));
+            symlink(root.join("one"), root.join("alias")).unwrap();
+            let alias_nm = root.join("alias/node_modules");
+            let conn = snapshot_of(&[(&alias_nm, 10)]);
+            let listing = list_now(&conn, 10);
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            assert!(listing.hits[0].real_path.is_some());
+
+            fs::remove_file(root.join("one/package-lock.json")).unwrap();
+            let applied = apply(&listing.hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+            assert!(root.join("one/node_modules").exists());
+        }
+
+        #[test]
+        fn the_evidence_check_runs_before_the_process_table_is_read_or_asked() {
+            let (_tmp, root) = temp_root();
+            let bare = root.join("bare/node_modules");
+            fs::create_dir_all(&bare).unwrap();
+            let conn = snapshot_of(&[(&bare, 10)]);
+            // A listing that must not read the process table.
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
+                panic!("the process table must not be read for a folder with no evidence")
+            })
+            .unwrap();
+            assert_eq!(listing.kept[0].reason, KeepReason::UnknownOrigin);
+            // A delete that must not ask who uses the path.
+            let applied = apply_with(
+                &[plain_hit(&bare)],
+                ApplyMode::Delete,
+                &Exclusions::default(),
+                &never_free,
+            )
+            .unwrap();
+            assert_eq!(applied.kept[0].reason, KeepReason::UnknownOrigin);
+            assert!(bare.exists());
+        }
+
         fn rules(root: &Path, flags: &[&str]) -> Exclusions {
             let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
             Exclusions::load_from(Some(root), Some(root), &flags).unwrap()
