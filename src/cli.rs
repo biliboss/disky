@@ -209,6 +209,14 @@ pub enum Command {
         /// For shell scripts. Needs `--path` or `--paths-stdin0`.
         #[arg(long)]
         raw: bool,
+        /// Also write a plan to FILE: a JSON document with the folders that
+        /// passed every check (`steps`), the paths left alone and why
+        /// (`kept`), the exclusions in force and the totals. The file must
+        /// not exist yet. A plan is data, not permission: nothing runs it, and
+        /// whatever reads it must check everything again. Dry run only. See
+        /// `disky schema --plan`.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["apply", "reversible"])]
+        plan: Option<String>,
     },
 
     /// Keep free disk space above a threshold. With no subcommand, show the
@@ -234,7 +242,12 @@ pub enum Command {
     },
 
     /// Emit a JSON descriptor of every command, record shape, and error type
-    Schema,
+    Schema {
+        /// Print only the JSON Schema of a plan (`disky cleanup --plan`), for
+        /// a validator.
+        #[arg(long)]
+        plan: bool,
+    },
 
     /// Open interactive TUI (default when no subcommand given)
     Tui {
