@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod cleanup_paths;
 pub mod config;
 pub mod db;
+pub mod disk_use;
 pub mod duration;
 pub mod envelope;
 pub mod exit;
