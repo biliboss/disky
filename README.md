@@ -1,5 +1,18 @@
 # disky
 
+> [!WARNING]
+> **Do not use `disky cleanup --apply` for now, on any version, until this warning is removed.**
+> It can delete folders with no notice, including:
+>
+> - a folder on another volume, reached through a symlink in the scanned path
+> - a folder a running process is using
+> - a folder listed in `.diskyignore`
+> - a folder with files tracked in git
+>
+> `--apply --reversible` picks the same folders and moves them to `~/.Trash` instead of deleting them, so it is not safe either.
+> Without `--apply`, `disky cleanup` only lists folders and deletes nothing.
+> Reproduced on 0.11.0. This warning will be removed in the version that has the fixes.
+
 > **Fast macOS disk analyzer and cleanup CLI in Rust.** Scan 2M files in seconds,
 > Trash-restorable cleanup, agent-native JSON. Alternative to `ncdu`, `dust`,
 > `du`, GrandPerspective, DaisyDisk — but built for the terminal AND for AI
