@@ -98,7 +98,17 @@ mod tests {
     }
 
     #[test]
-    fn free_bytes_defaults_to_home_volume() {
-        assert!(free_bytes(None).unwrap_or(0) > 0);
+    fn free_bytes_reads_an_explicit_path() {
+        // Not `free_bytes(None)`: that reads $HOME, and the `ignore` tests
+        // point $HOME at a tempdir they delete, so it races under `cargo test`.
+        assert!(free_bytes(Some(Path::new("/"))).is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn free_bytes_of_a_failed_probe_is_unknown_not_zero() {
+        assert_eq!(
+            free_bytes(Some(Path::new("/nonexistent-disky-probe-target"))),
+            None
+        );
     }
 }
