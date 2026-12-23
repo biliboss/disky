@@ -66,11 +66,18 @@
 //! or set-uid programs) refuse to show their files. That is normal on every
 //! machine, and if it made every path `Unknown` the check would be useless. So
 //! these processes are **not** an error: they are listed separately in
-//! [`ProcessSnapshot::not_inspected`] with their pid and name. The trade-off is
+//! [`ProcessSnapshot::not_inspected`] with their pid, name, owner uid and
+//! whether the owner is you ([`NotInspected::own`]). The trade-off is
 //! explicit: a directory used only by a process that was not inspected comes
-//! back `Free`. The caller that wants to be stricter looks at that list, or
-//! runs as root. Processes that exited while being read, and kernel threads,
-//! hold nothing and are not counted.
+//! back `Free`. The caller that wants to be stricter looks at that list (the
+//! refused processes of *other* users are the expected, unfixable ones; one of
+//! *your own* is worth a warning), or runs as root. Processes that exited while
+//! being read, and kernel threads, hold nothing and are not counted.
+//!
+//! What counts as what, on both systems: `EPERM`/`EACCES` means refused (the
+//! list above); `ESRCH`/`ENOENT`/`EBADF` means the process or descriptor went
+//! away while being read (skipped, it holds nothing); any other error is a
+//! [`SnapshotError`] and every path becomes `Unknown`.
 //!
 //! # How paths are compared
 //!
@@ -81,7 +88,24 @@
 //! Linux a file that was unlinked while open is reported with a ` (deleted)`
 //! suffix; both the raw and the stripped path are recorded, so a program
 //! holding a deleted file from inside the directory still counts, and so does
-//! a directory that really is named `… (deleted)`.
+//! a directory that really is named `… (deleted)`. On macOS the data volume is
+//! reachable both as `/Users/me/x` and as `/System/Volumes/Data/Users/me/x`
+//! (a firmlink; `canonicalize` keeps whichever spelling it was given, and the
+//! kernel may report either); paths under that prefix are matched under both
+//! spellings, the candidate's second spelling only when it names the very same
+//! directory (same device and inode).
+//!
+//! # Limits
+//!
+//! * A process in another mount namespace (a container, `unshare -m`, a
+//!   `chroot`) reports paths as *it* sees them, which need not be the host's
+//!   paths: a program in a container holding `/data/x` is not matched with the
+//!   host's bind-mounted `/srv/x`, and the reverse can match by accident
+//!   (conservatively).
+//! * A hard link is the same file under another name. A program mapped from
+//!   `~/.cache/pnpm/…` or uv's cache through a hard link in `node_modules` is
+//!   reported under the name the kernel remembers for it, which may be the
+//!   other one; only names, not inodes, are compared.
 //!
 //! # Where the data comes from
 //!
@@ -98,7 +122,9 @@
 //!   is still good, and no dependence on `lsof` being installed or on its
 //!   output flags. It needs no extra crate: `libc` has the functions and the
 //!   path-bearing struct, and the two small structs it lacks are declared here
-//!   with their sizes checked by a test that only compiles on macOS.
+//!   with their sizes checked by a test that only compiles on macOS. The walk
+//!   over the mapped regions ends normally with `EINVAL` ("no region at or
+//!   after this address"); a macOS-only test asserts that on a real system.
 //!
 //! Threads of a process are not read individually: a thread with its own
 //! working directory or private file table (rare, `unshare`) is not seen.
@@ -165,14 +191,26 @@ impl fmt::Display for SnapshotError {
 
 impl std::error::Error for SnapshotError {}
 
+/// A process that refused to be inspected (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotInspected {
+    pub holder: Holder,
+    /// Owner of the process, when it could be read.
+    pub uid: Option<u32>,
+    /// The owner is the user running this code. `false` also when the owner is
+    /// not known.
+    pub own: bool,
+}
+
 /// One look at what every process holds, ready to be asked about many paths.
 #[derive(Debug)]
 pub struct ProcessSnapshot {
     /// Processes that were read (including those listed in `not_inspected`).
     pub processes_seen: usize,
     /// Processes that refused to be read (permission). Directories used only
-    /// by these come back `Free`; see the module docs.
-    pub not_inspected: Vec<Holder>,
+    /// by these come back `Free`; see the module docs. Other users' processes
+    /// and your own are told apart by [`NotInspected::own`].
+    pub not_inspected: Vec<NotInspected>,
     taken_at: Instant,
     processes: Vec<Holder>,
     /// Real path held by a process -> indexes into `processes`. `PathBuf`
@@ -213,16 +251,18 @@ impl ProcessSnapshot {
 
     /// Who is inside `dir` according to this snapshot.
     pub fn check(&self, dir: &Path) -> Usage {
-        let real = match resolve(dir) {
-            Ok(real) => real,
+        let spellings = match resolve(dir) {
+            Ok(spellings) => spellings,
             Err(unknown) => return unknown,
         };
         let mut indexes = BTreeSet::new();
-        for (path, holders) in self.held.range(real.clone()..) {
-            if !path.starts_with(&real) {
-                break;
+        for real in spellings {
+            for (path, holders) in self.held.range(real.clone()..) {
+                if !path.starts_with(&real) {
+                    break;
+                }
+                indexes.extend(holders.iter().copied());
             }
-            indexes.extend(holders.iter().copied());
         }
         usage_from(indexes.into_iter().map(|i| self.processes[i].clone()))
     }
@@ -248,13 +288,17 @@ pub fn check_paths<P: AsRef<Path>>(dirs: &[P], timeout: Duration) -> Vec<Usage> 
 /// Fresh check of one path: reads the processes now and keeps nothing. For the
 /// moment just before a delete.
 pub fn check_now(dir: &Path, timeout: Duration) -> Usage {
-    let real = match resolve(dir) {
-        Ok(real) => real,
+    let spellings = match resolve(dir) {
+        Ok(spellings) => spellings,
         Err(unknown) => return unknown,
     };
     let mut holders: BTreeSet<Holder> = BTreeSet::new();
     let scanned = sys::scan(Instant::now() + timeout, &mut |found| {
-        if found.paths.iter().any(|path| path.starts_with(&real)) {
+        if found
+            .paths
+            .iter()
+            .any(|path| spellings.iter().any(|real| path.starts_with(real)))
+        {
             holders.insert(found.holder);
         }
     });
@@ -264,9 +308,40 @@ pub fn check_now(dir: &Path, timeout: Duration) -> Usage {
     }
 }
 
-fn resolve(dir: &Path) -> Result<PathBuf, Usage> {
-    std::fs::canonicalize(dir)
-        .map_err(|e| Usage::Unknown(format!("cannot resolve {}: {e}", dir.display())))
+/// The real path of `dir` plus, on macOS, its other firmlink spelling.
+fn resolve(dir: &Path) -> Result<Vec<PathBuf>, Usage> {
+    let real = std::fs::canonicalize(dir)
+        .map_err(|e| Usage::Unknown(format!("cannot resolve {}: {e}", dir.display())))?;
+    #[cfg(target_os = "macos")]
+    if let Some(other) = data_volume_twin(&real) {
+        return Ok(vec![real, other]);
+    }
+    Ok(vec![real])
+}
+
+/// `/System/Volumes/Data/Users/x` -> `/Users/x`: the other spelling of `real`,
+/// if it exists and is the same directory. Not every path under the data
+/// volume prefix is firmlinked (`/System/Volumes/Data/foo` is not `/foo`
+/// unless `/foo` is that very directory), hence the device and inode check.
+/// The other direction needs no code here: every path a process holds under
+/// the prefix is also stored without it (see `PathSet`).
+#[cfg(target_os = "macos")]
+fn data_volume_twin(real: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let twin = without_data_volume(real)?;
+    let a = std::fs::metadata(real).ok()?;
+    let b = std::fs::metadata(&twin).ok()?;
+    (a.dev() == b.dev() && a.ino() == b.ino()).then_some(twin)
+}
+
+#[cfg(target_os = "macos")]
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// `/System/Volumes/Data/Users/x` -> `/Users/x`.
+#[cfg(target_os = "macos")]
+fn without_data_volume(path: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(DATA_VOLUME).ok()?;
+    (!rest.as_os_str().is_empty()).then(|| Path::new("/").join(rest))
 }
 
 fn usage_from(holders: impl IntoIterator<Item = Holder>) -> Usage {
@@ -288,7 +363,72 @@ struct Found {
 #[derive(Default)]
 struct ScanReport {
     processes_seen: usize,
-    not_inspected: Vec<Holder>,
+    not_inspected: Vec<NotInspected>,
+}
+
+/// What a platform reader found out about one process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Inspected {
+    name: String,
+    paths: Vec<PathBuf>,
+    /// Some part of the process refused to be read.
+    refused: bool,
+}
+
+/// Books one inspected process into the report and hands its paths on.
+/// `owner` is only asked for when the process refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record(
+    report: &mut ScanReport,
+    sink: &mut dyn FnMut(Found),
+    pid: u32,
+    inspected: Inspected,
+    owner: impl FnOnce() -> Option<u32>,
+) {
+    report.processes_seen += 1;
+    let holder = Holder {
+        pid,
+        name: inspected.name,
+    };
+    if inspected.refused {
+        let uid = owner();
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() } as u32;
+        report.not_inspected.push(NotInspected {
+            holder: holder.clone(),
+            uid,
+            own: uid == Some(me),
+        });
+    }
+    if !inspected.paths.is_empty() {
+        sink(Found {
+            holder,
+            paths: inspected.paths,
+        });
+    }
+}
+
+/// How a failed read is told apart, the same on every platform.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Failure {
+    /// `EPERM` / `EACCES`: not ours to look at.
+    Refused,
+    /// `ESRCH` / `ENOENT` / `EBADF`: went away while being read.
+    Gone,
+}
+
+/// Anything that is neither of those is a [`SnapshotError`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn classify(errno: Option<i32>, what: impl FnOnce() -> String) -> Result<Failure, SnapshotError> {
+    match errno {
+        Some(libc::EPERM) | Some(libc::EACCES) => Ok(Failure::Refused),
+        Some(libc::ESRCH) | Some(libc::ENOENT) | Some(libc::EBADF) => Ok(Failure::Gone),
+        other => Err(SnapshotError::new(format!(
+            "{} (errno {})",
+            what(),
+            other.map_or_else(|| "unknown".to_string(), |n| n.to_string())
+        ))),
+    }
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), SnapshotError> {
@@ -302,7 +442,8 @@ fn check_deadline(deadline: Instant) -> Result<(), SnapshotError> {
 }
 
 /// Paths held by one process, deduplicated, absolute only. Linux ` (deleted)`
-/// paths are stored twice (raw and stripped), see the module docs.
+/// paths, and macOS data-volume paths, are stored twice (raw and stripped), see
+/// the module docs.
 #[derive(Default)]
 struct PathSet(HashSet<PathBuf>);
 
@@ -322,6 +463,10 @@ impl PathSet {
                         .insert(PathBuf::from(std::ffi::OsStr::from_bytes(stripped)));
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(twin) = without_data_volume(&path) {
+            self.0.insert(twin);
         }
         self.0.insert(path);
     }
@@ -357,15 +502,19 @@ mod sys {
     fn access<T>(result: io::Result<T>, what: &Path) -> Result<Access<T>, SnapshotError> {
         match result {
             Ok(value) => Ok(Access::Got(value)),
-            Err(e) => match e.raw_os_error() {
-                Some(libc::ENOENT) | Some(libc::ESRCH) => Ok(Access::Gone),
-                Some(libc::EACCES) | Some(libc::EPERM) => Ok(Access::Denied),
-                _ => Err(SnapshotError::new(format!(
-                    "cannot read {}: {e}",
-                    what.display()
-                ))),
+            Err(e) => match classify(e.raw_os_error(), || {
+                format!("cannot read {}: {e}", what.display())
+            })? {
+                Failure::Refused => Ok(Access::Denied),
+                Failure::Gone => Ok(Access::Gone),
             },
         }
+    }
+
+    /// Owner of a process: the owner of its `/proc/<pid>` folder.
+    fn owner_uid(dir: &Path) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(dir).ok().map(|m| m.uid())
     }
 
     pub(super) fn scan_root(
@@ -388,27 +537,17 @@ mod sys {
                 continue;
             };
             check_deadline(deadline)?;
-            let Some((name, paths, denied)) = inspect(&entry.path(), deadline)? else {
+            let dir = entry.path();
+            let Some(inspected) = inspect(&dir, deadline)? else {
                 continue;
             };
-            report.processes_seen += 1;
-            let holder = Holder { pid, name };
-            if denied {
-                report.not_inspected.push(holder.clone());
-            }
-            if !paths.is_empty() {
-                sink(Found { holder, paths });
-            }
+            record(&mut report, sink, pid, inspected, || owner_uid(&dir));
         }
         Ok(report)
     }
 
     /// `None`: nothing to inspect (kernel thread, zombie, already gone).
-    /// Otherwise name, held paths, and whether any part was refused.
-    fn inspect(
-        dir: &Path,
-        deadline: Instant,
-    ) -> Result<Option<(String, Vec<PathBuf>, bool)>, SnapshotError> {
+    fn inspect(dir: &Path, deadline: Instant) -> Result<Option<Inspected>, SnapshotError> {
         let mut paths = PathSet::default();
         let mut denied = false;
 
@@ -468,7 +607,11 @@ mod sys {
             Access::Denied => denied = true,
         }
 
-        Ok(Some((name, paths.into_vec(), denied)))
+        Ok(Some(Inspected {
+            name,
+            paths: paths.into_vec(),
+            refused: denied,
+        }))
     }
 
     /// `maps` lines: `address perms offset dev inode   path`. The path starts
@@ -645,6 +788,43 @@ mod sys {
         std::io::Error::last_os_error().raw_os_error()
     }
 
+    /// libproc returns 0 for "nothing" without always setting `errno`; clearing
+    /// it first makes `errno == 0` after a zero return mean exactly that.
+    fn clear_errno() {
+        // SAFETY: __error() returns the calling thread's errno slot.
+        unsafe { *libc::__error() = 0 };
+    }
+
+    /// `PROC_PIDREGIONPATHINFO` past the last region fails with `EINVAL`
+    /// (xnu `proc_pidregionpathinfo`: "no region at or after this address").
+    /// This is the one errno that ends the walk normally; the test at the
+    /// bottom asserts it on a real macOS.
+    const END_OF_REGIONS: i32 = libc::EINVAL;
+
+    enum Step {
+        Filled,
+        Refused,
+        Gone,
+    }
+
+    /// Reads the outcome of a libproc call that should fill `expected` bytes:
+    /// `EPERM`/`EACCES` refused, `ESRCH`/`ENOENT`/`EBADF` gone, anything else
+    /// (including a short reply) an error naming the call, the pid and errno.
+    fn step(got: c_int, expected: c_int, pid: i32, call: &str) -> Result<Step, SnapshotError> {
+        if got == expected {
+            return Ok(Step::Filled);
+        }
+        let errno = last_errno();
+        let what = || format!("{call} for pid {pid} returned {got}, expected {expected}");
+        if got > 0 {
+            return Err(SnapshotError::new(what()));
+        }
+        Ok(match classify(errno, what)? {
+            Failure::Refused => Step::Refused,
+            Failure::Gone => Step::Gone,
+        })
+    }
+
     pub(super) fn scan(
         deadline: Instant,
         sink: &mut dyn FnMut(Found),
@@ -653,20 +833,10 @@ mod sys {
         let mut report = ScanReport::default();
         for pid in list_pids()? {
             check_deadline(deadline)?;
-            let Some((name, paths, denied)) = inspect(pid, deadline)? else {
+            let Some(inspected) = inspect(pid, deadline)? else {
                 continue;
             };
-            report.processes_seen += 1;
-            let holder = Holder {
-                pid: pid as u32,
-                name,
-            };
-            if denied {
-                report.not_inspected.push(holder.clone());
-            }
-            if !paths.is_empty() {
-                sink(Found { holder, paths });
-            }
+            record(&mut report, sink, pid as u32, inspected, || owner_uid(pid));
         }
         Ok(report)
     }
@@ -720,35 +890,50 @@ mod sys {
         }
     }
 
-    fn executable_path(pid: i32) -> Option<PathBuf> {
+    /// Owner of a process (`proc_bsdinfo`), asked only for refused processes.
+    fn owner_uid(pid: i32) -> Option<u32> {
+        // SAFETY: zeroed plain-old-data struct, written by the call.
+        let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>() as c_int;
+        // SAFETY: buffer and size match.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut c_void,
+                size,
+            )
+        };
+        (got == size).then_some(info.pbi_uid)
+    }
+
+    /// `None`: the process is gone.
+    fn inspect(pid: i32, deadline: Instant) -> Result<Option<Inspected>, SnapshotError> {
+        let mut paths = PathSet::default();
+        let mut refused = false;
+        let name = process_name(pid);
+
         let mut buf = vec![0u8; 4 * MAXPATHLEN];
+        clear_errno();
         // SAFETY: buffer and size match.
         let n =
             unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
         if n > 0 {
-            Some(PathBuf::from(OsStr::from_bytes(&buf[..n as usize])))
+            paths.add(PathBuf::from(OsStr::from_bytes(&buf[..n as usize])));
         } else {
-            None
-        }
-    }
-
-    /// `None`: the process is gone. Otherwise name, held paths, and whether any
-    /// part was refused (other users' processes: `EPERM`).
-    fn inspect(
-        pid: i32,
-        deadline: Instant,
-    ) -> Result<Option<(String, Vec<PathBuf>, bool)>, SnapshotError> {
-        let mut paths = PathSet::default();
-        let mut denied = false;
-        let name = process_name(pid);
-
-        if let Some(exe) = executable_path(pid) {
-            paths.add(exe);
+            match classify(last_errno(), || {
+                format!("proc_pidpath for pid {pid} returned {n}")
+            })? {
+                Failure::Refused => refused = true,
+                Failure::Gone => {}
+            }
         }
 
         // SAFETY: zeroed plain-old-data struct, written by the call.
         let mut cwd: libc::proc_vnodepathinfo = unsafe { zeroed() };
         let size = size_of::<libc::proc_vnodepathinfo>() as c_int;
+        clear_errno();
         // SAFETY: buffer and size match.
         let got = unsafe {
             libc::proc_pidinfo(
@@ -759,37 +944,51 @@ mod sys {
                 size,
             )
         };
-        if got == size {
-            // SAFETY: the field is a MAXPATHLEN byte array inside `cwd`.
-            let path =
-                unsafe { vnode_path(std::ptr::addr_of!(cwd.pvi_cdir.vip_path) as *const u8) };
-            if let Some(path) = path {
-                paths.add(path);
+        match step(got, size, pid, "proc_pidinfo(PROC_PIDVNODEPATHINFO)")? {
+            Step::Filled => {
+                // SAFETY: the field is a MAXPATHLEN byte array inside `cwd`.
+                let path =
+                    unsafe { vnode_path(std::ptr::addr_of!(cwd.pvi_cdir.vip_path) as *const u8) };
+                if let Some(path) = path {
+                    paths.add(path);
+                }
             }
-        } else if last_errno() == Some(libc::ESRCH) {
-            return Ok(None);
-        } else {
-            denied = true;
+            Step::Refused => refused = true,
+            Step::Gone => return Ok(None),
         }
 
-        denied |= add_open_files(pid, &mut paths);
-        denied |= add_mapped_files(pid, &mut paths, deadline)?;
-        Ok(Some((name, paths.into_vec(), denied)))
+        refused |= add_open_files(pid, &mut paths)?;
+        refused |= add_mapped_files(pid, &mut paths, deadline)?;
+        Ok(Some(Inspected {
+            name,
+            paths: paths.into_vec(),
+            refused,
+        }))
     }
 
     /// Returns true when the descriptor list was refused.
-    fn add_open_files(pid: i32, paths: &mut PathSet) -> bool {
+    fn add_open_files(pid: i32, paths: &mut PathSet) -> Result<bool, SnapshotError> {
+        clear_errno();
         // SAFETY: a null buffer asks only for the size needed.
         let needed =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if needed <= 0 {
-            return last_errno() != Some(libc::ESRCH);
+        if needed < 0 || (needed == 0 && last_errno() != Some(0)) {
+            return match classify(last_errno(), || {
+                format!("proc_pidinfo(PROC_PIDLISTFDS) for pid {pid} returned {needed}")
+            })? {
+                Failure::Refused => Ok(true),
+                Failure::Gone => Ok(false),
+            };
+        }
+        if needed == 0 {
+            return Ok(false); // no descriptors
         }
         let slot = size_of::<libc::proc_fdinfo>();
         // Descriptors can be opened between the two calls: leave room.
         let capacity = needed as usize / slot + 32;
         // SAFETY: zeroed plain-old-data structs, written by the call.
         let mut fds: Vec<libc::proc_fdinfo> = (0..capacity).map(|_| unsafe { zeroed() }).collect();
+        clear_errno();
         // SAFETY: buffer and size match.
         let written = unsafe {
             libc::proc_pidinfo(
@@ -801,9 +1000,15 @@ mod sys {
             )
         };
         if written <= 0 {
-            return last_errno() != Some(libc::ESRCH);
+            return match classify(last_errno(), || {
+                format!("proc_pidinfo(PROC_PIDLISTFDS) for pid {pid} returned {written}")
+            })? {
+                Failure::Refused => Ok(true),
+                Failure::Gone => Ok(false),
+            };
         }
         fds.truncate(written as usize / slot);
+        let mut refused = false;
         for fd in fds
             .iter()
             .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
@@ -811,6 +1016,7 @@ mod sys {
             // SAFETY: zeroed plain-old-data struct, written by the call.
             let mut info: FdWithPathInfo = unsafe { zeroed() };
             let size = size_of::<FdWithPathInfo>() as c_int;
+            clear_errno();
             // SAFETY: buffer and size match.
             let got = unsafe {
                 libc::proc_pidfdinfo(
@@ -821,22 +1027,26 @@ mod sys {
                     size,
                 )
             };
-            // A descriptor closed since the listing fails here; skip it.
-            if got == size {
-                // SAFETY: the field is a MAXPATHLEN byte array inside `info`.
-                let path =
-                    unsafe { vnode_path(std::ptr::addr_of!(info.vnode.vip_path) as *const u8) };
-                if let Some(path) = path {
-                    paths.add(path);
+            match step(got, size, pid, "proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)")? {
+                Step::Filled => {
+                    // SAFETY: the field is a MAXPATHLEN byte array inside `info`.
+                    let path =
+                        unsafe { vnode_path(std::ptr::addr_of!(info.vnode.vip_path) as *const u8) };
+                    if let Some(path) = path {
+                        paths.add(path);
+                    }
                 }
+                Step::Refused => refused = true,
+                // A descriptor closed since the listing.
+                Step::Gone => {}
             }
         }
-        false
+        Ok(refused)
     }
 
     /// Walks the address space region by region and keeps the files behind
     /// them (executable image, shared libraries, mapped data). Returns true
-    /// when the very first region lookup was refused.
+    /// when a lookup was refused.
     fn add_mapped_files(
         pid: i32,
         paths: &mut PathSet,
@@ -844,7 +1054,6 @@ mod sys {
     ) -> Result<bool, SnapshotError> {
         let size = size_of::<RegionWithPathInfo>() as c_int;
         let mut address: u64 = 0;
-        let mut first = true;
         let mut regions = 0u32;
         loop {
             regions += 1;
@@ -854,6 +1063,7 @@ mod sys {
             }
             // SAFETY: zeroed plain-old-data struct, written by the call.
             let mut info: RegionWithPathInfo = unsafe { zeroed() };
+            clear_errno();
             // SAFETY: buffer and size match.
             let got = unsafe {
                 libc::proc_pidinfo(
@@ -864,11 +1074,14 @@ mod sys {
                     size,
                 )
             };
-            if got != size {
-                // End of the address space, or refused on the first lookup.
-                return Ok(first && last_errno() != Some(libc::ESRCH));
+            if got != size && got <= 0 && matches!(last_errno(), Some(END_OF_REGIONS) | Some(0)) {
+                return Ok(false);
             }
-            first = false;
+            match step(got, size, pid, "proc_pidinfo(PROC_PIDREGIONPATHINFO)")? {
+                Step::Filled => {}
+                Step::Refused => return Ok(true),
+                Step::Gone => return Ok(false),
+            }
             // SAFETY: the field is a MAXPATHLEN byte array inside `info`.
             let path = unsafe { vnode_path(std::ptr::addr_of!(info.vnode.vip_path) as *const u8) };
             if let Some(path) = path {
@@ -895,6 +1108,47 @@ mod sys {
             assert_eq!(size_of::<RegionWithPathInfo>(), 96 + 1176);
             assert_eq!(size_of::<FileInfo>(), 24);
             assert_eq!(size_of::<FdWithPathInfo>(), 24 + 1176);
+        }
+
+        /// What the kernel answers when the region walk runs off the end.
+        #[test]
+        fn region_walk_ends_with_einval() {
+            let size = size_of::<RegionWithPathInfo>() as c_int;
+            // SAFETY: zeroed plain-old-data struct, written by the call.
+            let mut info: RegionWithPathInfo = unsafe { zeroed() };
+            clear_errno();
+            // SAFETY: buffer and size match.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    std::process::id() as i32,
+                    PROC_PIDREGIONPATHINFO,
+                    u64::MAX,
+                    &mut info as *mut _ as *mut c_void,
+                    size,
+                )
+            };
+            assert!(got <= 0, "got {got}");
+            assert_eq!(last_errno(), Some(END_OF_REGIONS));
+        }
+
+        #[test]
+        fn data_volume_prefix_has_a_twin_only_when_it_is_the_same_directory() {
+            assert_eq!(
+                without_data_volume(Path::new("/System/Volumes/Data/Users/me")),
+                Some(PathBuf::from("/Users/me"))
+            );
+            assert_eq!(without_data_volume(Path::new("/Users/me")), None);
+            assert_eq!(without_data_volume(Path::new(DATA_VOLUME)), None);
+            // /System/Volumes/Data/private/tmp is /private/tmp (firmlinked).
+            assert_eq!(
+                data_volume_twin(Path::new("/System/Volumes/Data/private/tmp")),
+                Some(PathBuf::from("/private/tmp"))
+            );
+            // /System/Volumes/Data/System is not /System: different directory.
+            assert_eq!(
+                data_volume_twin(Path::new("/System/Volumes/Data/System")),
+                None
+            );
         }
     }
 }
@@ -1238,6 +1492,85 @@ mod tests {
         assert!(elapsed < DEFAULT_TIMEOUT);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn refused_processes_of_other_users_are_told_apart_from_own() {
+        let me = unsafe { libc::geteuid() } as u32;
+        let mut report = ScanReport::default();
+        let mut sink = |_: Found| {};
+        for (pid, owner) in [(1, Some(me)), (2, Some(me + 1)), (3, None)] {
+            let inspected = Inspected {
+                name: "p".into(),
+                paths: vec![],
+                refused: true,
+            };
+            record(&mut report, &mut sink, pid, inspected, || owner);
+        }
+        // A process that did not refuse is not asked for its owner.
+        let fine = Inspected {
+            name: "q".into(),
+            paths: vec![],
+            refused: false,
+        };
+        record(&mut report, &mut sink, 4, fine, || {
+            panic!("owner asked for a process that refused nothing")
+        });
+        let own: Vec<(u32, Option<u32>, bool)> = report
+            .not_inspected
+            .iter()
+            .map(|n| (n.holder.pid, n.uid, n.own))
+            .collect();
+        assert_eq!(
+            own,
+            vec![
+                (1, Some(me), true),
+                (2, Some(me + 1), false),
+                (3, None, false)
+            ]
+        );
+        assert_eq!(report.processes_seen, 4);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn errors_are_classified_the_same_way_everywhere() {
+        let kind = |errno| classify(Some(errno), || "x".to_string());
+        assert!(matches!(kind(libc::EPERM), Ok(Failure::Refused)));
+        assert!(matches!(kind(libc::EACCES), Ok(Failure::Refused)));
+        assert!(matches!(kind(libc::ESRCH), Ok(Failure::Gone)));
+        assert!(matches!(kind(libc::ENOENT), Ok(Failure::Gone)));
+        assert!(matches!(kind(libc::EBADF), Ok(Failure::Gone)));
+        for other in [libc::EIO, libc::EMFILE, libc::EINVAL, libc::ENOMEM] {
+            let error = kind(other).err().expect("must be an error");
+            assert!(error.reason.contains(&format!("errno {other}")), "{error}");
+        }
+        assert!(classify(None, || "x".to_string()).is_err());
+    }
+
+    /// `/System/Volumes/Data/Users/...` is the same directory as `/Users/...`;
+    /// a process in it must be found whichever way the candidate is spelled.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn data_volume_spelling_of_the_path_is_found() {
+        let home = std::env::var("HOME").expect("HOME");
+        assert!(
+            home.starts_with("/Users/"),
+            "this test needs a home under /Users, got {home}"
+        );
+        let tmp = tempfile::tempdir_in(&home).unwrap();
+        let mut child = sleep_in(tmp.path());
+        let pid = child.pid();
+        wait_for(tmp.path(), in_use_by(pid));
+        let data = PathBuf::from(format!("/System/Volumes/Data{}", tmp.path().display()));
+        assert!(data.is_dir(), "{} should exist", data.display());
+        assert!(in_use_by(pid)(&check_now(&data, FRESH)));
+        let snapshot = ProcessSnapshot::take(FRESH).unwrap();
+        assert!(in_use_by(pid)(&snapshot.check(&data)));
+        assert!(in_use_by(pid)(&snapshot.check(tmp.path())));
+        child.end();
+        assert_eq!(check_now(&data, FRESH), Usage::Free);
+    }
+
     #[cfg(target_os = "linux")]
     mod linux {
         use super::*;
@@ -1330,9 +1663,14 @@ mod tests {
             assert_eq!(report.processes_seen, 2);
             assert_eq!(
                 report.not_inspected,
-                vec![Holder {
-                    pid: 1,
-                    name: "fake".into()
+                vec![NotInspected {
+                    holder: Holder {
+                        pid: 1,
+                        name: "fake".into()
+                    },
+                    // The fake folders belong to the user running the test.
+                    uid: Some(unsafe { libc::geteuid() } as u32),
+                    own: true,
                 }]
             );
             assert_eq!(found.len(), 2, "both still contribute what they showed");
