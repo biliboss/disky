@@ -212,6 +212,81 @@ of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
 Prior algos (per-target loop, LEFT JOIN with LIKE) preserved in
 `src/cleanup.rs` history comment.
 
+## Plan (`disky cleanup --plan FILE`)
+
+One plan format for people, agents and code: what disky found it may remove,
+what it left alone and why, how the numbers were measured. Code is
+`src/plan.rs`; the contract is `schema/plan.schema.json` (JSON Schema draft
+2020-12, embedded with `include_str!`), printed by `disky schema --plan`, and
+also under `plan_schema` in plain `disky schema`.
+
+```
+disky cleanup --snapshot @latest --plan plan.json     # also prints the usual report
+disky cleanup --path ~/work/app/node_modules --plan plan.json
+disky schema --plan > plan.schema.json                # for any validator
+```
+
+- **Surface:** a flag of the dry run, not a new command and not a new output
+  kind. `cleanup --format json` stays byte-for-byte what it was (the plan goes
+  to the file, nothing is added to the envelope); `--plan` conflicts with
+  `--apply` and `--reversible`; the file must not exist (a plan never replaces
+  a file or follows a link, exit 3 otherwise; nothing is printed then);
+  `--tool-cache uv|pnpm` with `--plan` is exit 2 (disky never removes those
+  caches, so there is nothing to plan). A future `disky plan --free 30G`
+  builds on `plan::Plan::build`.
+- **Shape:** `kind:"plan"`, `format_version` (`MAJOR.MINOR`), `created_at`
+  (RFC 3339 UTC), `disky_version`, `source` (`snapshot`: db path, scan root,
+  `scanned_at`, targets, limit; or `paths`: what was named, `tool_cache`),
+  `bytes_basis`, `exclusions` (`{pattern, source}` in force), `steps`,
+  `kept`, `not_inspected` `{own, other}`, `totals` `{steps, files, bytes}`.
+  A step is a `CleanupHit` (`category, path, bytes, files, link?, real_path?,
+  label, rebuild_command, evidence`) plus `why`; a kept entry is a `Kept`
+  (`path, reason, detail, link?, real_path?, volume?, pattern?, source?,
+  label?`) plus `path_lossy`. Same types, same names, same machine reasons as
+  the cleanup JSON (`Deserialize` was added to them; their JSON did not
+  change). Steps come biggest first then by path; `kept` by path.
+- **What `bytes` means:** `bytes_basis` says it once. Snapshot run:
+  `snapshot_logical` = the sizes recorded in the snapshot (`files.size`,
+  `st_size`; `--physical` does not exist for cleanup), nothing measured now.
+  `--path`: `measured_on_disk` = allocated blocks measured when the plan was
+  made. Neither is "space that comes back": APFS clones and snapshots are not
+  looked at. A snapshot plan describes the disk at `scanned_at`.
+- **A plan is data, never permission.** Whatever applies one (a script, an
+  agent, a future `disky apply`) holds untrusted text and must run every check
+  again, on the disk, right before it touches anything (links, exclusions,
+  `rebuild::judge`, git, the process table: `cleanup::check_before_delete`).
+  There is no way to apply a plan in this crate and none was added.
+- **Reading:** `Plan::parse(bytes)` refuses another major version (checked
+  first, so a future shape gives "unsupported version"), any field the schema
+  does not list except `x_*` (a minor version may only add `x_` fields: they
+  never change what a step means and are dropped on parse; anything that does
+  is a new major), a key repeated in an object, a NUL byte anywhere, a path
+  that is not absolute and plain (no empty, `.`, `..` part, no trailing `/`;
+  relative only in a `kept` entry with reason `relative_path`), totals that do
+  not match the steps, a step not labelled `rebuilt` or without evidence, a
+  step path twice, a `bytes_basis` that does not fit the source. Plans written
+  by disky round-trip byte for byte. Fields the schema calls provenance
+  (`source.paths`, `source.scan_root`, exclusion `source`) are text, never
+  acted on.
+- **Names that are not text:** a snapshot stores a name that is not valid
+  UTF-8 with U+FFFD in place of the bad bytes (`scan` uses
+  `to_string_lossy`), `--paths-stdin0` reports such a name lossily, and
+  `Path::display()` does the same for links. Such a "path" names nothing, so a
+  plan never writes it as a real one: a kept entry with U+FFFD in `path`,
+  `link`, `real_path` or `volume` has `path_lossy: true` (the reader checks
+  the flag matches), and a candidate with U+FFFD in any of its paths is left
+  out of `steps` and listed in `kept` as `unresolvable`. Cost: a real folder
+  whose name contains U+FFFD itself is never a step.
+- **Tests:** unit tests in `src/plan.rs` (parser refusals, round trip, the
+  schema's properties and enums equal the types' fields and enums);
+  `tests/plan.rs` runs the binary in throwaway folders with a link, an
+  excluded folder (file and flag), tracked files, unknown origin, an in-use
+  folder, names with spaces, quotes and a newline, a name that is not text, an
+  empty plan, and validates every plan against the schema file with `boon`
+  (dev-dependency: a small pure-Rust validator, so the schema is judged by
+  code that is not ours). Adding a field means adding it to the type, to the
+  schema and to a test case; one of the tests fails if any of them is missing.
+
 ## Guard (v0.12.0)
 
 `disky guard` keeps free space above a threshold. The guard only decides

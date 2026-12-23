@@ -129,6 +129,32 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Added
+- **`disky cleanup --plan FILE` writes a plan.** One format for people, agents
+  and code: the folders disky found it may remove (`steps`: path, real path,
+  link, bytes, files, label, rebuild command, evidence, and why), the paths it
+  left alone with the same machine reasons as `cleanup` (`kept`), the
+  exclusions in force, `not_inspected`, totals, when and by which disky it was
+  made, and where it came from (a snapshot, or the folders you named). The
+  usual report is printed as before and `cleanup --format json` does not
+  change; the file must not exist yet. It conflicts with `--apply` and
+  `--reversible`, and `--tool-cache uv|pnpm` has nothing to plan. **A plan is
+  data, never permission:** nothing applies a plan, and whatever reads one back
+  must check everything again on the disk. `bytes_basis` says what the sizes
+  are: `snapshot_logical` (what the snapshot recorded) or `measured_on_disk`
+  (blocks measured when the plan was made), never "space that comes back".
+- `disky schema --plan` prints the JSON Schema of a plan
+  (`schema/plan.schema.json`); plain `disky schema` has it under
+  `plan_schema`. Its old output is unchanged otherwise.
+- `disky::plan::Plan::parse` reads a plan as untrusted: it refuses another
+  major version, unknown fields (except `x_` ones), repeated keys, NUL bytes,
+  relative or non-plain paths, and totals that do not match.
+- A path that is not valid text is never written as a real one: a candidate
+  whose path has U+FFFD in it is left out of `steps` (listed as
+  `unresolvable`) and a kept entry says `path_lossy: true`.
+- Dev-dependency `boon` (pure-Rust JSON Schema validator) so the tests judge
+  the schema with code that is not ours.
+
 ### Changed (guard)
 - **The starter hooks of `disky guard run --apply` no longer delete anything
   that `disky cleanup` would keep.** Before, `10-rust-targets` and `20-deps`
