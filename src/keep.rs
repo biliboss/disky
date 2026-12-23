@@ -13,7 +13,7 @@
 //! [`check_with`] (or for [`from_usage`]); the listing, the apply step, the
 //! JSON and the table pick it up from there.
 
-use crate::ignore::{ExcludeHit, Exclusions, Relation};
+use crate::ignore::{ExcludeHit, Exclusions, FolderCache, Relation};
 use crate::in_use::Usage;
 use serde::Serialize;
 use std::io;
@@ -410,10 +410,10 @@ pub fn recheck_with(
 /// (see `in_use::data_volume_twin`). A path that cannot be resolved keeps only
 /// the names it was given; the link and in-use checks around this one keep
 /// unresolvable paths.
-fn spellings(path: &str, real_path: Option<&str>) -> Vec<PathBuf> {
+fn spellings(path: &str, real_path: Option<&str>, canonical: Option<&Path>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![PathBuf::from(path)];
     out.extend(real_path.map(PathBuf::from));
-    out.extend(std::fs::canonicalize(path).ok());
+    out.extend(canonical.map(Path::to_path_buf));
     let twins: Vec<PathBuf> = out
         .iter()
         .filter_map(|p| crate::in_use::data_volume_twin(p))
@@ -428,28 +428,59 @@ fn spellings(path: &str, real_path: Option<&str>) -> Vec<PathBuf> {
     out
 }
 
+/// Looks for an excluded folder inside `candidate` in the snapshot, with the
+/// rules from the folders between the scan root and the candidate (the ones
+/// the precomputed list of [`Below::Listed`] does not know). `Err` keeps the
+/// candidate.
+pub type ExtraQuery<'a> = dyn Fn(&Exclusions, &Path) -> Result<Option<ExcludeHit>, String> + 'a;
+
 /// Where to look for an excluded folder *inside* a candidate.
 pub enum Below<'a> {
-    /// At listing: the snapshot's folders that a name rule already matched.
-    Listed(&'a [ExcludeHit]),
+    /// At listing: the snapshot's folders that a rule of the run already
+    /// matched, and a query for the rules only this candidate has.
+    Listed(&'a [ExcludeHit], &'a ExtraQuery<'a>),
     /// Before a delete: walk the folders on disk, as they are now.
     OnDisk,
 }
 
 /// Is the candidate, a folder above it, or a folder inside it excluded?
 /// `real_path` is where the path really is when it goes through a same-volume
-/// link; both spellings are checked. Folders inside the candidate count
-/// because deleting the candidate deletes them.
+/// link; every name of the candidate is checked (see [`spellings`]). Folders
+/// inside the candidate count because deleting the candidate deletes them.
+/// Reads the `.diskyignore` of the folders above the candidate afresh.
 pub fn check_excluded(
     path: &str,
     real_path: Option<&str>,
     rules: &Exclusions,
     below: Below<'_>,
 ) -> Option<Kept> {
+    check_excluded_cached(path, real_path, rules, &mut FolderCache::default(), below)
+}
+
+/// [`check_excluded`] reading each folder's `.diskyignore` once per `cache`:
+/// the listing shares one between all its candidates.
+pub fn check_excluded_cached(
+    path: &str,
+    real_path: Option<&str>,
+    rules: &Exclusions,
+    cache: &mut FolderCache,
+    below: Below<'_>,
+) -> Option<Kept> {
+    let canonical = std::fs::canonicalize(path).ok();
+    let spellings = spellings(path, real_path, canonical.as_deref());
+    let applicable = match rules.applicable(&spellings, cache) {
+        Ok(applicable) => applicable,
+        Err(why) => {
+            return Some(Kept::unresolvable(
+                path,
+                format!("kept because an ignore file that applies to it cannot be used: {why}"),
+            ))
+        }
+    };
+    let rules = &applicable.all;
     if rules.is_empty() {
         return None;
     }
-    let spellings = spellings(path, real_path);
 
     for p in &spellings {
         if let Some(hit) = rules.covering(p).or_else(|| rules.path_rule_inside(p)) {
@@ -457,20 +488,38 @@ pub fn check_excluded(
         }
     }
     let inside = match below {
-        Below::Listed(dirs) => dirs
-            .iter()
-            .find(|d| d.matched.starts_with(path) && d.matched != Path::new(path))
-            .cloned(),
-        Below::OnDisk => match rules.name_rule_inside_on_disk(Path::new(path)) {
-            Ok(hit) => hit,
-            Err(e) => {
-                return Some(Kept::new(
-                    path,
-                    KeepReason::Unresolvable,
-                    format!("cannot look inside {path} for excluded folders: {e}"),
-                ))
+        Below::Listed(dirs, extra_query) => {
+            let listed = dirs
+                .iter()
+                .find(|d| d.matched.starts_with(path) && d.matched != Path::new(path))
+                .cloned();
+            if listed.is_some() || applicable.extra.is_empty() {
+                listed
+            } else {
+                match extra_query(&applicable.extra, Path::new(path)) {
+                    Ok(hit) => hit,
+                    Err(why) => {
+                        return Some(Kept::unresolvable(
+                            path,
+                            format!("cannot look inside {path} for excluded folders: {why}"),
+                        ))
+                    }
+                }
             }
-        },
+        }
+        // The real folder, so a rule's folder is found whatever the spelling.
+        Below::OnDisk => {
+            let walked = canonical.as_deref().unwrap_or(Path::new(path));
+            match rules.name_rule_inside_on_disk(walked) {
+                Ok(hit) => hit,
+                Err(e) => {
+                    return Some(Kept::unresolvable(
+                        path,
+                        format!("cannot look inside {path} for excluded folders: {e}"),
+                    ))
+                }
+            }
+        }
     };
     inside.map(|hit| excluded(path, Path::new(path), hit))
 }
@@ -851,15 +900,16 @@ mod tests {
             kept.detail
         );
 
+        let no_query = |_: &Exclusions, _: &Path| Ok(None);
         let listed = vec![r
             .name_rule_matches_dir(&t.p("home/proj/node_modules/pkg/Precious"))
             .unwrap()];
-        assert!(check_excluded(&path, None, &r, Below::Listed(&listed)).is_some());
+        assert!(check_excluded(&path, None, &r, Below::Listed(&listed, &no_query)).is_some());
         // A listed excluded folder elsewhere does not matter.
         let elsewhere = vec![r
             .name_rule_matches_dir(&t.p("home/other/Precious"))
             .unwrap()];
-        assert!(check_excluded(&path, None, &r, Below::Listed(&elsewhere)).is_none());
+        assert!(check_excluded(&path, None, &r, Below::Listed(&elsewhere, &no_query)).is_none());
     }
 
     #[test]
@@ -906,6 +956,67 @@ mod tests {
         let by_link = rules(&t, &[&t.s("home/alias")]);
         let real = t.s("home/real/Vault/proj/node_modules");
         assert!(check_excluded(&real, None, &by_link, Below::OnDisk).is_some());
+    }
+
+    #[test]
+    fn a_file_between_the_scan_root_and_the_candidate_keeps_it_and_names_the_file() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules")).unwrap();
+        std::fs::create_dir_all(t.p("home/work/other/node_modules")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "node_modules\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let kept =
+            check_excluded(&t.s("home/work/proj/node_modules"), None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert_eq!(kept.pattern.as_deref(), Some("node_modules"));
+        assert!(kept
+            .source
+            .as_deref()
+            .unwrap()
+            .ends_with("proj/.diskyignore"));
+        let other = t.s("home/work/other/node_modules");
+        assert!(check_excluded(&other, None, &r, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn a_broken_file_between_keeps_the_candidates_under_it_only() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules")).unwrap();
+        std::fs::create_dir_all(t.p("home/work/other/node_modules")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "*.log\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let kept =
+            check_excluded(&t.s("home/work/proj/node_modules"), None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+        assert!(kept.detail.contains("proj/.diskyignore"), "{}", kept.detail);
+        let other = t.s("home/work/other/node_modules");
+        assert!(check_excluded(&other, None, &r, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn a_rule_from_a_file_between_finds_an_excluded_folder_inside_in_the_listing() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules/pkg/Precious")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "Precious\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let path = t.s("home/work/proj/node_modules");
+        let found = t.p("home/work/proj/node_modules/pkg/Precious");
+        // The query answers with the folder the rule matches.
+        let query = |extra: &Exclusions, under: &Path| {
+            assert!(under.ends_with("proj/node_modules"));
+            Ok(extra.name_rule_matches_dir(&found))
+        };
+        let kept = check_excluded(&path, None, &r, Below::Listed(&[], &query)).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(
+            kept.detail.contains("deleting it would delete"),
+            "{}",
+            kept.detail
+        );
+        // A query that fails keeps the candidate.
+        let failing = |_: &Exclusions, _: &Path| Err("snapshot unreadable".to_string());
+        let kept = check_excluded(&path, None, &r, Below::Listed(&[], &failing)).unwrap();
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
     }
 
     /// `/System/Volumes/Data/Users/x` is another name of `/Users/x` on macOS.

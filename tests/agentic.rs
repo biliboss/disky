@@ -2144,6 +2144,119 @@ mod cleanup_exclude {
         }
     }
 
+    /// `.diskyignore` in a folder BETWEEN the scan root and the candidate.
+    #[test]
+    fn a_file_in_a_folder_between_the_scan_root_and_the_candidate_holds() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.filled("home/work/other/node_modules");
+            sb.write("home/work/proj/.diskyignore", "node_modules\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "excluded", "{label}: {v}");
+            assert!(
+                k["source"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("work/proj/.diskyignore"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_between_holds_for_a_folder_inside_a_candidate_too() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules/pkg/Precious");
+            sb.filled("home/work/other/node_modules");
+            sb.write("home/work/proj/.diskyignore", "Precious\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deleting it would delete"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules/pkg/Precious/big.js"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    /// A broken file in the middle is only found while checking the
+    /// candidates under it: they are kept; the rest of the run goes on.
+    #[test]
+    fn a_broken_file_between_keeps_the_candidates_under_it_and_the_run_goes_on() {
+        for body in ["*.log\n", "!keep\n"] {
+            for (label, mode) in MODES {
+                let sb = Sandbox::new();
+                sb.filled("home/work/proj/node_modules");
+                sb.filled("home/work/other/node_modules");
+                sb.write("home/work/proj/.diskyignore", body);
+                sb.scan("home/work");
+                let v = sb.json(mode, &[]);
+                assert_eq!(v["kept"][0]["reason"], "unresolvable", "{label}: {v}");
+                assert!(
+                    v["kept"][0]["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("proj/.diskyignore"),
+                    "{label}: {v}"
+                );
+                assert_effect(
+                    &sb,
+                    label,
+                    mode,
+                    &["home/work/proj/node_modules"],
+                    &["home/work/other/node_modules"],
+                );
+            }
+        }
+    }
+
+    /// A rule in a file looks below that file's folder, not at the folder's
+    /// own name or the ones above it.
+    #[test]
+    fn a_rule_never_matches_the_name_of_its_own_folder_or_the_ones_above() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/.diskyignore", "work\nhome\n");
+            sb.write("home/work/proj/.diskyignore", "proj\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            // `proj/.diskyignore` says `proj`: a rule for what is BELOW proj.
+            assert!(kept_paths(&v).is_empty(), "{label}: {v}");
+            assert_effect(&sb, label, mode, &[], &["home/work/proj/node_modules"]);
+        }
+    }
+
     #[test]
     fn flag_keeps_a_candidate_that_matches_and_cleans_the_rest() {
         for (label, mode) in MODES {

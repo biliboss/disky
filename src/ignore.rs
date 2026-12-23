@@ -104,16 +104,37 @@ pub fn should_skip(basename: &str, patterns: &[String]) -> bool {
 //
 // Cleanup reads the same `.diskyignore` files as the loader above (the scan
 // root and every folder up to HOME) plus `$HOME/.diskyignore` even when the
-// scan root is outside HOME, and the `--exclude` flags of one run. Unlike the
-// lenient loader, this reader fails closed: a file that exists but cannot be
-// read, or a line that cannot be honoured (a glob, a negation, a path that is
-// neither absolute nor `~/…`), stops the run. Silently dropping such a line
-// would delete the very folder the user asked to keep.
+// scan root is outside HOME, and the `--exclude` flags of one run. It also
+// reads the `.diskyignore` of every folder BETWEEN the scan root and a
+// candidate (`Exclusions::applicable`): `work/proj/.diskyignore` holds for the
+// candidates under `work/proj` even when the scan started at `work`.
+//
+// Unlike the lenient loader, this reader fails closed. A file at the scan
+// root, above it, or in HOME that cannot be read, or a line that cannot be
+// honoured (a glob, a negation, a path that is neither absolute nor `~/…`),
+// stops the run. A file in a folder between the root and a candidate is only
+// found while checking that candidate, so a broken one keeps the candidates
+// under it instead. Silently dropping a line would delete the very folder the
+// user asked to keep.
 //
 // Pattern meaning, unchanged: a plain pattern is a substring of a directory
 // basename. Added, because a line holding a `/` could never match a basename
 // before: `~/Library/Caches/Foo` or `/abs/path` name one folder (and what is
 // inside it); `~` stands for HOME. A trailing `/` is ignored.
+//
+// Scope: the rules of a file look at the folders BELOW the folder that holds
+// the file, never at that folder's own name or the ones above it. This is the
+// same for the root, the folders above it and the ones in between. Two cases
+// where a rule looks at the whole path instead: `$HOME/.diskyignore` for a
+// candidate outside HOME, and a candidate whose spelling is not under the
+// file's folder in any known spelling (the over-keeping side). `--exclude`
+// flags have no folder: they look at the whole path.
+//
+// Name rules look at folders only: a name pattern that happens to match a
+// FILE inside a candidate does not keep the candidate. A path rule naming a
+// file inside a candidate does keep it.
+
+use std::collections::HashMap;
 
 /// Where a pattern came from, for messages: a file path, or this.
 pub const FLAG_SOURCE: &str = "--exclude";
@@ -122,7 +143,8 @@ pub const FLAG_SOURCE: &str = "--exclude";
 enum RuleKind {
     /// Substring of a directory basename.
     Name(String),
-    /// One folder, spelled as written and, when it exists, its real path.
+    /// One folder or file, spelled as written and, when it exists, its real
+    /// path (and its macOS data-volume twin).
     Path(Vec<PathBuf>),
 }
 
@@ -131,6 +153,9 @@ struct Rule {
     text: String,
     source: String,
     kind: RuleKind,
+    /// The folder of the file the rule came from (each known
+    /// spelling): the rule looks below it. Empty: the whole path.
+    scope: Vec<PathBuf>,
 }
 
 /// How a candidate relates to the excluded folder that matched.
@@ -155,21 +180,87 @@ pub struct ExcludeHit {
     pub relation: Relation,
 }
 
-/// Every exclusion in force for one cleanup run.
+/// Every exclusion in force for one cleanup run, before looking at the
+/// folders between the scan root and each candidate.
 #[derive(Debug, Clone, Default)]
 pub struct Exclusions {
     rules: Vec<Rule>,
     scan_root: Option<PathBuf>,
     home: Option<PathBuf>,
     flags: Vec<String>,
+    /// Lowercased spellings of the scan root and HOME: the walk up from a
+    /// candidate stops there, because their files are already in `rules`.
+    stops: Vec<PathBuf>,
 }
 
-fn invalid(source: &str, detail: String) -> DiskyError {
+/// The rules of the `.diskyignore` files found between the scan root and some
+/// candidates, by file, so a folder shared by many candidates is read once.
+#[derive(Debug, Default)]
+pub struct FolderCache {
+    read: HashMap<PathBuf, Result<Vec<Rule>, String>>,
+}
+
+/// The rules in force for ONE candidate.
+#[derive(Debug, Clone)]
+pub struct Applicable {
+    /// Everything: the run's rules and the ones from folders above the candidate.
+    pub all: Exclusions,
+    /// Only the rules from folders between the scan root and the candidate.
+    pub extra: Exclusions,
+}
+
+/// A `.diskyignore` that cannot be used.
+struct FileProblem {
+    /// The file could not be read (exit 3), as opposed to a line that cannot
+    /// be honoured (exit 2).
+    unreadable: bool,
+    message: String,
+}
+
+impl FileProblem {
+    fn into_error(self) -> DiskyError {
+        if self.unreadable {
+            DiskyError::io(format!(
+                "{}; cleanup stopped and deleted nothing",
+                self.message
+            ))
+        } else {
+            DiskyError::new(ExitCode::Usage, "invalid exclude pattern", self.message)
+        }
+    }
+}
+
+fn invalid_flag(detail: String) -> DiskyError {
     DiskyError::new(
         ExitCode::Usage,
         "invalid exclude pattern",
-        format!("{source}: {detail}"),
+        format!("{FLAG_SOURCE}: {detail}"),
     )
+}
+
+/// The path as compared (exactly as written).
+fn fold(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// A folder and its other spellings (real path, macOS data-volume twin),
+/// as compared.
+fn spellings_of(folder: &Path) -> Vec<PathBuf> {
+    let mut all = vec![folder.to_path_buf()];
+    all.extend(fs::canonicalize(folder).ok());
+    let twins: Vec<PathBuf> = all
+        .iter()
+        .filter_map(|p| crate::in_use::data_volume_twin(p))
+        .collect();
+    all.extend(twins);
+    let mut folded: Vec<PathBuf> = Vec::new();
+    for p in all {
+        let f = fold(&p);
+        if !folded.contains(&f) {
+            folded.push(f);
+        }
+    }
+    folded
 }
 
 impl Exclusions {
@@ -189,35 +280,26 @@ impl Exclusions {
     ) -> Result<Self, DiskyError> {
         let mut rules = Vec::new();
         for file in ignore_files(scan_root, home) {
-            let source = file.display().to_string();
-            let Some(body) = read_ignore_file(&file)? else {
-                continue;
-            };
-            for (n, raw) in body.lines().enumerate() {
-                let line = raw.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                rules.push(
-                    Rule::parse(line, &source, home)
-                        .map_err(|why| invalid(&format!("{source} line {}", n + 1), why))?,
-                );
-            }
+            rules.extend(parse_file(&file, home).map_err(FileProblem::into_error)?);
         }
         for flag in flags {
             let text = flag.trim();
             if text.is_empty() || text.starts_with('#') {
-                return Err(invalid(FLAG_SOURCE, format!("{flag:?} is not a pattern")));
+                return Err(invalid_flag(format!("{flag:?} is not a pattern")));
             }
-            rules.push(
-                Rule::parse(text, FLAG_SOURCE, home).map_err(|why| invalid(FLAG_SOURCE, why))?,
-            );
+            rules.push(Rule::parse(text, FLAG_SOURCE, home, Vec::new()).map_err(invalid_flag)?);
         }
+        let stops = scan_root
+            .into_iter()
+            .chain(home)
+            .flat_map(spellings_of)
+            .collect();
         Ok(Exclusions {
             rules,
             scan_root: scan_root.map(Path::to_path_buf),
             home: home.map(Path::to_path_buf),
             flags: flags.to_vec(),
+            stops,
         })
     }
 
@@ -231,35 +313,80 @@ impl Exclusions {
         self.rules.is_empty()
     }
 
-    /// Basename substrings, for a snapshot query.
-    pub fn name_patterns(&self) -> Vec<&str> {
+    /// Does any rule name a folder by a part of its name?
+    pub fn has_name_rules(&self) -> bool {
         self.rules
             .iter()
-            .filter_map(|r| match &r.kind {
-                RuleKind::Name(p) => Some(p.as_str()),
-                RuleKind::Path(_) => None,
-            })
-            .collect()
+            .any(|r| matches!(r.kind, RuleKind::Name(_)))
+    }
+
+    /// The rules in force for a candidate known by `spellings`: the run's
+    /// rules plus the `.diskyignore` of every folder above the candidate,
+    /// from its own folder up to (not including) the scan root, in each
+    /// spelling. `Err` names the file that cannot be used; the caller keeps
+    /// the candidate. Reads each file once per `cache`.
+    pub fn applicable(
+        &self,
+        spellings: &[PathBuf],
+        cache: &mut FolderCache,
+    ) -> Result<Applicable, String> {
+        let mut extra = Vec::new();
+        if self.scan_root.is_some() || self.home.is_some() {
+            let mut folders: Vec<&Path> = Vec::new();
+            for spelling in spellings {
+                for folder in spelling.ancestors().skip(1) {
+                    if folder.parent().is_none() || self.stops.contains(&fold(folder)) {
+                        break;
+                    }
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
+                    }
+                }
+            }
+            for folder in folders {
+                let file = folder.join(".diskyignore");
+                let read = cache.read.entry(file.clone()).or_insert_with(|| {
+                    parse_file(&file, self.home.as_deref()).map_err(|p| p.message)
+                });
+                match read {
+                    Ok(rules) => extra.extend(rules.iter().cloned()),
+                    Err(message) => return Err(message.clone()),
+                }
+            }
+        }
+        let only_extra = Exclusions {
+            rules: extra,
+            ..Exclusions::default()
+        };
+        let mut all = self.clone();
+        all.rules.extend(only_extra.rules.iter().cloned());
+        Ok(Applicable {
+            all,
+            extra: only_extra,
+        })
     }
 
     /// The candidate itself, or a folder above it, is excluded.
     pub fn covering(&self, path: &Path) -> Option<ExcludeHit> {
+        let skips: Vec<usize> = self.rules.iter().map(|r| r.skip(path)).collect();
+        let folded_path = fold(path);
         let mut prefix = PathBuf::new();
-        for component in path.components() {
+        for (index, component) in path.components().enumerate() {
             prefix.push(component);
             let Component::Normal(name) = component else {
                 continue;
             };
             let name = name.to_string_lossy();
-            for rule in &self.rules {
+            let folded_prefix = fold(&prefix);
+            for (rule, skip) in self.rules.iter().zip(&skips) {
                 let hit = match &rule.kind {
-                    RuleKind::Name(p) => should_skip(&name, std::slice::from_ref(p)),
-                    RuleKind::Path(paths) => paths.contains(&prefix),
+                    RuleKind::Name(p) => index >= *skip && name.contains(p.as_str()),
+                    RuleKind::Path(paths) => paths.iter().any(|q| fold(q) == folded_prefix),
                 };
                 if hit {
                     return Some(rule.hit(
                         &prefix,
-                        if prefix == path {
+                        if fold(&prefix) == folded_path {
                             Relation::Itself
                         } else {
                             Relation::Inside
@@ -271,12 +398,16 @@ impl Exclusions {
         None
     }
 
-    /// An excluded folder named by a path rule lies inside `dir`.
+    /// An excluded folder (or file) named by a path rule lies inside `dir`.
     pub fn path_rule_inside(&self, dir: &Path) -> Option<ExcludeHit> {
+        let folded_dir = fold(dir);
         self.rules.iter().find_map(|rule| match &rule.kind {
             RuleKind::Path(paths) => paths
                 .iter()
-                .find(|q| q.starts_with(dir) && *q != dir)
+                .find(|q| {
+                    let q = fold(q);
+                    q.starts_with(&folded_dir) && q != folded_dir
+                })
                 .map(|q| rule.hit(q, Relation::Contains)),
             RuleKind::Name(_) => None,
         })
@@ -286,8 +417,9 @@ impl Exclusions {
     /// while looking *inside* a candidate).
     pub fn name_rule_matches_dir(&self, dir: &Path) -> Option<ExcludeHit> {
         let name = dir.file_name()?.to_string_lossy();
+        let index = dir.components().count() - 1;
         self.rules.iter().find_map(|rule| match &rule.kind {
-            RuleKind::Name(p) if should_skip(&name, std::slice::from_ref(p)) => {
+            RuleKind::Name(p) if index >= rule.skip(dir) && name.contains(p.as_str()) => {
                 Some(rule.hit(dir, Relation::Contains))
             }
             _ => None,
@@ -298,7 +430,7 @@ impl Exclusions {
     /// for one a name rule excludes. An unreadable folder is an error: the
     /// caller keeps the path.
     pub fn name_rule_inside_on_disk(&self, dir: &Path) -> std::io::Result<Option<ExcludeHit>> {
-        if self.name_patterns().is_empty() {
+        if !self.has_name_rules() {
             return Ok(None);
         }
         let mut stack = vec![dir.to_path_buf()];
@@ -320,7 +452,12 @@ impl Exclusions {
 }
 
 impl Rule {
-    fn parse(line: &str, source: &str, home: Option<&Path>) -> Result<Rule, String> {
+    fn parse(
+        line: &str,
+        source: &str,
+        home: Option<&Path>,
+        scope: Vec<PathBuf>,
+    ) -> Result<Rule, String> {
         if line.starts_with('!') {
             return Err(format!(
                 "{line:?}: negation (!) is not supported; remove the line"
@@ -386,7 +523,21 @@ impl Rule {
             text: line.to_string(),
             source: source.to_string(),
             kind,
+            scope,
         })
+    }
+
+    /// How many leading components of `path` belong to the file's folder and
+    /// are not looked at. 0 when the rule looks at the whole path.
+    fn skip(&self, path: &Path) -> usize {
+        if self.scope.is_empty() {
+            return 0;
+        }
+        let folded = fold(path);
+        self.scope
+            .iter()
+            .find(|folder| folded.starts_with(folder))
+            .map_or(0, |folder| folder.components().count())
     }
 
     fn hit(&self, matched: &Path, relation: Relation) -> ExcludeHit {
@@ -397,6 +548,29 @@ impl Rule {
             relation,
         }
     }
+}
+
+/// The rules of one `.diskyignore`, scoped to its folder. No file is no rules.
+fn parse_file(file: &Path, home: Option<&Path>) -> Result<Vec<Rule>, FileProblem> {
+    let source = file.display().to_string();
+    let Some(body) = read_ignore_file(file)? else {
+        return Ok(Vec::new());
+    };
+    let scope = file.parent().map(spellings_of).unwrap_or_default();
+    let mut rules = Vec::new();
+    for (n, raw) in body.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        rules.push(
+            Rule::parse(line, &source, home, scope.clone()).map_err(|why| FileProblem {
+                unreadable: false,
+                message: format!("{source} line {}: {why}", n + 1),
+            })?,
+        );
+    }
+    Ok(rules)
 }
 
 /// `.diskyignore` files in loader order (scan root first, then up to HOME),
@@ -428,21 +602,19 @@ fn ignore_files(scan_root: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// `Ok(None)` when there is no such file. A file that exists but cannot be
-/// read (permissions, not UTF-8, a link that leads nowhere) is an error.
-fn read_ignore_file(file: &Path) -> Result<Option<String>, DiskyError> {
-    let io_error = |e: std::io::Error| {
-        DiskyError::io(format!(
-            "cannot read {}: {e}; cleanup stopped and deleted nothing",
-            file.display()
-        ))
+/// read (permissions, not UTF-8, a link that leads nowhere) is a problem.
+fn read_ignore_file(file: &Path) -> Result<Option<String>, FileProblem> {
+    let unreadable = |e: std::io::Error| FileProblem {
+        unreadable: true,
+        message: format!("cannot read {}: {e}", file.display()),
     };
     match fs::symlink_metadata(file) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return Ok(None),
-        Err(e) => return Err(io_error(e)),
+        Err(e) => return Err(unreadable(e)),
     }
-    fs::read_to_string(file).map(Some).map_err(io_error)
+    fs::read_to_string(file).map(Some).map_err(unreadable)
 }
 
 #[cfg(test)]
@@ -531,11 +703,11 @@ mod tests {
     fn name_rule_covers_the_folder_itself_and_what_is_inside_it() {
         let home = tempdir().unwrap();
         let h = canon(&home);
-        let rules = load(&h, &h, &["Cache"]).unwrap();
+        let rules = load(&h, &h, &["Browser"]).unwrap();
         let itself = rules.covering(&h.join("p/BrowserCache")).unwrap();
         assert_eq!(itself.relation, Relation::Itself);
         assert_eq!(itself.source, FLAG_SOURCE);
-        assert_eq!(itself.pattern, "Cache");
+        assert_eq!(itself.pattern, "Browser");
         let inside = rules
             .covering(&h.join("p/BrowserCache/x/node_modules"))
             .unwrap();
@@ -736,5 +908,158 @@ mod tests {
     fn the_lenient_loader_keeps_its_old_meaning() {
         // The strict reader above must not change what the loader does.
         assert_eq!(parse("*.log\n!keepme\nok\n"), vec!["ok".to_string()]);
+    }
+
+    // --- folders between the scan root and a candidate ------------------------
+
+    fn applicable(rules: &Exclusions, path: &Path) -> Result<Applicable, String> {
+        rules.applicable(&[path.to_path_buf()], &mut FolderCache::default())
+    }
+
+    /// `home/work/{proj,other}/node_modules`, scan root `home/work`.
+    fn work_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempdir().unwrap();
+        let h = canon(&tmp);
+        for d in ["work/proj/node_modules", "work/other/node_modules"] {
+            fs::create_dir_all(h.join(d)).unwrap();
+        }
+        let work = h.join("work");
+        (tmp, h, work)
+    }
+
+    #[test]
+    fn a_file_between_the_scan_root_and_the_candidate_holds_for_what_is_below_it() {
+        let (_tmp, h, work) = work_tree();
+        fs::write(
+            work.join("proj/.diskyignore"),
+            "node_modules
+",
+        )
+        .unwrap();
+        let rules = load(&work, &h, &[]).unwrap();
+        assert!(rules.is_empty(), "the run's own rules do not have it");
+
+        let proj = applicable(&rules, &work.join("proj/node_modules")).unwrap();
+        let hit = proj
+            .all
+            .covering(&work.join("proj/node_modules"))
+            .expect("kept");
+        assert_eq!(hit.relation, Relation::Itself);
+        assert_eq!(
+            hit.source,
+            work.join("proj/.diskyignore").display().to_string()
+        );
+        assert!(!proj.extra.is_empty());
+
+        // Next to it, nothing applies.
+        let other = applicable(&rules, &work.join("other/node_modules")).unwrap();
+        assert!(other
+            .all
+            .covering(&work.join("other/node_modules"))
+            .is_none());
+        assert!(other.extra.is_empty());
+    }
+
+    #[test]
+    fn a_file_between_also_holds_through_a_link_to_its_folder() {
+        let (_tmp, h, work) = work_tree();
+        fs::write(work.join("proj/.diskyignore"), "node_modules\n").unwrap();
+        std::os::unix::fs::symlink(work.join("proj"), work.join("alias")).unwrap();
+        let rules = load(&work, &h, &[]).unwrap();
+        let given = work.join("alias/node_modules");
+        let canonical = work.join("proj/node_modules");
+        let both = [given.clone(), canonical];
+        let a = rules
+            .applicable(&both, &mut FolderCache::default())
+            .unwrap();
+        assert!(a.all.covering(&given).is_some());
+    }
+
+    #[test]
+    fn a_files_rules_look_below_its_own_folder_never_at_its_name_or_above() {
+        let (_tmp, h, work) = work_tree();
+        // `work` is the scan root's own folder name; `home`'s tempdir name is
+        // above it. Neither may match.
+        let own = work.file_name().unwrap().to_string_lossy().to_string();
+        fs::write(work.join(".diskyignore"), format!("{own}\n")).unwrap();
+        fs::write(work.join("proj/.diskyignore"), "proj\n").unwrap();
+        let above = h.file_name().unwrap().to_string_lossy().to_string();
+        fs::write(h.join(".diskyignore"), format!("{above}\n")).unwrap();
+        let rules = load(&work, &h, &[]).unwrap();
+        for candidate in ["proj/node_modules", "other/node_modules"] {
+            let path = work.join(candidate);
+            let a = applicable(&rules, &path).unwrap();
+            assert!(a.all.covering(&path).is_none(), "{candidate}");
+        }
+        // But a folder below a file's folder that has the name does match.
+        fs::create_dir_all(work.join(format!("sub-{own}/node_modules"))).unwrap();
+        let below = work.join(format!("sub-{own}/node_modules"));
+        assert!(applicable(&rules, &below)
+            .unwrap()
+            .all
+            .covering(&below)
+            .is_some());
+    }
+
+    #[test]
+    fn home_file_looks_at_the_whole_path_of_a_candidate_outside_home() {
+        let tmp = tempdir().unwrap();
+        let outside = canon(&tmp).join("ext/Projects");
+        let home = canon(&tmp).join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(outside.join("a/node_modules")).unwrap();
+        fs::write(home.join(".diskyignore"), "Projects\n").unwrap();
+        let rules = load(&outside, &home, &[]).unwrap();
+        assert!(rules.covering(&outside.join("a/node_modules")).is_some());
+    }
+
+    #[test]
+    fn a_broken_file_between_names_itself_and_is_read_once_per_cache() {
+        let (_tmp, h, work) = work_tree();
+        fs::write(work.join("proj/.diskyignore"), "*.log\n").unwrap();
+        let rules = load(&work, &h, &[]).unwrap(); // the run itself starts fine
+        let path = work.join("proj/node_modules");
+        let why = applicable(&rules, &path).unwrap_err();
+        assert!(
+            why.contains("proj/.diskyignore") && why.contains("line 1"),
+            "{why}"
+        );
+
+        // Not UTF-8: unreadable.
+        fs::write(work.join("proj/.diskyignore"), [0xff, 0xfe]).unwrap();
+        let why = applicable(&rules, &path).unwrap_err();
+        assert!(why.contains("cannot read"), "{why}");
+        assert!(
+            !why.contains("stopped"),
+            "a candidate is kept, not the run: {why}"
+        );
+
+        // Read once: the cache answers after the file is fixed.
+        let mut cache = FolderCache::default();
+        assert!(rules.applicable(&[path.clone()], &mut cache).is_err());
+        fs::write(work.join("proj/.diskyignore"), "x\n").unwrap();
+        assert!(rules.applicable(&[path.clone()], &mut cache).is_err());
+        assert!(rules
+            .applicable(&[path], &mut FolderCache::default())
+            .is_ok());
+    }
+
+    #[test]
+    fn a_broken_file_at_the_root_or_in_home_still_stops_the_run() {
+        let (_tmp, h, work) = work_tree();
+        fs::write(work.join(".diskyignore"), "*.log\n").unwrap();
+        assert_eq!(load(&work, &h, &[]).unwrap_err().code, ExitCode::Usage);
+        fs::remove_file(work.join(".diskyignore")).unwrap();
+        fs::write(h.join(".diskyignore"), [0xff, 0xfe]).unwrap();
+        assert_eq!(load(&work, &h, &[]).unwrap_err().code, ExitCode::Io);
+    }
+
+    #[test]
+    fn folders_are_not_looked_up_without_a_scan_root_or_home() {
+        let (_tmp, _h, work) = work_tree();
+        fs::write(work.join("proj/.diskyignore"), "node_modules\n").unwrap();
+        let none = Exclusions::default();
+        let a = applicable(&none, &work.join("proj/node_modules")).unwrap();
+        assert!(a.all.is_empty());
     }
 }

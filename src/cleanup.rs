@@ -1,7 +1,7 @@
 //! Find — and optionally remove — well-known disk-hoggy directories
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
-use crate::ignore::{ExcludeHit, Exclusions};
+use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
 use anyhow::Result;
@@ -577,6 +577,74 @@ mod tests {
         }
 
         #[test]
+        fn listing_reads_a_file_between_the_root_and_the_candidate_once_and_looks_inside() {
+            let (_tmp, root) = temp_root();
+            let a = root.join("proj/node_modules");
+            let b = root.join("proj/inner/node_modules");
+            let c = root.join("other/node_modules");
+            for d in [&a, &b, &c] {
+                fs::create_dir_all(d).unwrap();
+            }
+            // One candidate holds a folder that only `proj/.diskyignore` names.
+            fs::create_dir_all(a.join("pkg/Precious")).unwrap();
+            fs::write(root.join("proj/.diskyignore"), "Precious\n").unwrap();
+            let conn = snapshot_of(&[(&a, 10), (&b, 20), (&c, 30)]);
+            conn.execute(
+                "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'Precious', 0, true, 3)",
+                duckdb::params![a.join("pkg/Precious").display().to_string()],
+            )
+            .unwrap();
+            let listing = list_with(&conn, &targets(), 10, &rules(&root, &[]), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            let mut listed: Vec<_> = listing.hits.iter().map(|h| h.path.clone()).collect();
+            listed.sort();
+            let mut expected = vec![c.display().to_string(), b.display().to_string()];
+            expected.sort();
+            assert_eq!(listed, expected, "kept: {:?}", listing.kept);
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::Excluded);
+            assert_eq!(listing.kept[0].path, a.display().to_string());
+        }
+
+        #[test]
+        fn file_between_the_root_and_the_candidate_added_after_listing_is_honoured() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            let hits = [
+                plain_hit(&root.join("proj/node_modules")),
+                plain_hit(&root.join("other/node_modules")),
+            ];
+            fs::write(root.join("proj/.diskyignore"), "node_modules\n").unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert_eq!(applied.kept.len(), 1, "{:?}", applied.kept);
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(root.join("proj/node_modules").exists());
+            assert!(!root.join("other/node_modules").exists());
+        }
+
+        #[test]
+        fn file_between_that_is_broken_at_delete_time_keeps_only_the_candidates_under_it() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            let hits = [
+                plain_hit(&root.join("proj/node_modules")),
+                plain_hit(&root.join("other/node_modules")),
+            ];
+            fs::write(root.join("proj/.diskyignore"), "*.log\n").unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert_eq!(applied.kept.len(), 1, "{:?}", applied.kept);
+            assert_eq!(applied.kept[0].reason, KeepReason::Unresolvable);
+            assert!(root.join("proj/node_modules").exists());
+            assert!(!root.join("other/node_modules").exists(), "the run goes on");
+        }
+
+        #[test]
         fn excluded_folder_created_inside_a_candidate_after_listing_keeps_it() {
             let (_tmp, root) = temp_root();
             fs::create_dir_all(root.join("proj/node_modules")).unwrap();
@@ -741,6 +809,7 @@ pub fn list_with(
     };
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
+    let mut folder_files = FolderCache::default();
     for mut hit in find_all(conn, targets)? {
         if listing.hits.len() >= limit {
             break;
@@ -757,11 +826,14 @@ pub fn list_with(
                 continue;
             }
         }
-        if let Some(kept) = keep::check_excluded(
+        let under =
+            |extra: &Exclusions, candidate: &Path| excluded_dir_under(conn, extra, candidate);
+        if let Some(kept) = keep::check_excluded_cached(
             &hit.path,
             hit.real_path.as_deref(),
             rules,
-            Below::Listed(&excluded_dirs),
+            &mut folder_files,
+            Below::Listed(&excluded_dirs, &under),
         ) {
             listing.kept.push(kept);
             continue;
@@ -791,27 +863,50 @@ fn checked_path(hit: &CleanupHit) -> &str {
     hit.real_path.as_deref().unwrap_or(&hit.path)
 }
 
-/// Folders in the snapshot whose basename matches a name rule, so a candidate
-/// that holds one can be kept without walking the disk at listing time.
+/// Folders in the snapshot whose basename matches a name rule of the run, so
+/// a candidate that holds one can be kept without walking the disk at listing
+/// time. Every folder is read and the rule itself decides (case-insensitive,
+/// scoped), so the listing and the check on disk cannot disagree.
 fn excluded_dirs_in_snapshot(conn: &Connection, rules: &Exclusions) -> Result<Vec<ExcludeHit>> {
-    let patterns = rules.name_patterns();
-    if patterns.is_empty() {
+    if !rules.has_name_rules() {
         return Ok(Vec::new());
     }
-    let condition = vec!["strpos(name, ?) > 0"; patterns.len()].join(" OR ");
-    let mut stmt = conn.prepare(&format!(
-        "SELECT path FROM files WHERE is_dir AND ({condition})"
-    ))?;
-    let rows = stmt.query_map(duckdb::params_from_iter(patterns.iter()), |row| {
-        row.get::<_, String>(0)
-    })?;
+    let mut stmt = conn.prepare("SELECT path FROM files WHERE is_dir")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut out = Vec::new();
     for path in rows {
-        if let Some(hit) = rules.name_rule_matches_dir(std::path::Path::new(&path?)) {
+        if let Some(hit) = rules.name_rule_matches_dir(Path::new(&path?)) {
             out.push(hit);
         }
     }
     Ok(out)
+}
+
+/// The same for the rules of ONE candidate that the run does not have: the
+/// `.diskyignore` of folders between the scan root and the candidate. Looks
+/// only at the folders under the candidate.
+fn excluded_dir_under(
+    conn: &Connection,
+    extra: &Exclusions,
+    candidate: &Path,
+) -> Result<Option<ExcludeHit>, String> {
+    if !extra.has_name_rules() {
+        return Ok(None);
+    }
+    let prefix = format!("{}/", candidate.display());
+    let mut stmt = conn
+        .prepare("SELECT path FROM files WHERE is_dir AND starts_with(path, ?)")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([prefix], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for path in rows {
+        let path = path.map_err(|e| e.to_string())?;
+        if let Some(hit) = extra.name_rule_matches_dir(Path::new(&path)) {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
 }
 
 fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
