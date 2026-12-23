@@ -1,0 +1,38 @@
+#!/bin/sh
+# disky guard hook: target/ of Rust repos not built in 7 days.
+#
+# Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
+# Print the bytes freed (or that would be freed) as the last line. Exit 75
+# to skip because the tool is in use. Edit freely: disky never rewrites it.
+IDLE_DAYS=7
+set -- "$HOME/Developer"   # roots to look under; add more paths here
+
+results=$(
+  for root in "$@"; do
+    [ -d "$root" ] || continue
+    find "$root" -xdev \( -name node_modules -o -name .git \) -prune -o \
+      -type d -name target -print -prune 2>/dev/null
+  done | while IFS= read -r t; do
+    [ -f "$(dirname "$t")/Cargo.toml" ] || continue
+    # Built recently: leave it.
+    [ -z "$(find "$t" -type f -mtime -$IDLE_DAYS -print -quit 2>/dev/null)" ] || continue
+    # cargo holds .cargo-lock open while it builds.
+    if [ -n "$(find "$t" -maxdepth 3 -name .cargo-lock -exec lsof -t -- {} + 2>/dev/null)" ]; then
+      echo busy
+      continue
+    fi
+    kb=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
+    if [ "${DISKY_APPLY:-0}" = 1 ]; then
+      rm -rf -- "$t" || continue
+    fi
+    echo "$kb"
+  done
+)
+
+bytes=$(printf '%s\n' "$results" | awk '/^[0-9]+$/ {s += $1} END {printf "%d", s * 1024}')
+busy=$(printf '%s\n' "$results" | grep -c '^busy$')
+if [ "$bytes" -eq 0 ] && [ "$busy" -gt 0 ]; then
+  echo "cargo holds a build lock in $busy target dir(s)" >&2
+  exit 75
+fi
+echo "$bytes"

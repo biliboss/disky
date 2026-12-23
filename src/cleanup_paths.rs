@@ -1,0 +1,862 @@
+//! `disky cleanup --path` — the cleanup checks for folders the caller names,
+//! with no snapshot. The starter hooks of `disky guard` use it: a hook picks
+//! candidates its own way (a project idle for 14 days) and asks disky whether
+//! each one may go, so the guard cannot delete what `disky cleanup` would keep.
+//!
+//! Every path goes through the checks of a snapshot run, in the same order:
+//! links ([`keep::check`]), `.diskyignore` and `--exclude`, whether a tool
+//! puts the folder back ([`crate::rebuild`], or [`ToolCache`]), git, and the
+//! processes (read once for the listing). With `--apply` each path is checked
+//! again right before it is removed (`cleanup::check_before_delete`, the same
+//! function `disky cleanup --apply` calls). `.diskyignore` is read from each
+//! path's folder up to `$HOME`, plus `$HOME/.diskyignore`.
+//!
+//! A snapshot run sizes a folder from the snapshot. Here the folder is
+//! measured on disk, as the bytes that removing it frees (see [`disk_usage`]),
+//! and measured again right before it is removed, so the number a hook prints
+//! is what was removed.
+
+use crate::cleanup::{
+    check_before_delete, CleanupHit, FreshCheck, Listing, NotInspectedCount, Origin, TARGETS,
+};
+use crate::git_check::GitCheck;
+use crate::ignore::Exclusions;
+use crate::in_use::{ProcessSnapshot, SnapshotError, Usage};
+use crate::keep::{self, Checked, KeepReason, Kept};
+use crate::rebuild::{Label, Rebuild, Verdict};
+use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+/// The whole cache of a tool that fills it again by itself. These folders have
+/// no lockfile beside them for [`crate::rebuild`] to find, so the caller names
+/// the tool and [`ToolCache::judge`] decides what that is worth. Every other
+/// check still applies.
+///
+/// Two kinds, because the evidence differs:
+/// - **bun and sccache** are removed by disky, so only the tool's exact default
+///   cache folder under `$HOME` is accepted (see [`ToolCache::default_folders`]).
+///   Nothing else is: not a folder with the tool's name in its path, not a
+///   parent of the cache, not `$HOME`.
+/// - **uv and pnpm** remove their own cache (`uv cache prune`, `pnpm store
+///   prune`: the tool knows what is unused, and uv's documentation says it is
+///   "never safe to modify the cache directly"). disky never removes these
+///   folders: `--apply` with them is a usage error, and without it disky only
+///   runs the checks and measures the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCache {
+    Uv,
+    Pnpm,
+    Sccache,
+    Bun,
+}
+
+impl ToolCache {
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolCache::Uv => "uv",
+            ToolCache::Pnpm => "pnpm",
+            ToolCache::Sccache => "sccache",
+            ToolCache::Bun => "bun",
+        }
+    }
+
+    /// uv and pnpm prune their own cache; disky only checks and measures it.
+    pub fn removed_by_the_tool(self) -> bool {
+        matches!(self, ToolCache::Uv | ToolCache::Pnpm)
+    }
+
+    /// Text for people, never run by disky.
+    fn command(self) -> &'static str {
+        match self {
+            ToolCache::Uv => "uv cache prune",
+            ToolCache::Pnpm => "pnpm store prune",
+            ToolCache::Sccache => "cargo build",
+            ToolCache::Bun => "bun install",
+        }
+    }
+
+    /// The default cache folder of the tool, relative to `$HOME`, as its
+    /// documentation gives it (bun: bun.com/docs/pm/global-cache; sccache:
+    /// docs/Local.md, "`~/.cache/sccache` on Linux ... `~/Library/Caches/
+    /// Mozilla.sccache` on MacOS"). A folder the tool is told to use through
+    /// `BUN_INSTALL_CACHE_DIR` or `SCCACHE_DIR` is not one of these.
+    fn default_folders(self) -> &'static [&'static str] {
+        match self {
+            ToolCache::Bun => &[".bun/install/cache"],
+            ToolCache::Sccache => &[".cache/sccache", "Library/Caches/Mozilla.sccache"],
+            ToolCache::Uv | ToolCache::Pnpm => &[],
+        }
+    }
+
+    /// Is this the folder the caller says it is? `checked` is the real folder
+    /// (the listed path, or where a same-volume link leads). `$HOME` is read
+    /// from the environment.
+    pub fn judge(self, listed: &str, checked: &Path) -> Verdict {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        self.judge_in(home.as_deref(), listed, checked)
+    }
+
+    /// [`ToolCache::judge`] with `$HOME` given.
+    pub fn judge_in(self, home: Option<&Path>, listed: &str, checked: &Path) -> Verdict {
+        let evidence = if self.removed_by_the_tool() {
+            Ok(format!(
+                "no evidence: the caller named this folder as {0}'s cache (the folder `{0}` reports). disky does not check that it is, and never removes it: {0} does, with `{1}`",
+                self.name(),
+                self.command()
+            ))
+        } else {
+            self.exact_default_folder(home, checked)
+        };
+        match evidence {
+            Ok(evidence) => Verdict::Rebuilt(Rebuild {
+                label: Label::Rebuilt,
+                rebuild_command: self.command().to_string(),
+                evidence,
+            }),
+            Err(why) => {
+                let mut kept = Kept::new(
+                    listed,
+                    KeepReason::UnknownOrigin,
+                    format!("{listed} is not {}'s cache folder: {why}", self.name()),
+                );
+                kept.label = Some(Label::Unknown);
+                Verdict::Keep(kept)
+            }
+        }
+    }
+
+    /// `Ok(evidence)` when the real folder IS one of the tool's default cache
+    /// folders under the real `$HOME`, the comparison made on canonical paths:
+    /// a link at the default place that leads somewhere else is not the cache,
+    /// and neither is a parent of it or `$HOME`.
+    fn exact_default_folder(self, home: Option<&Path>, checked: &Path) -> Result<String, String> {
+        let defaults = self.default_folders();
+        let shown = defaults
+            .iter()
+            .map(|d| format!("$HOME/{d}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+            return Err(format!(
+                "HOME is not set, so {shown} cannot be told apart from any other folder"
+            ));
+        };
+        let real_home = std::fs::canonicalize(home)
+            .map_err(|e| format!("cannot resolve HOME {}: {e}", home.display()))?;
+        let real = std::fs::canonicalize(checked)
+            .map_err(|e| format!("cannot resolve {}: {e}", checked.display()))?;
+        match defaults.iter().find(|d| real == real_home.join(d)) {
+            Some(d) => Ok(format!(
+                "it is exactly {}'s default cache folder, $HOME/{d} (the tool's documentation); no file inside identifies it",
+                self.name()
+            )),
+            None => Err(format!(
+                "disky only accepts the default folder of {}, {shown}, and the real folder is {}",
+                self.name(),
+                real.display()
+            )),
+        }
+    }
+}
+
+/// What removing a folder frees, measured on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskUse {
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// Bytes a removal of `path` frees and the number of files, read from the
+/// disk: blocks actually allocated (`st_blocks`, so a sparse file counts what
+/// it takes), the folders themselves, links not followed. A file with several
+/// hard links frees its blocks only when every link is inside `path`, so it
+/// counts once, when its last link is seen. An unreadable folder is an error:
+/// the number would be a guess.
+pub fn disk_usage(path: &Path) -> io::Result<DiskUse> {
+    let mut usage = DiskUse::default();
+    // (device, inode) -> (links not seen yet, blocks in bytes)
+    let mut shared: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+    let mut stack = vec![path.to_path_buf()];
+    usage.bytes += std::fs::symlink_metadata(path)?.blocks() * 512;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            let bytes = meta.blocks() * 512;
+            if meta.is_dir() {
+                usage.bytes += bytes;
+                stack.push(entry.path());
+                continue;
+            }
+            usage.files += 1;
+            if meta.nlink() <= 1 || !meta.is_file() {
+                usage.bytes += bytes;
+                continue;
+            }
+            let slot = shared
+                .entry((meta.dev(), meta.ino()))
+                .or_insert((meta.nlink(), bytes));
+            slot.0 -= 1;
+            if slot.0 == 0 {
+                usage.bytes += slot.1;
+            }
+        }
+    }
+    Ok(usage)
+}
+
+/// The category a path is listed under: the cleanup target its name belongs to
+/// (`node_modules`, `venv`, …), the tool for a tool cache, else its own name.
+fn category_of(path: &Path, origin: Origin) -> String {
+    if let Origin::ToolCache(tool) = origin {
+        return tool.name().to_string();
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    TARGETS
+        .iter()
+        .find(|(_, names)| names.contains(&name.as_str()))
+        .map(|(category, _)| (*category).to_string())
+        .unwrap_or(name)
+}
+
+// `Kept` is the whole answer and is returned at most once per path: boxing it
+// would only add noise.
+#[allow(clippy::result_large_err)]
+fn measured(path: &str, usage: io::Result<DiskUse>) -> Result<DiskUse, Kept> {
+    usage.map_err(|e| {
+        Kept::unresolvable(
+            path,
+            format!("cannot measure {path} to tell what removing it frees: {e}"),
+        )
+    })
+}
+
+/// Run the checks on every path, nothing removed. A path that passes is a
+/// candidate (`hits`, biggest first, with the bytes it frees); one that does
+/// not is in `kept` with the reason. The process table is read once, only if a
+/// path got that far.
+pub fn list_paths(
+    paths: &[String],
+    origin: Origin,
+    rules: &Exclusions,
+    take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
+    git: &GitCheck,
+) -> Listing {
+    let mut listing = Listing {
+        hits: Vec::new(),
+        kept: Vec::new(),
+        not_inspected: NotInspectedCount::default(),
+    };
+    let taken: RefCell<Option<Result<ProcessSnapshot, SnapshotError>>> = RefCell::new(None);
+    let usage = |dir: &Path| -> Usage {
+        let mut taken = taken.borrow_mut();
+        match taken.get_or_insert_with(take_snapshot) {
+            Ok(snapshot) => snapshot.check(dir),
+            Err(e) => Usage::Unknown(e.reason.clone()),
+        }
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for path in paths {
+        let path = path.as_str();
+        if seen.contains(&path) {
+            continue;
+        }
+        seen.push(path);
+        let mut hit = CleanupHit {
+            category: category_of(Path::new(path), origin),
+            path: path.to_string(),
+            bytes: 0,
+            files: 0,
+            link: None,
+            real_path: None,
+            rebuild: None,
+        };
+        match keep::check(path) {
+            Checked::Clear { via } => {
+                if let Some(via) = via {
+                    hit.link = Some(via.link);
+                    hit.real_path = Some(via.real_path);
+                }
+            }
+            Checked::Keep(kept) => {
+                listing.kept.push(kept);
+                continue;
+            }
+        }
+        match check_before_delete(&hit, origin, rules, &usage, git) {
+            Err(kept) => {
+                listing.kept.push(kept);
+                continue;
+            }
+            Ok(rebuilt) => hit.rebuild = rebuilt,
+        }
+        let checked = hit.real_path.clone().unwrap_or_else(|| hit.path.clone());
+        match measured(path, disk_usage(Path::new(&checked))) {
+            Ok(u) => {
+                hit.bytes = u.bytes;
+                hit.files = u.files;
+                listing.hits.push(hit);
+            }
+            Err(kept) => listing.kept.push(kept),
+        }
+    }
+    if let Some(Ok(snapshot)) = taken.borrow().as_ref() {
+        listing.not_inspected = NotInspectedCount::of(snapshot);
+    }
+    listing.hits.sort_by_key(|h| std::cmp::Reverse(h.bytes));
+    listing
+}
+
+/// A removal that failed, part-way or at the start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoveFailure {
+    pub path: String,
+    pub error: String,
+    /// What was removed before it stopped.
+    pub bytes_removed: u64,
+}
+
+/// What [`apply_paths`] did.
+#[derive(Debug, Clone, Default)]
+pub struct PathsApplied {
+    /// Paths removed, with `bytes` and `files` as measured right before the
+    /// removal.
+    pub removed: Vec<CleanupHit>,
+    /// Listed paths that failed a check right before the removal.
+    pub kept: Vec<Kept>,
+    pub failed: Vec<RemoveFailure>,
+}
+
+/// Remove the paths [`list_paths`] returned. Each is checked again just
+/// before: the links ([`keep::recheck`]), then `check_before_delete` with a
+/// fresh read of the processes for that path. A removal that fails does not
+/// stop the others.
+pub fn apply_paths(
+    hits: &[CleanupHit],
+    origin: Origin,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
+) -> PathsApplied {
+    let mut applied = PathsApplied::default();
+    if matches!(origin, Origin::ToolCache(tool) if tool.removed_by_the_tool()) {
+        // The command line refuses this first; this keeps the library from
+        // ever removing a folder that only the tool may prune.
+        for h in hits {
+            applied.kept.push(Kept::new(
+                &h.path,
+                KeepReason::UnknownOrigin,
+                format!(
+                    "{} removes its own cache; disky never removes this folder",
+                    category_of(Path::new(&h.path), origin)
+                ),
+            ));
+        }
+        return applied;
+    }
+    for h in hits {
+        if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+            applied.kept.push(kept);
+            continue;
+        }
+        if let Err(kept) = check_before_delete(h, origin, rules, fresh, git) {
+            applied.kept.push(kept);
+            continue;
+        }
+        let checked = h.real_path.as_deref().unwrap_or(&h.path);
+        let before = match measured(&h.path, disk_usage(Path::new(checked))) {
+            Ok(u) => u,
+            Err(kept) => {
+                applied.kept.push(kept);
+                continue;
+            }
+        };
+        match std::fs::remove_dir_all(&h.path) {
+            Ok(()) => {
+                let mut done = h.clone();
+                done.bytes = before.bytes;
+                done.files = before.files;
+                applied.removed.push(done);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !Path::new(checked).exists() => {}
+            Err(e) => {
+                let left = match disk_usage(Path::new(checked)) {
+                    Ok(u) => u.bytes,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                    Err(_) => before.bytes,
+                };
+                applied.failed.push(RemoveFailure {
+                    path: h.path.clone(),
+                    error: e.to_string(),
+                    bytes_removed: before.bytes.saturating_sub(left),
+                });
+            }
+        }
+    }
+    applied
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::keep::KeepReason;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    /// A temp folder with a fake HOME inside it. Nothing here reads the real one.
+    struct World {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            std::fs::create_dir_all(root.join("home")).unwrap();
+            World { _tmp: tmp, root }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+
+        /// An npm project: lockfile beside, npm's own marker inside.
+        fn npm_project(&self, name: &str, payload: usize) -> String {
+            let project = self.home().join(name);
+            std::fs::create_dir_all(project.join("node_modules/x")).unwrap();
+            std::fs::write(project.join("package.json"), "{}").unwrap();
+            std::fs::write(project.join("package-lock.json"), "{}").unwrap();
+            std::fs::write(project.join("node_modules/.package-lock.json"), "{}").unwrap();
+            std::fs::write(project.join("node_modules/x/a.js"), vec![1u8; payload]).unwrap();
+            project.join("node_modules").display().to_string()
+        }
+
+        fn rules(&self, flags: &[&str]) -> Exclusions {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            Exclusions::load_from(None, Some(&self.home()), &flags).unwrap()
+        }
+    }
+
+    fn free() -> Result<ProcessSnapshot, SnapshotError> {
+        ProcessSnapshot::take(std::time::Duration::from_secs(10))
+    }
+
+    fn reasons(listing: &Listing) -> Vec<(String, KeepReason)> {
+        listing
+            .kept
+            .iter()
+            .map(|k| (k.path.clone(), k.reason))
+            .collect()
+    }
+
+    #[test]
+    fn a_folder_with_evidence_is_listed_with_the_bytes_removing_it_frees() {
+        let w = World::new();
+        let path = w.npm_project("p", 100_000);
+        let listing = list_paths(
+            &[path.clone(), path.clone()],
+            Origin::Rules,
+            &w.rules(&[]),
+            &free,
+            &GitCheck::new(),
+        );
+        assert_eq!(listing.hits.len(), 1, "a path given twice counts once");
+        let hit = &listing.hits[0];
+        assert_eq!(hit.category, "node_modules");
+        assert_eq!(hit.rebuild.as_ref().unwrap().rebuild_command, "npm ci");
+        assert_eq!(hit.files, 2);
+        assert!(hit.bytes >= 100_000, "{}", hit.bytes);
+        assert_eq!(hit.bytes, disk_usage(Path::new(&path)).unwrap().bytes);
+    }
+
+    #[test]
+    fn what_a_snapshot_run_keeps_is_kept_here_with_the_same_reason() {
+        let w = World::new();
+        // No lockfile (a pnpm-style folder), a relative path, a missing path,
+        // a link to a folder, an excluded folder.
+        let bare = w.home().join("bare/node_modules");
+        std::fs::create_dir_all(&bare).unwrap();
+        let real = w.npm_project("real", 10);
+        let alias = w.home().join("alias");
+        symlink(&real, &alias).unwrap();
+        let skipped = w.npm_project("skip-me", 10);
+        let paths = vec![
+            bare.display().to_string(),
+            "node_modules".to_string(),
+            w.home().join("missing/node_modules").display().to_string(),
+            alias.display().to_string(),
+            skipped.clone(),
+        ];
+        let listing = list_paths(
+            &paths,
+            Origin::Rules,
+            &w.rules(&["skip-me"]),
+            &free,
+            &GitCheck::new(),
+        );
+        assert!(listing.hits.is_empty(), "{:?}", listing.hits);
+        let got = reasons(&listing);
+        let reason = |p: &str| got.iter().find(|(path, _)| path == p).map(|(_, r)| *r);
+        assert_eq!(
+            reason(&bare.display().to_string()),
+            Some(KeepReason::UnknownOrigin)
+        );
+        assert_eq!(reason("node_modules"), Some(KeepReason::RelativePath));
+        assert_eq!(
+            reason(&w.home().join("missing/node_modules").display().to_string()),
+            Some(KeepReason::Unresolvable)
+        );
+        assert_eq!(
+            reason(&alias.display().to_string()),
+            Some(KeepReason::PathIsLink)
+        );
+        assert_eq!(reason(&skipped), Some(KeepReason::Excluded));
+    }
+
+    #[test]
+    fn a_process_table_that_cannot_be_read_keeps_every_candidate() {
+        let w = World::new();
+        let path = w.npm_project("p", 10);
+        let broken = || {
+            Err(SnapshotError {
+                reason: "no /proc here".to_string(),
+            })
+        };
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            Origin::Rules,
+            &w.rules(&[]),
+            &broken,
+            &GitCheck::new(),
+        );
+        assert!(listing.hits.is_empty());
+        assert_eq!(reasons(&listing), [(path, KeepReason::InUseUnknown)]);
+    }
+
+    #[test]
+    fn git_unknown_keeps_a_folder_inside_a_repository() {
+        let w = World::new();
+        let path = w.npm_project("p", 10);
+        std::fs::create_dir_all(w.home().join("p/.git")).unwrap();
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            Origin::Rules,
+            &w.rules(&[]),
+            &free,
+            &GitCheck::with_program("/nonexistent/git"),
+        );
+        assert_eq!(reasons(&listing), [(path, KeepReason::GitUnknown)]);
+    }
+
+    #[test]
+    fn apply_removes_and_reports_the_bytes_measured_just_before() {
+        let w = World::new();
+        let path = w.npm_project("p", 200_000);
+        let git = GitCheck::new();
+        let rules = w.rules(&[]);
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            Origin::Rules,
+            &rules,
+            &free,
+            &git,
+        );
+        let listed = listing.hits[0].bytes;
+        // It grew after it was listed: the number is the one at delete time.
+        std::fs::write(Path::new(&path).join("x/b.js"), vec![1u8; 300_000]).unwrap();
+        let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &|_| Usage::Free, &git);
+        assert!(applied.kept.is_empty() && applied.failed.is_empty());
+        assert!(!Path::new(&path).exists());
+        assert_eq!(applied.removed.len(), 1);
+        assert!(applied.removed[0].bytes >= listed + 300_000);
+    }
+
+    #[test]
+    fn a_process_that_appears_before_the_delete_keeps_the_folder() {
+        let w = World::new();
+        let path = w.npm_project("p", 10);
+        let git = GitCheck::new();
+        let rules = w.rules(&[]);
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            Origin::Rules,
+            &rules,
+            &free,
+            &git,
+        );
+        let busy = |_: &Path| {
+            Usage::InUse(vec![crate::in_use::Holder {
+                pid: 7,
+                name: "node".into(),
+            }])
+        };
+        let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &busy, &git);
+        assert!(applied.removed.is_empty());
+        assert_eq!(applied.kept[0].reason, KeepReason::InUse);
+        assert!(Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_failed_removal_says_how_much_went_before_it_stopped() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root removes anything
+        }
+        let w = World::new();
+        let path = w.npm_project("p", 50_000);
+        // A folder that cannot be emptied, listed after the plain files.
+        let locked = Path::new(&path).join("zz-locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let git = GitCheck::new();
+        let rules = w.rules(&[]);
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            Origin::Rules,
+            &rules,
+            &free,
+            &git,
+        );
+        // The folder holds a file, which the label allows: the listing is a candidate.
+        assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+        let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &|_| Usage::Free, &git);
+        // What is left, measured the way the listing measured the whole.
+        let left = disk_usage(Path::new(&path)).unwrap().bytes;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(applied.removed.is_empty());
+        assert_eq!(applied.failed.len(), 1);
+        assert_eq!(applied.failed[0].path, path);
+        assert!(left > 0, "the locked folder is still there");
+        // How much went before it stopped depends on the order the system lists
+        // the entries in (the locked folder may be first): it is whatever is gone.
+        assert_eq!(
+            applied.failed[0].bytes_removed,
+            listing.hits[0].bytes - left,
+            "{:?}",
+            applied.failed
+        );
+    }
+
+    #[test]
+    fn disk_usage_counts_a_hard_linked_file_only_when_every_link_is_inside() {
+        let w = World::new();
+        let inside = w.home().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("a"), vec![1u8; 1 << 20]).unwrap();
+        std::fs::hard_link(inside.join("a"), inside.join("b")).unwrap();
+        // The same data linked from outside is not freed by removing `shared`.
+        let shared = w.home().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("c"), vec![1u8; 1 << 20]).unwrap();
+        std::fs::hard_link(shared.join("c"), w.home().join("outside")).unwrap();
+
+        let both = disk_usage(&inside).unwrap();
+        let one = disk_usage(&shared).unwrap();
+        assert_eq!(both.files, 2);
+        assert!(both.bytes >= 1 << 20, "{both:?}");
+        assert!(
+            one.bytes < 1 << 20,
+            "its data stays through the other link: {one:?}"
+        );
+    }
+
+    /// `$HOME` ends in `ubuntu` (which contains `bun`), with the kinds of
+    /// folder that used to pass because a name was in the path.
+    fn home_named(w: &World, name: &str) -> PathBuf {
+        let home = w.root.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn accepted(tool: ToolCache, home: &Path, folder: &Path) -> bool {
+        matches!(
+            tool.judge_in(Some(home), &folder.display().to_string(), folder),
+            Verdict::Rebuilt(_)
+        )
+    }
+
+    #[test]
+    fn bun_and_sccache_accept_only_their_exact_default_folder_under_home() {
+        let w = World::new();
+        let home = home_named(&w, "ubuntu");
+        let bun = home.join(".bun/install/cache");
+        let linux_sccache = home.join(".cache/sccache");
+        let mac_sccache = home.join("Library/Caches/Mozilla.sccache");
+        for dir in [&bun, &linux_sccache, &mac_sccache] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(accepted(ToolCache::Bun, &home, &bun));
+        assert!(accepted(ToolCache::Sccache, &home, &linux_sccache));
+        assert!(accepted(ToolCache::Sccache, &home, &mac_sccache));
+        // The other tool's folder is not this tool's.
+        assert!(!accepted(ToolCache::Bun, &home, &linux_sccache));
+        assert!(!accepted(ToolCache::Sccache, &home, &bun));
+
+        // Everything else is unknown, the name of the tool in the path or not.
+        let docs = home.join("Documents");
+        let notes = home.join("Developer/pnpm-notes");
+        let project = home.join("Developer/sccache-fork");
+        let other_home = w.root.join("home-of-bun");
+        for dir in [&docs, &notes, &project, &other_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let wrong: Vec<&Path> = vec![
+            &docs,
+            &notes,
+            &project,
+            &other_home,
+            &home,          // HOME itself
+            &w.root,        // a parent of HOME
+            Path::new("/"), // the root
+        ];
+        for tool in [ToolCache::Bun, ToolCache::Sccache] {
+            for folder in &wrong {
+                assert!(!accepted(tool, &home, folder), "{tool:?} {folder:?}");
+            }
+        }
+        // A parent of the cache.
+        for parent in [bun.parent().unwrap(), home.join(".bun").as_path()] {
+            assert!(!accepted(ToolCache::Bun, &home, parent), "{parent:?}");
+        }
+        assert!(!accepted(
+            ToolCache::Sccache,
+            &home,
+            home.join(".cache").as_path()
+        ));
+        // No HOME: nothing can be told apart.
+        assert!(!matches!(
+            ToolCache::Bun.judge_in(None, "x", &bun),
+            Verdict::Rebuilt(_)
+        ));
+    }
+
+    #[test]
+    fn a_link_at_the_default_place_is_not_the_cache_it_points_to() {
+        let w = World::new();
+        let home = home_named(&w, "ubuntu");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("t.txt"), "mine").unwrap();
+        std::fs::create_dir_all(home.join(".bun/install")).unwrap();
+        symlink(&docs, home.join(".bun/install/cache")).unwrap();
+        // The listed path is the link, and the real folder it leads to.
+        for folder in [home.join(".bun/install/cache"), docs.clone()] {
+            let shown = folder.display().to_string();
+            let Verdict::Keep(kept) = ToolCache::Bun.judge_in(Some(&home), &shown, &folder) else {
+                panic!("{folder:?} was accepted");
+            };
+            assert_eq!(kept.reason, KeepReason::UnknownOrigin);
+            assert_eq!(kept.label, Some(Label::Unknown));
+        }
+    }
+
+    #[test]
+    fn uv_and_pnpm_are_measured_never_removed_and_no_evidence_is_claimed() {
+        let w = World::new();
+        let folder = w.home().join("Documents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("t.txt"), "mine").unwrap();
+        for tool in [ToolCache::Uv, ToolCache::Pnpm] {
+            assert!(tool.removed_by_the_tool());
+            let Verdict::Rebuilt(r) = tool.judge_in(Some(&w.home()), "x", &folder) else {
+                panic!("{tool:?} is only measured");
+            };
+            assert!(r.evidence.starts_with("no evidence"), "{}", r.evidence);
+            assert!(r.evidence.contains("never removes it"), "{}", r.evidence);
+            assert!(!r.evidence.contains("CACHEDIR"), "{}", r.evidence);
+            assert!(
+                r.rebuild_command.ends_with("prune"),
+                "{}",
+                r.rebuild_command
+            );
+
+            // Even if a caller gets a listing, the library removes nothing.
+            let rules = w.rules(&[]);
+            let git = GitCheck::new();
+            let path = folder.display().to_string();
+            let listing = list_paths(
+                std::slice::from_ref(&path),
+                Origin::ToolCache(tool),
+                &rules,
+                &free,
+                &git,
+            );
+            assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+            let applied = apply_paths(
+                &listing.hits,
+                Origin::ToolCache(tool),
+                &rules,
+                &|_| Usage::Free,
+                &git,
+            );
+            assert!(applied.removed.is_empty() && applied.failed.is_empty());
+            assert_eq!(applied.kept.len(), 1);
+            assert!(folder.join("t.txt").exists());
+        }
+        assert!(!ToolCache::Bun.removed_by_the_tool() && !ToolCache::Sccache.removed_by_the_tool());
+    }
+
+    #[test]
+    fn a_repository_inside_uv_s_cache_is_uv_s_own_but_one_above_it_still_counts() {
+        let w = World::new();
+        // uv writes an empty `.git` file in sdists-v* (and clones git
+        // dependencies into git-v0): that is its cache, not somebody's work.
+        let cache = w.root.join("cache/uv");
+        std::fs::create_dir_all(cache.join("sdists-v11")).unwrap();
+        std::fs::write(cache.join("sdists-v11/.git"), "").unwrap();
+        let path = cache.display().to_string();
+        let origin = Origin::ToolCache(ToolCache::Uv);
+        let rules = w.rules(&[]);
+        let listing = list_paths(
+            std::slice::from_ref(&path),
+            origin,
+            &rules,
+            &free,
+            &GitCheck::new(),
+        );
+        assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
+        assert_eq!(listing.hits[0].category, "uv");
+        // The same folder is kept as a candidate of the folder rules, which
+        // do look for a repository inside.
+        let finding = GitCheck::new().check(&cache, std::time::Duration::from_secs(10));
+        assert!(matches!(
+            finding,
+            crate::git_check::Finding::NestedRepo { .. }
+        ));
+
+        // A cache inside somebody's repository, with files git tracks.
+        let repo = w.root.join("repo");
+        let inner = repo.join("cache/uv");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("tracked.bin"), "x").unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("HOME", w.home())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", "cache/uv/tracked.bin"]);
+        let listing = list_paths(
+            &[inner.display().to_string()],
+            origin,
+            &rules,
+            &free,
+            &GitCheck::new(),
+        );
+        assert!(listing.hits.is_empty());
+        assert_eq!(listing.kept[0].reason, KeepReason::GitTracked);
+    }
+}

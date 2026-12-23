@@ -6,6 +6,7 @@
 //! change.
 
 pub mod cleanup;
+pub mod cleanup_paths;
 pub mod config;
 pub mod db;
 pub mod duration;

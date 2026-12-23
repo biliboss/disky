@@ -1,0 +1,35 @@
+#!/bin/sh
+# disky guard hook: Chrome, GoogleUpdater, sccache and bun download caches.
+#
+# Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
+# Print the bytes freed (or that would be freed) as the last line. Exit 75
+# to skip because the tool is in use. Edit freely: disky never rewrites it.
+bytes=0
+skipped=0
+
+# free_dir DIR [pgrep args]: skip DIR while a matching process runs.
+free_dir() {
+  dir=$1
+  shift
+  [ -d "$dir" ] || return 0
+  if [ $# -gt 0 ] && pgrep "$@" >/dev/null 2>&1; then
+    skipped=$((skipped + 1))
+    return 0
+  fi
+  kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  if [ "${DISKY_APPLY:-0}" = 1 ]; then
+    rm -rf -- "$dir" || return 0
+  fi
+  bytes=$((bytes + ${kb:-0} * 1024))
+}
+
+free_dir "$HOME/Library/Caches/Google/Chrome" -x "Google Chrome"
+free_dir "$HOME/Library/Application Support/Google/GoogleUpdater/crx_cache" -x GoogleUpdater
+free_dir "$HOME/Library/Caches/Mozilla.sccache" -x sccache
+free_dir "$HOME/.bun/install/cache" -f 'bun (install|add|update)'
+
+if [ "$bytes" -eq 0 ] && [ "$skipped" -gt 0 ]; then
+  echo "$skipped cache(s) belong to a running tool" >&2
+  exit 75
+fi
+echo "$bytes"

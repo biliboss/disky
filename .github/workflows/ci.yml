@@ -50,5 +50,26 @@ jobs:
       # CLI tier — needs the release binary.
       - name: release build
         run: cargo build --release
-      - name: cli tier
-        run: cargo nextest run --test agentic
+      # Every file in tests/ (the CLI contract, the starter hooks of `disky
+      # guard` against a throwaway HOME, the real python/npm/pnpm/cargo/uv
+      # tools), so a new test file cannot be left out. python3 (with venv) and
+      # npm are required here: the tests fail when they are missing. Skips of
+      # other tools are listed in the job summary.
+      - name: integration tier
+        env:
+          DISKY_TEST_NOTES: ${{ runner.temp }}/disky-test-notes.txt
+        run: cargo nextest run --test '*'
+      # What the tests above skipped, and which real-tool tests ran: nextest
+      # shows no output of a test that passes.
+      - name: skipped and real-tool tests
+        if: always()
+        env:
+          DISKY_TEST_NOTES: ${{ runner.temp }}/disky-test-notes.txt
+        run: |
+          if [ -s "$DISKY_TEST_NOTES" ]; then
+            echo "notes from the tests:"
+            sort -u "$DISKY_TEST_NOTES"
+            { echo "### Notes from the tests"; sort -u "$DISKY_TEST_NOTES"; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "the tests wrote no notes"
+          fi

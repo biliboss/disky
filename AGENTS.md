@@ -221,7 +221,7 @@ Prior algos (per-target loop, LEFT JOIN with LIKE) preserved in
 disky guard                        # free 10.6 / 228 GiB · LOW   (exit 0 ok, exit 7 low; read-only)
 disky guard threshold [20G|--reset]   # show / save to config.toml [guard] threshold / back to 15 GiB
 disky guard run [--apply]          # dry-run lists each hook and what it would free; --apply runs them
-disky guard hooks [init]           # list in run order, flag missing interpreters / write the 5 starters
+disky guard hooks [init]           # list in run order, flag missing interpreters and old starters / write the 5 starters
 ```
 
 `--threshold <SIZE>` works on every guard command for that run only (units
@@ -249,26 +249,101 @@ to save or with `--reset` it is a usage error. Precedence: `--threshold` →
   hook → exit 7.
 - **One run at a time:** `guard.lock` (`flock`) in the config folder; a second
   run exits 6 (`lock-held`).
-- **In use:** `10-rust-targets` checks cargo's `.cargo-lock` with `lsof`;
-  `20-deps` spares a project when any process has a file open in its
-  `node_modules`/`.venv` (compared by real path, because `lsof` prints
-  `/private/tmp` where `find` prints `/tmp`), when any process has it, or a
-  folder inside it, as its working directory (a daemon holds no dependency file
-  open), or when any file outside the dependency folders changed in the last 14
-  days (an in-place edit touches only that file, so every depth is checked) or
-  git touched its index; `30-pnpm` skips while a pnpm command line is running
-  (pnpm is a node script: the process is `node`, so match `pgrep -f`); `40-uv`
-  checks uv's cache lock; `50-caches` checks the owning process.
+- **Same checks as `cleanup` (v0.13):** a starter hook never deletes by itself.
+  It only CHOOSES candidates (the idle-days rule stays in shell) and hands them
+  to `"$DISKY_BIN" cleanup --paths-stdin0 [--apply] --raw` (`--path` for one
+  folder). That is the same code as a snapshot run: links to other volumes,
+  `.diskyignore` (read from the path up to `$HOME`), files git tracks or a
+  repository inside, evidence that a tool rebuilds the folder, a process using
+  it; each checked in the same order, and again right before each delete. A
+  folder cleanup keeps is not deleted by a hook; the test
+  `guard_apply_deletes_nothing_that_cleanup_keeps` asks cleanup first and
+  checks that every folder it keeps is still there after `guard run --apply`.
+  Never copy a check into shell: add it to `keep::check`, `cleanup::check_before_delete`
+  or `keep::from_usage`, and the hooks get it.
+- **`DISKY_BIN`:** the guard sets it on every hook run to `current_exe()` (a
+  value already in the environment is replaced, never trusted), so a hook calls
+  the disky that runs the guard, not whatever `PATH` finds. A starter hook with
+  `DISKY_BIN` unset, not executable, or failing deletes nothing, exits 1 with a
+  message, and the guard reports it as `failed`.
+- **The surface:** `disky cleanup --path <P>` (repeatable) or `--paths-stdin0`
+  (NUL-separated stdin) instead of a snapshot; dry run by default, `--apply`
+  deletes (`--reversible`, `--target`, `--snapshot`, `--limit` do not combine).
+  Same JSON envelope (`records`, `kept`, `not_inspected`, `summary`,
+  `total_bytes`) plus `failed` ([{path, error, bytes_removed}]). `--raw` prints
+  only the bytes freed (or that would be) for shell: kept folders go to stderr
+  as `kept <reason> <path>: <detail>`. `--tool-cache uv|pnpm|sccache|bun` says
+  the folder is that tool's whole cache (no lockfile to look for), and it
+  decides what disky may do: **bun and sccache** are removed by disky, so ONLY
+  the tool's exact default folder under `$HOME` is accepted, compared as real
+  paths (bun `~/.bun/install/cache`; sccache `~/.cache/sccache` on Linux,
+  `~/Library/Caches/Mozilla.sccache` on macOS, from its docs/Local.md). A name
+  in the path is never evidence (`/home/ubuntu` contains `bun`), nor is a
+  parent of the cache, `$HOME`, `/`, or a link at the default place that leads
+  elsewhere: all `unknown_origin`. A cache moved with `BUN_INSTALL_CACHE_DIR` or
+  `SCCACHE_DIR` is not accepted. The normal git check applies to them, repository
+  inside included. **uv and pnpm** prune their own cache: disky NEVER removes
+  these folders. `--tool-cache uv|pnpm` with `--apply` is a usage error (exit 2,
+  nothing deleted); without it disky runs the checks (links, `.diskyignore`,
+  git above, processes) and measures the folder, the JSON carries
+  `measure_only`, and the evidence says "no evidence: the caller named this
+  folder": disky does not check that it is the tool's cache (a repository inside
+  is the tool's own: uv keeps an empty `.git` file in `sdists-v*`). The hooks
+  run the tool's own `prune` after that. `CACHEDIR.TAG`'s signature is the
+  generic Cache Directory Tagging one (cargo and many tools write it), not uv's,
+  and is not used here. Code: `src/cleanup_paths.rs`,
+  `cleanup::check_before_delete`.
+- **Bytes are measured, not guessed:** what a hook reports is what disky
+  measured on disk (blocks, hard links to files outside the folder not counted)
+  right before the removal, or for a tool that removes by itself (pnpm, uv) the
+  size before minus the size after. `uv cache prune` and `pnpm store prune` have
+  no dry run: in a dry run those hooks only check and print nothing, and the
+  guard shows the size as unknown.
+- **In use:** the process check is disky's (`in_use`: a file open, working
+  directory, executable or mapped file inside the folder; unknown = skip). A hook
+  that finds only `in_use` kept folders exits 75 with the first reason (`in_use
+  /path: 2 processes: …`). `20-deps` also spares a project when any process has
+  it, or a folder inside it, as its working directory (`lsof -d cwd`: a daemon
+  holds no dependency file open, and `lsof` is needed), when any file outside the
+  dependency folders changed in the last 14 days (an in-place edit touches only
+  that file, so every depth is checked) or git touched its index, and judges a
+  workspace by its repository root too. `30-pnpm` also looks for a pnpm command
+  line in the process list (`pgrep -f`; pnpm is a node script, so the process is
+  `node` and the command line ends in `pnpm`, `pnpm.cjs` or `pnpm.mjs`); that is
+  a guess, because an install opens store files only now and then; the in-use
+  answer for the store folder is what decides, and `pgrep` only adds a skip.
+  `40-uv` runs `uv cache prune` (the entries nothing uses; uv's documentation:
+  "`uv cache prune` removes all _unused_ cache entries … safe to run
+  periodically", "it's _never_ safe to modify the cache directly") instead of
+  `uv cache clean` ("removes _all_ cache entries"), and only after disky found no
+  process with anything open or as working directory inside the cache.
+  `50-caches` frees only sccache and bun; a browser cache (Chrome,
+  GoogleUpdater) is never touched: no check can tell that a browser is idle.
+- **Old starters:** hook files are never rewritten by disky. `guard` knows the
+  SHA-256 of every starter shipped before this one (`OLD_STARTERS` in
+  `src/guard.rs`, from git history; the files are in `tests/fixtures/old-starters/`,
+  and a test checks each hash against its file). An unedited copy is shown as
+  `old-starter` in `guard hooks`, listed as `refused` by `guard run` and NOT
+  run, in a dry run or with `--apply`; the message says
+  `rm '<path>' && disky guard hooks init`. A hook with any edit is the person's
+  own and still runs, with whatever it does: disky does not read it.
 - Hooks delete for good (not Trash): moving a cache to the Trash frees no space.
 - Starter hooks are `src/guard_hooks/*` (embedded with `include_str!`);
-  `hooks init` never overwrites a file you edited.
+  `hooks init` never overwrites a file you edited. When the starters change in
+  a way that matters, add the hash of the previous version to `OLD_STARTERS`
+  (and its file to `tests/fixtures/old-starters/`); the test
+  `the_current_starters_are_not_old_ones` guards against the opposite mistake.
 - JSON kinds: `guard`, `guard-threshold`, `guard-run`, `guard-hooks`,
   `guard-hooks-init`. See `disky schema`. `--format ndjson` prints one bare
   record per line, like every other command (for `guard run`, one line per
   hook; the totals are in `--format json`).
 - **Tests never touch this machine:** every guard test sets `DISKY_CONFIG_PATH`
-  to a temp folder and runs only hooks it wrote itself; the starter hooks run
-  against a fake `$HOME` in a temp folder.
+  to a temp folder and runs only hooks it wrote itself; `tests/guard_starters.rs`
+  runs the starter hooks against a fake `$HOME` in a temp folder, with every
+  tool cache and config variable inside it, and refuses to start when `HOME` is
+  not a folder that test made (`assert_throwaway`; two tests prove the refusal).
+  `30-pnpm` looks at the whole process list, so those tests put a `pgrep` on
+  `PATH` that only sees processes of their own folder.
 
 ## `.diskyignore` loader (v0.11.0)
 

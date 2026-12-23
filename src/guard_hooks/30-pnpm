@@ -3,26 +3,75 @@
 #
 # Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
 # Print the bytes freed (or that would be freed) as the last line. Exit 75
-# to skip because the tool is in use. Edit freely: disky never rewrites it.
+# to skip because the tool is in use. A hook you edit is yours: disky never
+# rewrites it.
 #
-# `pnpm store prune` has no dry run, so a dry run prints nothing and disky
-# shows the size as unknown. To prune a project-local store, cd into that
-# project first (for example: cd "$HOME/src").
+# `pnpm store prune` has no dry run, so a dry run only checks and prints
+# nothing, and disky shows the size as unknown. pnpm does the pruning; before
+# it starts, disky applies the checks of `disky cleanup` to the store folder
+# (a link to another volume, .diskyignore, a process using a file in it) and
+# this hook skips the store if any keeps it. disky only checks and measures
+# here (`--tool-cache pnpm` without `--apply`, which it refuses): it never
+# removes the store and does not verify that the folder is pnpm's, it is the one
+# `pnpm store path` reports. A pnpm that is running is also
+# looked for in the process list, because an install opens store files only
+# now and then. To prune a project-local store, cd into that project first
+# (for example: cd "$HOME/src"). DISKY_BIN is the disky that runs the guard;
+# without it this hook does nothing.
 command -v pnpm >/dev/null 2>&1 || { echo 0; exit 0; }
 
+[ -n "${DISKY_BIN:-}" ] && [ -x "$DISKY_BIN" ] || {
+  echo "DISKY_BIN does not name the disky that runs the guard; nothing was deleted" >&2
+  exit 1
+}
+err=$(mktemp "${TMPDIR:-/tmp}/disky-hook.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
+
 # pnpm installed through Homebrew, npm or corepack runs as a node script, so
-# its process is called `node`, not `pnpm`: match the command line instead.
-if pgrep -f '(^|/)pnpm( |$)' >/dev/null 2>&1; then
+# its process is called `node`, not `pnpm`, and its command line ends in
+# `pnpm.cjs` or `pnpm.mjs`: look for the word pnpm, with or without that suffix.
+if pgrep -f '(^|[ /])pnpm(\.c?js|\.mjs)?( |$)' >/dev/null 2>&1; then
   echo "pnpm is running" >&2
   exit 75
 fi
 
+store=$(pnpm store path 2>/dev/null)
+[ -n "$store" ] && [ -d "$store" ] || { echo 0; exit 0; }
+
+# ask: print the bytes that removing the whole store would free, as disky
+# measures them. Exit 1 when disky keeps the store (the reason is in $err), 2
+# when disky fails.
+ask() {
+  out=$("$DISKY_BIN" cleanup --path "$store" --tool-cache pnpm --raw --format text 2>"$err") || return 2
+  [ ! -s "$err" ] || return 1
+  echo "$out"
+}
+
+before=$(ask)
+case $? in
+  0) ;;
+  1)
+    if grep -q '^kept in_use' "$err"; then
+      grep -m 1 '^kept in_use' "$err" | sed 's/^kept //' >&2
+      exit 75
+    fi
+    sed -n '1s/^kept //p' "$err" >&2
+    echo 0
+    exit 0
+    ;;
+  *)
+    msg=$(grep -m 1 '^error' "$err") || msg=$(tail -n 1 "$err")
+    echo "disky cleanup failed: $msg" >&2
+    exit 1
+    ;;
+esac
+
 [ "${DISKY_APPLY:-0}" = 1 ] || exit 0
 
-store=$(pnpm store path 2>/dev/null)
-before=$(du -sk "$store" 2>/dev/null | awk '{print $1}')
 pnpm store prune >/dev/null 2>&1 || exit 1
-after=$(du -sk "$store" 2>/dev/null | awk '{print $1}')
+# What was freed is what disky measures before minus after. When it cannot
+# measure again, print nothing: the guard then reads the free space itself.
+after=$(ask) || exit 0
 freed=$(( ${before:-0} - ${after:-0} ))
 [ "$freed" -ge 0 ] || freed=0
-echo $(( freed * 1024 ))
+echo "$freed"

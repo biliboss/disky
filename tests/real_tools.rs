@@ -4,6 +4,8 @@
 //! downloaded: packages come from a tarball made on the spot. A test whose
 //! tool is not installed on the machine prints a line and passes.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,10 @@ use std::process::Command;
 fn disky_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_disky"))
 }
+
+/// The GitHub runners have python3 (with `venv`) and npm; a test that cannot
+/// run them in CI must fail. The others (pnpm, uv, cargo …) may be skipped.
+const REQUIRED_IN_CI: &[&str] = &["python3", "npm"];
 
 struct Work {
     _tmp: tempfile::TempDir,
@@ -60,13 +66,17 @@ impl Work {
             .output();
         match out {
             Err(_) => {
-                eprintln!("real_tools: {program} is not installed, skipped");
+                common::tool_missing(program, REQUIRED_IN_CI, "is not installed");
                 None
             }
             Ok(o) if !o.status.success() => {
-                eprintln!(
-                    "real_tools: {program} {args:?} failed here, skipped: {}",
-                    String::from_utf8_lossy(&o.stderr)
+                common::tool_missing(
+                    program,
+                    REQUIRED_IN_CI,
+                    &format!(
+                        "{args:?} failed here: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
                 );
                 None
             }
@@ -216,6 +226,7 @@ fn a_node_modules_made_by_pnpm_is_unknown_by_design() {
     let (rebuilt, kept) = w.cleanup();
     assert!(rebuilt.is_empty(), "{rebuilt:?}");
     assert!(kept.contains(&"app/node_modules".to_string()), "{kept:?}");
+    common::ran("real pnpm: a node_modules made by pnpm is unknown by design");
 }
 
 #[test]
@@ -304,7 +315,7 @@ fn a_venv_whose_pip_was_reinstalled_is_not_a_false_unknown() {
     // pip upgrading itself rewrites bin/pip* long after the venv was made.
     let wheel = Path::new("/usr/share/python-wheels/pip-25.1.1-py3-none-any.whl");
     if !wheel.exists() {
-        eprintln!("real_tools: no pip wheel to reinstall, skipped");
+        common::skip("real_tools: no pip wheel to reinstall");
         return;
     }
     let w = Work::new();

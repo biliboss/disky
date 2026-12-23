@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cleanup::{CleanupHit, NotInspectedCount};
+use crate::cleanup_paths::RemoveFailure;
 use crate::keep::Kept;
 use crate::query::{DiffRow, DirRow, ExtRow, FileRow, Stats, SCHEMA_VERSION};
 
@@ -335,13 +336,15 @@ pub fn cleanup(
     kept: &[Kept],
     not_inspected: NotInspectedCount,
     applied: Option<&[String]>,
+    failed: Option<&[RemoveFailure]>,
+    measure_only: Option<&str>,
     format: Format,
 ) -> Result<()> {
     let summary = crate::cleanup::summarise(hits);
     let total_bytes: u64 = summary.iter().map(|s| s.bytes).sum();
 
     if format.is_machine() {
-        let payload = json!({
+        let mut payload = json!({
             "schema_version": SCHEMA_VERSION,
             "kind": "cleanup",
             "applied": applied.is_some(),
@@ -352,6 +355,14 @@ pub fn cleanup(
             "summary": summary,
             "total_bytes": total_bytes,
         });
+        // Only `cleanup --path` can fail part-way and say so.
+        if let Some(failed) = failed {
+            payload["failed"] = json!(failed);
+        }
+        // uv and pnpm prune their own cache: the records are a measurement.
+        if let Some(tool) = measure_only {
+            payload["measure_only"] = json!(tool);
+        }
         if matches!(format, Format::Ndjson) {
             // Candidates first, then kept paths; a kept line is told apart by
             // its `reason` field.
@@ -360,6 +371,9 @@ pub fn cleanup(
             }
             for k in kept {
                 println!("{}", serde_json::to_string(k)?);
+            }
+            for f in failed.unwrap_or(&[]) {
+                println!("{}", serde_json::to_string(f)?);
             }
         } else {
             println!("{}", serde_json::to_string(&payload)?);
@@ -379,7 +393,12 @@ pub fn cleanup(
         if let (Some(link), Some(real)) = (&h.link, &h.real_path) {
             println!("{:<14} via link {} -> {}", "", link, real);
         }
-        if let Some(rebuild) = &h.rebuild {
+        if let (Some(rebuild), Some(tool)) = (&h.rebuild, measure_only) {
+            println!(
+                "{:<14} measured only; {tool} removes this folder itself with `{}`: {}",
+                "", rebuild.rebuild_command, rebuild.evidence
+            );
+        } else if let Some(rebuild) = &h.rebuild {
             println!(
                 "{:<14} {}: `{}` puts it back ({})",
                 "",
@@ -413,6 +432,15 @@ pub fn cleanup(
             }
         }
     }
+    for f in failed.unwrap_or(&[]) {
+        println!();
+        println!(
+            "FAILED  {}: {} ({} removed before it stopped)",
+            f.path,
+            f.error,
+            format_size(f.bytes_removed, BINARY)
+        );
+    }
     if let Some(warning) = not_inspected_warning(not_inspected) {
         println!();
         println!("{warning}");
@@ -438,6 +466,11 @@ pub fn cleanup(
     if let Some(rm) = applied {
         println!();
         println!("Removed {} path(s).", rm.len());
+    } else if let Some(tool) = measure_only {
+        println!();
+        println!(
+            "(measured only: disky never removes {tool}'s cache and --apply is refused; {tool} removes only what nothing uses, so it frees at most the size above)"
+        );
     } else {
         println!();
         println!("(dry-run — re-run with --apply to delete)");

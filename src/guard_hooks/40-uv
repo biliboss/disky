@@ -1,28 +1,78 @@
 #!/bin/sh
-# disky guard hook: uv cache clean.
+# disky guard hook: uv cache prune.
 #
 # Contract (all hooks): DISKY_APPLY=1 deletes, anything else only measures.
 # Print the bytes freed (or that would be freed) as the last line. Exit 75
-# to skip because the tool is in use. Edit freely: disky never rewrites it.
+# to skip because the tool is in use. A hook you edit is yours: disky never
+# rewrites it.
+#
+# uv does the removing: its documentation says it is "never safe to modify the
+# cache directly (e.g., by removing a file or directory)". `uv cache prune`
+# removes only the entries nothing uses ("safe to run periodically"), where
+# `uv cache clean` empties the cache, including what a running program may
+# read. Before it starts, disky applies the checks of `disky cleanup` to the
+# cache folder (a link to another volume, .diskyignore, a process with ANY file
+# open, mapped or as working directory inside it, not only uv's own lock) and
+# this hook skips the cache if any keeps it. disky only checks and measures
+# here (`--tool-cache uv` without `--apply`, which it refuses): it never removes
+# uv's cache and does not verify that the folder is uv's, it is the one
+# `uv cache dir` reports. `uv cache prune` has no dry run,
+# so a dry run only checks and prints nothing (the size is unknown).
+# DISKY_BIN is the disky that runs the guard; without it this hook does nothing.
 command -v uv >/dev/null 2>&1 || { echo 0; exit 0; }
 
 dir=$(uv cache dir 2>/dev/null)
 [ -d "$dir" ] || { echo 0; exit 0; }
 
-# uv keeps its cache lock file open while it works; `uv cache clean` would
-# wait for it, so skip instead.
-if [ -e "$dir/.lock" ] && [ -n "$(lsof -t -- "$dir/.lock" 2>/dev/null)" ]; then
-  echo "uv holds the cache lock" >&2
-  exit 75
-fi
+[ -n "${DISKY_BIN:-}" ] && [ -x "$DISKY_BIN" ] || {
+  echo "DISKY_BIN does not name the disky that runs the guard; nothing was deleted" >&2
+  exit 1
+}
+err=$(mktemp "${TMPDIR:-/tmp}/disky-hook.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
 
-before=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
-if [ "${DISKY_APPLY:-0}" = 1 ]; then
-  uv cache clean >/dev/null 2>&1 || exit 1
-  after=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
-  freed=$(( ${before:-0} - ${after:-0} ))
-  [ "$freed" -ge 0 ] || freed=0
-  echo $(( freed * 1024 ))
-else
-  echo $(( ${before:-0} * 1024 ))
+# ask: print the bytes that removing the whole cache would free, as disky
+# measures them. Exit 1 when disky keeps the cache (the reason is in $err), 2
+# when disky fails.
+ask() {
+  out=$("$DISKY_BIN" cleanup --path "$dir" --tool-cache uv --raw --format text 2>"$err") || return 2
+  [ ! -s "$err" ] || return 1
+  echo "$out"
+}
+
+before=$(ask)
+case $? in
+  0) ;;
+  1)
+    # A process uses it (or disky cannot tell): skip. Anything else (a
+    # .diskyignore line, a link to another volume): nothing to do.
+    if grep -q '^kept in_use' "$err"; then
+      grep -m 1 '^kept in_use' "$err" | sed 's/^kept //' >&2
+      exit 75
+    fi
+    sed -n '1s/^kept //p' "$err" >&2
+    echo 0
+    exit 0
+    ;;
+  *)
+    msg=$(grep -m 1 '^error' "$err") || msg=$(tail -n 1 "$err")
+    echo "disky cleanup failed: $msg" >&2
+    exit 1
+    ;;
+esac
+
+[ "${DISKY_APPLY:-0}" = 1 ] || exit 0
+
+# uv waits for other uv commands before it changes the cache; do not wait for
+# the whole 5 minutes it would by default (a hook is stopped after 120 s).
+if ! msg=$(UV_LOCK_TIMEOUT=60 uv cache prune 2>&1); then
+  echo "uv cache prune failed: $(printf '%s\n' "$msg" | tail -n 1)" >&2
+  exit 1
 fi
+# What was freed is what disky measures before minus after (a file linked into
+# a virtual environment frees nothing when its cache link goes). When it cannot
+# measure again, print nothing: the guard then reads the free space itself.
+after=$(ask) || exit 0
+freed=$(( ${before:-0} - ${after:-0} ))
+[ "$freed" -ge 0 ] || freed=0
+echo "$freed"

@@ -129,6 +129,62 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Changed (guard)
+- **The starter hooks of `disky guard run --apply` no longer delete anything
+  that `disky cleanup` would keep.** Before, `10-rust-targets` and `20-deps`
+  removed folders with `rm -rf` by name and age, `40-uv` ran `uv cache clean`
+  looking only at uv's lock, and `50-caches` emptied the Chrome cache. Now each
+  hook only chooses what to look at and asks `disky` itself, with the same
+  checks as `cleanup`, in the same order, and again right before each delete: a
+  link to another volume, a `.diskyignore` line (read from the folder up to
+  `$HOME`), files git tracks, a repository inside, no sign that a tool rebuilds
+  the folder, a process using it. A folder cleanup keeps, a hook keeps.
+- `disky guard` gives every hook `DISKY_BIN`, the path of the disky that runs
+  it. The starter hooks call that one, not whatever is on `PATH`. If it is
+  missing or fails, the hook deletes nothing and the guard reports it as failed.
+- `10-rust-targets` and `20-deps` keep their idle-days rule (7 and 14 days) and
+  hand the list to disky. `20-deps` also spares a project when a process is
+  running inside it, as before. It now needs `lsof` and stops with an error
+  without it, instead of deleting without looking.
+- `40-uv` runs `uv cache prune` (removes only what nothing uses; uv's
+  documentation calls it "safe to run periodically") instead of `uv cache
+  clean`, and skips the whole cache, saying why, when any process has a file
+  open, a mapped file or its working directory anywhere inside it, or when
+  disky cannot tell. disky itself never removes uv's or pnpm's cache: it checks
+  and measures, then the tool's own `prune` runs.
+- `30-pnpm` also asks disky about the store folder before `pnpm store prune`,
+  and skips when a process uses it. Its `pgrep` check is kept as an extra
+  guess, now matching `pnpm.cjs` and `pnpm.mjs` too.
+- `50-caches` frees only the sccache and bun download caches, and only at each
+  tool's default folder under `$HOME` (`~/.bun/install/cache`,
+  `~/.cache/sccache`, `~/Library/Caches/Mozilla.sccache`); a cache moved with
+  `BUN_INSTALL_CACHE_DIR` or `SCCACHE_DIR` is left alone. **It no longer
+  touches Chrome or GoogleUpdater**: nothing can tell that a browser is not
+  using its cache.
+- What a hook reports is what really went: disky's measurement of the disk
+  blocks removed, or for `pnpm`/`uv` the size of the folder before minus after.
+  In a dry run those two print nothing (neither tool can say what it would
+  remove) and the guard shows the size as unknown.
+- `disky guard run` does not run a hook file that is an unedited copy of an
+  older starter (they delete without the checks above), in a dry run or with
+  `--apply`. It lists it as `refused` and says how to replace it:
+  `rm '<hook>' && disky guard hooks init`. `disky guard hooks` shows it as
+  `old-starter`. disky never rewrites a hook file. A hook you edited is yours
+  and still runs, whatever it does.
+
+### Added
+- `disky cleanup --path <folder>` (repeat it) or `--paths-stdin0` (folders
+  separated by NUL bytes on stdin) checks, and with `--apply` removes, the
+  folders you name instead of a snapshot's matches. Same checks, same JSON as
+  a snapshot run, plus a `failed` list for removals that did not finish.
+  `--tool-cache uv|pnpm|sccache|bun` says a folder is that tool's whole cache:
+  bun and sccache are accepted only at their exact default folder under
+  `$HOME` (real paths; a name in the path is not evidence), and uv and pnpm,
+  which prune their own cache, are only checked and measured: `--apply` with
+  them is a usage error and disky never removes them. `--raw` prints only the
+  bytes freed, for scripts. A failed removal exits 3.
+  The guard's starter hooks use it.
+
 ### Changed (behaviour)
 - **`disky cleanup` now deletes a folder only when something on disk shows that
   a tool rebuilds it.** Before, the folder NAME was enough: any `node_modules`,
