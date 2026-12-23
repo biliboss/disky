@@ -418,6 +418,8 @@ Auto-saved to `~/Library/Application Support/disky/YYYY-MM-DD_HH-MM.db` via `dir
 
 `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo build --release` on `macos-latest` AND `ubuntu-latest`.
 Run `cargo fmt` before committing — rustfmt has opinions on inline if-else.
+CI has no `sccache` (local builds still use it): its GitHub Actions cache backend went down on 2026-12-07, sccache
+could not start, and every job died before compiling. `Swatinem/rust-cache` caches `target/` instead.
 
 **Known fmt drift** (as of 2026-06-01): `tests/lib_integration.rs:206` —
 closure formatting differs between macOS and Linux rustfmt outputs. Pre-existing,
