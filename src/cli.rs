@@ -154,6 +154,18 @@ pub enum Command {
         reversible: bool,
     },
 
+    /// Keep free disk space above a threshold. With no subcommand, show the
+    /// state: `free 10.6 / 228 GiB · LOW`. Exit 0 at or above the threshold,
+    /// exit 7 below it. Read-only: it never deletes.
+    Guard {
+        /// Threshold for this run only, like `20G` or `512MiB` (units G,
+        /// GiB, M, MiB). Default: the saved threshold, else 15 GiB.
+        #[arg(long, global = true, value_name = "SIZE")]
+        threshold: Option<String>,
+        #[command(subcommand)]
+        action: Option<GuardAction>,
+    },
+
     /// Diff two snapshots — added / removed / grew / shrank files
     Diff {
         /// Snapshot A (the "before"). Accepts @latest, ID, or path.
@@ -284,4 +296,38 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         apply: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum GuardAction {
+    /// Show the threshold, or save a new one to config.toml.
+    Threshold {
+        /// New threshold, like `20G`. Omit to show the current one.
+        value: Option<String>,
+        /// Forget the saved threshold and go back to 15 GiB.
+        #[arg(long, conflicts_with = "value")]
+        reset: bool,
+    },
+
+    /// Free space by running the scripts in hooks/ in name order, until free
+    /// space is back at the threshold. Dry-run by default: lists each hook
+    /// and what it would free (exit 0). `--apply` runs them.
+    Run {
+        /// Run the hooks for real (default: dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+    },
+
+    /// List the hooks in run order; flags any whose interpreter is missing.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksAction>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HooksAction {
+    /// Write the starter hooks (plain shell scripts you can edit). Existing
+    /// files are kept.
+    Init,
 }

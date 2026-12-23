@@ -12,6 +12,7 @@ pub enum ExitCode {
     NotFound = 4,
     PartialScan = 5,
     LockHeld = 6,
+    LowSpace = 7,
 }
 
 impl ExitCode {
@@ -25,6 +26,7 @@ impl ExitCode {
             ExitCode::NotFound => "not-found",
             ExitCode::PartialScan => "partial-scan",
             ExitCode::LockHeld => "lock-held",
+            ExitCode::LowSpace => "low-space",
         }
     }
 }
@@ -77,6 +79,11 @@ impl DiskyError {
         Self::new(ExitCode::LockHeld, "snapshot locked", detail)
     }
 
+    /// Free space is below the guard threshold (`disky guard`).
+    pub fn low_space(detail: impl Into<String>) -> Self {
+        Self::new(ExitCode::LowSpace, "low space", detail)
+    }
+
     pub fn generic(detail: impl Into<String>) -> Self {
         Self::new(ExitCode::Generic, "error", detail)
     }
@@ -105,6 +112,7 @@ mod tests {
         assert_eq!(ExitCode::NotFound.slug(), "not-found");
         assert_eq!(ExitCode::PartialScan.slug(), "partial-scan");
         assert_eq!(ExitCode::LockHeld.slug(), "lock-held");
+        assert_eq!(ExitCode::LowSpace.slug(), "low-space");
     }
 
     #[test]
