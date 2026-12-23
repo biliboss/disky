@@ -1,0 +1,313 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://disky.dev/schemas/plan-1.json",
+  "title": "disky plan, format 1",
+  "description": "What `disky cleanup --plan FILE` writes: the folders disky found it may remove, the paths it left alone and why, and how the numbers were measured. A plan is DATA, never permission: whatever reads one must treat it as untrusted and run every check again, on the disk, right before it touches anything. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
+  "type": "object",
+  "required": [
+    "kind",
+    "format_version",
+    "created_at",
+    "disky_version",
+    "source",
+    "bytes_basis",
+    "exclusions",
+    "steps",
+    "kept",
+    "not_inspected",
+    "totals"
+  ],
+  "properties": {
+    "kind": {
+      "const": "plan",
+      "description": "Always `plan`; the same dispatch key every disky envelope has."
+    },
+    "format_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "MAJOR.MINOR of this format. A reader refuses any other major version."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the plan was made, RFC 3339 UTC. Every fact in the plan is as of that moment."
+    },
+    "disky_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The disky that made the plan (its Cargo version)."
+    },
+    "source": { "$ref": "#/$defs/Source" },
+    "bytes_basis": {
+      "enum": ["snapshot_logical", "measured_on_disk"],
+      "description": "What every `bytes` in the plan means. `snapshot_logical`: the sum of the sizes (st_size, as applications see them) recorded in the snapshot when it was scanned; a sparse file counts its full declared size, nothing was measured now. `measured_on_disk`: disk blocks (st_blocks * 512) allocated under the folder, measured when the plan was made, a file hard-linked from outside the folder not counted. Neither is a promise of how much space comes back: APFS clones and snapshots are not accounted for."
+    },
+    "exclusions": {
+      "type": "array",
+      "description": "The exclusion rules in force for the run: the `.diskyignore` files from the scan root up to $HOME, $HOME/.diskyignore, and the --exclude flags. Files in folders between the scan root and a candidate are read per candidate; when one keeps a path it shows in `kept` with reason `excluded`.",
+      "items": { "$ref": "#/$defs/Exclusion" }
+    },
+    "steps": {
+      "type": "array",
+      "description": "The folders disky would remove, biggest first. Each one passed every check when the plan was made. Nothing here is permission to remove anything.",
+      "items": { "$ref": "#/$defs/Step" }
+    },
+    "kept": {
+      "type": "array",
+      "description": "Paths disky left alone, each with a machine reason (`reason`) and a sentence for people (`detail`). Never counted in `totals`.",
+      "items": { "$ref": "#/$defs/Kept" }
+    },
+    "not_inspected": {
+      "$ref": "#/$defs/NotInspected"
+    },
+    "totals": { "$ref": "#/$defs/Totals" }
+  },
+  "additionalProperties": false,
+  "patternProperties": { "^x_": {} },
+  "$defs": {
+    "Path": {
+      "type": "string",
+      "description": "An absolute path in plain form: starts with `/`, no empty, `.` or `..` component, no trailing `/` (except `/` itself), no NUL byte. Always valid UTF-8 text: a path that is not valid text is never written as if it were real (see Kept.path_lossy).",
+      "pattern": "^(?:(?:/(?:[^/\\u0000.][^/\\u0000]*|\\.[^/\\u0000.][^/\\u0000]*|\\.\\.[^/\\u0000]+))+|/)$"
+    },
+    "Text": {
+      "type": "string",
+      "description": "Text with no NUL byte.",
+      "pattern": "^[^\\u0000]*$"
+    },
+    "Source": {
+      "description": "Where the plan's candidates came from.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "snapshot", "targets", "limit"],
+          "properties": {
+            "kind": { "const": "snapshot" },
+            "snapshot": {
+              "$ref": "#/$defs/Path",
+              "not": { "pattern": "\\uFFFD" },
+              "description": "The snapshot database the folders were found in. Never has U+FFFD in it."
+            },
+            "scan_root": {
+              "$ref": "#/$defs/Text",
+              "description": "The folder that was scanned, as the snapshot stores it. Provenance only: a relative root (an old snapshot) is possible and is never acted on."
+            },
+            "scanned_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "When the scan started. A plan from an old snapshot describes the disk as it was then."
+            },
+            "scan_complete": {
+              "type": "boolean",
+              "description": "False when the scan was cancelled: the snapshot is partial."
+            },
+            "targets": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Text" },
+              "description": "The cleanup target categories that were looked for."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The most candidates the run would list."
+            }
+          },
+          "additionalProperties": false,
+          "patternProperties": { "^x_": {} }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "paths"],
+          "properties": {
+            "kind": { "const": "paths" },
+            "paths": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Text" },
+              "description": "The folders the caller named (--path, --paths-stdin0), as text, a trailing `/` removed. Provenance only: a name that is not valid text is not listed here, it appears in `kept` with `path_lossy`. Every path asked for is a step or in `kept`."
+            },
+            "tool_cache": {
+              "enum": ["sccache", "bun"],
+              "description": "Set when the caller said the folders are the whole cache of this tool (--tool-cache). Not set for uv and pnpm: they remove their own cache, so no plan is made for them."
+            }
+          },
+          "additionalProperties": false,
+          "patternProperties": { "^x_": {} }
+        }
+      ]
+    },
+    "Exclusion": {
+      "type": "object",
+      "required": ["pattern", "source"],
+      "properties": {
+        "pattern": {
+          "$ref": "#/$defs/Text",
+          "description": "The pattern as written."
+        },
+        "source": {
+          "$ref": "#/$defs/Text",
+          "description": "The `.diskyignore` file it came from, or `--exclude`."
+        }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Step": {
+      "type": "object",
+      "description": "One folder disky found it may remove: a `cleanup` record plus `why`.",
+      "required": [
+        "category",
+        "path",
+        "bytes",
+        "files",
+        "label",
+        "rebuild_command",
+        "evidence",
+        "why"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The cleanup target (node_modules, target, venv, ...) or the tool of a tool cache."
+        },
+        "path": { "$ref": "#/$defs/Path" },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Size of the folder, on the basis named by the plan's `bytes_basis`."
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of files (not folders) under it."
+        },
+        "link": {
+          "$ref": "#/$defs/Path",
+          "description": "The outermost symlink on the way to `path`, when there is one and it stays on the same volume."
+        },
+        "real_path": {
+          "$ref": "#/$defs/Path",
+          "description": "Where `path` really is; present exactly when `link` is."
+        },
+        "label": {
+          "const": "rebuilt",
+          "description": "Always `rebuilt`: only a folder that a tool puts back is ever a step."
+        },
+        "rebuild_command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The command that puts the folder back. Text for people: never run by disky, never to be run by a reader of a plan."
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What was found on disk that shows a tool rebuilds it."
+        },
+        "why": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the folder is in the plan."
+        }
+      },
+      "dependentRequired": {
+        "link": ["real_path"],
+        "real_path": ["link"]
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Kept": {
+      "type": "object",
+      "description": "A path disky left alone: a `cleanup` kept entry.",
+      "required": ["path", "reason", "detail"],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/Text",
+          "description": "The path as it was listed. Absolute, except when `reason` is `relative_path`. When `path_lossy` is true it is NOT a real name."
+        },
+        "reason": {
+          "enum": [
+            "link_to_other_volume",
+            "path_is_link",
+            "unresolvable",
+            "changed_since_listing",
+            "relative_path",
+            "excluded",
+            "in_use",
+            "in_use_unknown",
+            "unknown_origin",
+            "not_rebuildable",
+            "git_tracked",
+            "git_unknown"
+          ],
+          "description": "Why it was kept, as in `disky cleanup`. Dispatch on this, not on `detail`."
+        },
+        "detail": {
+          "type": "string",
+          "description": "One sentence for a person."
+        },
+        "link": { "$ref": "#/$defs/Path" },
+        "real_path": { "$ref": "#/$defs/Path" },
+        "volume": { "$ref": "#/$defs/Path" },
+        "pattern": {
+          "$ref": "#/$defs/Text",
+          "description": "For `excluded`: the pattern as written."
+        },
+        "source": {
+          "$ref": "#/$defs/Text",
+          "description": "For `excluded`: the `.diskyignore` file, or `--exclude`."
+        },
+        "label": {
+          "enum": ["unknown", "gone_for_ever"],
+          "description": "For `unknown_origin` (`unknown`) and `not_rebuildable` (`gone_for_ever`)."
+        },
+        "path_lossy": {
+          "const": true,
+          "description": "Present only when true: `path` has U+FFFD in it and could not be found, so it may stand for bytes that are not valid text (a snapshot stores such names with a replacement character; `--paths-stdin0` can be given them). It is not a real name: never act on it. Always with reason `unresolvable`."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "reason": { "const": "relative_path" } },
+            "required": ["reason"]
+          },
+          "else": {
+            "properties": { "path": { "$ref": "#/$defs/Path" } }
+          }
+        },
+        {
+          "if": { "required": ["path_lossy"] },
+          "then": {
+            "properties": { "reason": { "const": "unresolvable" } }
+          }
+        }
+      ],
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "NotInspected": {
+      "type": "object",
+      "description": "Processes that refused to be inspected for the in-use check (permission). A folder used only by such a process is not seen as in use: `own` are the current user's, `other` are other users' (expected without root). Both are 0 when no candidate needed the process table.",
+      "required": ["own", "other"],
+      "properties": {
+        "own": { "type": "integer", "minimum": 0 },
+        "other": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Totals": {
+      "type": "object",
+      "description": "Sums over `steps` only (never `kept`), on the plan's `bytes_basis`. A reader refuses a plan whose totals do not match its steps.",
+      "required": ["steps", "files", "bytes"],
+      "properties": {
+        "steps": { "type": "integer", "minimum": 0 },
+        "files": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    }
+  }
+}
