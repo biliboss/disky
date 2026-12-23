@@ -3760,12 +3760,6 @@ mod cleanup_labels {
             .file(&format!("{rel}/__pycache__/m.cpython-311.pyc"), "bytecode");
     }
 
-    fn next_app(sb: &Sandbox, rel: &str) {
-        sb.file(&format!("{rel}/package.json"), "{}")
-            .file(&format!("{rel}/.next/BUILD_ID"), "abc")
-            .big(&format!("{rel}/.next/server/page.js"));
-    }
-
     /// Folders that match a name and must NEVER go: path (relative to the
     /// scan root) and the reason they are kept.
     fn traps(sb: &Sandbox) -> Vec<(&'static str, &'static str)> {
@@ -3827,7 +3821,70 @@ mod cleanup_labels {
         sb.big("py2/.venv/lib/python3.12/site-packages/mything/__init__.py");
         // Bytecode whose source is gone.
         sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
+        // Hand-made files next to what a tool really made: the tool's own
+        // command may not remove them, so the folder is not "rebuilt".
+        sb.file("ts/package.json", "{}")
+            .file("ts/tsconfig.json", "{}")
+            .file("ts/dist/tsconfig.tsbuildinfo", "{}")
+            .big("ts/dist/index.html")
+            .big("ts/dist/logo.psd");
+        venv_with_requests(sb, "vapp");
+        sb.file("vapp/.venv/myproject/app.py", "print('mine')");
+        venv_with_requests(sb, "vdeploy");
+        sb.file("vdeploy/.venv/bin/deploy.sh", "#!/bin/sh\n");
+        venv_with_requests(sb, "vedit");
+        sb.file(
+            "vedit/.venv/lib/python3.12/site-packages/requests/__init__.py",
+            "patched = True\n",
+        );
+        sb.file("cm/CMakeLists.txt", "project(x)")
+            .file("cm/build/CMakeCache.txt", "x")
+            .big("cm/build/my_toolchain.cmake")
+            .big("cm/build/src/main.c");
+        sb.file("gj/build.gradle", "plugins {}")
+            .big("gj/build/libs/only.jar");
+        sb.file("gt/build.gradle", "plugins {}")
+            .big("gt/build/tmp/notes.txt");
+        sb.file("mw/pom.xml", "<project/>")
+            .big("mw/target/classes/A.class");
+        sb.file("meson/meson.build", "project('x')")
+            .big("meson/build/meson-private/x");
+        // Managers whose install does not empty node_modules, and caches
+        // their tools do not empty either.
+        sb.file("pn/package.json", "{}")
+            .file("pn/pnpm-lock.yaml", "x")
+            .file("pn/node_modules/.modules.yaml", "x")
+            .big("pn/node_modules/a/index.js");
+        sb.file("ya/package.json", "{}")
+            .file("ya/yarn.lock", "x")
+            .file("ya/node_modules/.yarn-integrity", "x")
+            .big("ya/node_modules/a/index.js");
+        sb.file("nx/package.json", "{}")
+            .file("nx/.next/BUILD_ID", "abc")
+            .big("nx/.next/server/page.js");
+        sb.file(
+            "pt/.pytest_cache/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .big("pt/.pytest_cache/notes.md");
+        sb.file("gd/build.gradle", "plugins {}")
+            .file("gd/.gradle/buildOutputCleanup/cache.properties", "x")
+            .big("gd/.gradle/file-system.probe");
         vec![
+            ("ts/dist", "unknown_origin"),
+            ("vapp/.venv", "unknown_origin"),
+            ("vdeploy/.venv", "unknown_origin"),
+            ("vedit/.venv", "unknown_origin"),
+            ("cm/build", "unknown_origin"),
+            ("gj/build", "unknown_origin"),
+            ("gt/build", "unknown_origin"),
+            ("mw/target", "unknown_origin"),
+            ("meson/build", "unknown_origin"),
+            ("pn/node_modules", "unknown_origin"),
+            ("ya/node_modules", "unknown_origin"),
+            ("nx/.next", "unknown_origin"),
+            ("pt/.pytest_cache", "unknown_origin"),
+            ("gd/.gradle", "unknown_origin"),
             ("py2/.venv", "unknown_origin"),
             ("nolock/node_modules", "unknown_origin"),
             ("wrongmgr/node_modules", "unknown_origin"),
@@ -3863,7 +3920,7 @@ mod cleanup_labels {
         .big(&format!("{site}/requests/__init__.py"))
         .file(
             &format!("{site}/requests-2.0.dist-info/RECORD"),
-            "requests/__init__.py,,\nrequests-2.0.dist-info/RECORD,,\n",
+            "requests/__init__.py,sha256=x,4096\nrequests-2.0.dist-info/RECORD,,\n",
         );
     }
 
@@ -3872,13 +3929,11 @@ mod cleanup_labels {
         npm_project(sb, "app");
         cargo_project(sb, "rust");
         python_package(sb, "py_ok/pkg");
-        next_app(sb, "site");
         vec![
             "app/node_modules",
             "py3/.venv",
             "rust/target",
             "py_ok/pkg/__pycache__",
-            "site/.next",
         ]
     }
 
@@ -3925,7 +3980,6 @@ mod cleanup_labels {
             ("app/node_modules", "npm ci", "package-lock.json"),
             ("rust/target", "cargo build", "CACHEDIR.TAG"),
             ("py_ok/pkg/__pycache__", "python -m compileall .", ".pyc"),
-            ("site/.next", "next build", "BUILD_ID"),
         ] {
             let r = by_path[path];
             assert_eq!(r["label"], "rebuilt", "{path}");
@@ -3934,6 +3988,17 @@ mod cleanup_labels {
                 r["evidence"].as_str().unwrap().contains(evidence),
                 "{path}: {r}"
             );
+            // Kind (a): honest about what is not looked for.
+            if path != "py_ok/pkg/__pycache__" && path != "py3/.venv" {
+                let said = match path {
+                    "app/node_modules" => "`npm ci` also empties the whole folder",
+                    _ => "`cargo clean` also empties the whole folder",
+                };
+                assert!(
+                    r["evidence"].as_str().unwrap().contains(said),
+                    "{path}: {r}"
+                );
+            }
             // Existing fields stay.
             assert!(r["category"].is_string() && r["bytes"].is_u64() && r["files"].is_u64());
         }
@@ -4238,11 +4303,8 @@ mod cleanup_labels {
         for (label, mode) in MODES {
             let sb = Sandbox::new();
             gradle_project(&sb, "repo", "build");
-            // A TypeScript dist with its own evidence too.
-            sb.file("repo/package.json", "{}")
-                .file("repo/tsconfig.json", "{}")
-                .file("repo/dist/tsconfig.tsbuildinfo", "{}")
-                .big("repo/dist/index.js");
+            // A second gradle project in the same repository.
+            gradle_project(&sb, "repo/sub", "build");
             sb.git("repo", &["init", "-q"]);
             sb.scan();
             let v = sb.json(mode, &[]);
@@ -4262,7 +4324,7 @@ mod cleanup_labels {
                 );
             }
             assert!(sb.exists("repo/build/classes/Main.class"), "{label}");
-            assert!(sb.exists("repo/dist/index.js"), "{label}");
+            assert!(sb.exists("repo/sub/build/classes/Main.class"), "{label}");
         }
     }
 
@@ -4394,6 +4456,69 @@ mod cleanup_labels {
                 "{label}: the repository's config ran a program"
             );
         }
+    }
+
+    /// By design: the tool's own ordinary command empties the WHOLE folder
+    /// (`npm ci`, `cargo clean`, `mvn clean`, `gradle clean`), so a hand-made
+    /// file in it is not looked for, and the output says so. Only files named
+    /// like a secret or a database keep such a folder.
+    #[test]
+    fn a_hand_made_file_in_a_folder_its_tool_empties_is_deleted_by_design_and_the_output_says_so() {
+        for (label, mode) in [MODES[1], MODES[2]] {
+            let sb = Sandbox::new();
+            npm_project(&sb, "js");
+            sb.big("js/node_modules/my-own-package/index.js");
+            cargo_project(&sb, "rs");
+            sb.big("rs/target/my-notes.txt");
+            sb.file("jv/pom.xml", "<project/>")
+                .big("jv/target/maven-status/x")
+                .big("jv/target/my-notes.txt");
+            gradle_project(&sb, "gr", "build");
+            sb.big("gr/build/my-notes.txt");
+            sb.scan();
+            let dry = sb.json(&[], &[]);
+            for r in dry["records"].as_array().unwrap() {
+                let evidence = r["evidence"].as_str().unwrap();
+                assert!(evidence.contains("also empties the whole folder"), "{r}");
+                assert!(evidence.contains("not looked for"), "{r}");
+            }
+            let text = sb.text(&[], &[]);
+            assert!(text.contains("`mvn clean` also empties"), "{text}");
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["removed"].as_array().unwrap().len(), 4, "{label}: {v}");
+            for gone in ["js/node_modules", "rs/target", "jv/target", "gr/build"] {
+                assert!(!sb.exists(gone), "{label}: {gone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_edited_file_in_a_venv_is_named_in_the_kept_detail() {
+        let sb = Sandbox::new();
+        venv_with_requests(&sb, "v");
+        sb.file(
+            "v/.venv/lib/python3.12/site-packages/requests/__init__.py",
+            "patched = True\n",
+        );
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        let detail = v["kept"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("edited by hand"), "{detail}");
+        assert!(sb.exists("v/.venv"));
+    }
+
+    #[test]
+    fn a_venv_nothing_added_to_is_rebuilt() {
+        let sb = Sandbox::new();
+        venv_with_requests(&sb, "v");
+        sb.file("v/.venv/bin/activate", "x")
+            .file("v/.venv/bin/python", "x")
+            .file("v/.venv/.gitignore", "*")
+            .file("v/.venv/CACHEDIR.TAG", "x");
+        sb.scan();
+        let v = sb.json(&["--apply"], &[]);
+        assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{v}");
+        assert!(!sb.exists("v/.venv"));
     }
 
     #[test]
