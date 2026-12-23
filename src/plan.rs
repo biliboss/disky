@@ -59,7 +59,8 @@
 //! messages do the same for links and `--paths-stdin0` input, and such a
 //! "path" names nothing. So a plan never trusts a name with U+FFFD: a kept
 //! entry that has U+FFFD in `path`, `link`, `real_path` or `volume` carries
-//! `path_lossy: true` (the parser checks the flag matches), and a candidate
+//! `path_lossy: true`, whatever its `reason` (the schema and the parser both
+//! check the flag matches), and a candidate
 //! with U+FFFD in any of its paths is left out of `steps` and listed in `kept`
 //! as `unresolvable`. The cost: a real folder whose name contains U+FFFD
 //! itself is never a step.
@@ -572,6 +573,12 @@ impl Plan {
                     check_plain_absolute(&format!("{at}/{field}"), value)?;
                 }
             }
+            if kept.label == Some(Label::Rebuilt) {
+                return Err(invalid(
+                    format!("{at}/label"),
+                    "a kept path is never labelled `rebuilt`",
+                ));
+            }
             let lossy = has_replacement(&kept.path)
                 || [&kept.link, &kept.real_path, &kept.volume]
                     .into_iter()
@@ -643,9 +650,14 @@ fn check_time(at: &str, text: &str) -> Result<(), PlanError> {
 fn version_major(version: &str) -> Result<u64, PlanError> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match version.split_once('.') {
-        Some((major, minor)) if digits(major) && digits(minor) => major
-            .parse()
-            .map_err(|_| PlanError::UnsupportedVersion(version.to_string())),
+        // No leading zero in the major: "01.0" must not read as 1.0.
+        Some((major, minor))
+            if digits(major) && digits(minor) && (major == "0" || !major.starts_with('0')) =>
+        {
+            major
+                .parse()
+                .map_err(|_| PlanError::UnsupportedVersion(version.to_string()))
+        }
         _ => Err(invalid(
             "/format_version",
             format!("{version:?} is not MAJOR.MINOR"),

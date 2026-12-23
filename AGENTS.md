@@ -273,9 +273,9 @@ disky schema --plan > plan.schema.json                # for any validator
   `to_string_lossy`), `--paths-stdin0` reports such a name lossily, and
   `Path::display()` does the same for links. Such a "path" names nothing, so a
   plan never writes it as a real one: a kept entry with U+FFFD in `path`,
-  `link`, `real_path` or `volume` has `path_lossy: true` (the reader checks
-  the flag matches), and a candidate with U+FFFD in any of its paths is left
-  out of `steps` and listed in `kept` as `unresolvable`. Cost: a real folder
+  `link`, `real_path` or `volume` has `path_lossy: true`, whatever its reason
+  (the schema and the reader both check the flag matches), and a candidate
+  with U+FFFD in any of its paths is left out of `steps` and listed in `kept` as `unresolvable`. Cost: a real folder
   whose name contains U+FFFD itself is never a step.
 - **Tests:** unit tests in `src/plan.rs` (parser refusals, round trip, the
   schema's properties and enums equal the types' fields and enums);

@@ -93,7 +93,10 @@ fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<d
         } else {
             ""
         };
-        DiskyError::io(format!("cannot write the plan to {file}: {e}{hint}"))
+        let mut error = DiskyError::io(format!("cannot write the plan to {file}: {e}{hint}"));
+        // The same command never succeeds against a file that is there.
+        error.retryable = e.kind() != std::io::ErrorKind::AlreadyExists;
+        error
     })?;
     Ok(plan)
 }

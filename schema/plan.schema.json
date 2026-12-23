@@ -223,7 +223,7 @@
       "properties": {
         "path": {
           "$ref": "#/$defs/Text",
-          "description": "The path as it was listed. Absolute, except when `reason` is `relative_path`. When `path_lossy` is true it is NOT a real name."
+          "description": "The path as it was listed. Absolute, except when `reason` is `relative_path`. With U+FFFD in it, it may not be a real name (see `path_lossy`)."
         },
         "reason": {
           "enum": [
@@ -263,7 +263,7 @@
         },
         "path_lossy": {
           "const": true,
-          "description": "Present only when true: `path` has U+FFFD in it and could not be found, so it may stand for bytes that are not valid text (a snapshot stores such names with a replacement character; `--paths-stdin0` can be given them). It is not a real name: never act on it. Always with reason `unresolvable`."
+          "description": "Present (always `true`) exactly when `path`, `link`, `real_path` or `volume` has U+FFFD in it, whatever the `reason`. U+FFFD may stand for bytes that are not valid text (a snapshot stores such names with a replacement character; `--paths-stdin0` and links can be given them), so such a name may be a real folder whose name really has that character, or a made-up one: never act on it. The schema states the rule (`allOf` below) and `Plan::parse` checks it too."
         }
       },
       "allOf": [
@@ -279,7 +279,20 @@
         {
           "if": { "required": ["path_lossy"] },
           "then": {
-            "properties": { "reason": { "const": "unresolvable" } }
+            "anyOf": [
+              { "required": ["path"], "properties": { "path": { "pattern": "\\uFFFD" } } },
+              { "required": ["link"], "properties": { "link": { "pattern": "\\uFFFD" } } },
+              { "required": ["real_path"], "properties": { "real_path": { "pattern": "\\uFFFD" } } },
+              { "required": ["volume"], "properties": { "volume": { "pattern": "\\uFFFD" } } }
+            ]
+          },
+          "else": {
+            "properties": {
+              "path": { "not": { "pattern": "\\uFFFD" } },
+              "link": { "not": { "pattern": "\\uFFFD" } },
+              "real_path": { "not": { "pattern": "\\uFFFD" } },
+              "volume": { "not": { "pattern": "\\uFFFD" } }
+            }
           }
         }
       ],

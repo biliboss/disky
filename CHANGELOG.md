@@ -151,7 +151,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   relative or non-plain paths, and totals that do not match.
 - A path that is not valid text is never written as a real one: a candidate
   whose path has U+FFFD in it is left out of `steps` (listed as
-  `unresolvable`) and a kept entry says `path_lossy: true`.
+  `unresolvable`) and a kept entry with U+FFFD in `path`, `link`,
+  `real_path` or `volume` says `path_lossy: true`, whatever its reason.
 - Dev-dependency `boon` (pure-Rust JSON Schema validator) so the tests judge
   the schema with code that is not ours.
 
