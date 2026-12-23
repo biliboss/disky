@@ -91,7 +91,7 @@ fn commands() -> Value {
                 "apply": "bool (default false — dry-run unless set)",
                 "reversible": "bool (default false — with apply, trash instead of rm)"
             },
-            "output": "cleanup envelope: {kind:'cleanup', applied:bool, removed:[string], records:[CleanupHit], kept:[Kept], summary:[CategorySummary], total_bytes:u64}. `kept` lists paths cleanup left alone (never deleted, never moved, not counted in `summary` or `total_bytes`); dispatch on `Kept.reason`. `--limit` counts `records` only. Each path is checked when listed and again right before it is deleted or moved. --format ndjson prints the `records` lines, then the `kept` lines (told apart by their `reason` field).",
+            "output": "cleanup envelope: {kind:'cleanup', applied:bool, removed:[string], records:[CleanupHit], kept:[Kept], not_inspected:NotInspectedCount, summary:[CategorySummary], total_bytes:u64}. `kept` lists paths cleanup left alone (never deleted, never moved, not counted in `summary` or `total_bytes`); dispatch on `Kept.reason`. `--limit` counts `records` only. Each path is checked when listed and again right before it is deleted or moved. The checks run in this order: links first (`link_to_other_volume`, `path_is_link`, `unresolvable`, `changed_since_listing`), then whether a process uses the path (`in_use`: a process has a file open, its working directory, its executable or a mapped file inside it; `in_use_unknown`: that could not be determined, e.g. the process table could not be read in time). Listing reads the process table once for all candidates; each delete or move (both `--apply` modes) reads it again for that path. `in_use` and `in_use_unknown` are both kept, never deleted. `not_inspected` counts processes that refused to be inspected (permission): `own` are the current user's (a folder used only by such a process is not seen as in use; the human output warns once), `other` are other users' (expected without root; only counted). Both are 0 when no candidate needed the process table. Run as root to inspect everything. --format ndjson prints the `records` lines, then the `kept` lines (told apart by their `reason` field).",
             "kept_reasons": KeepReason::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
             "targets": TARGETS.iter().map(|(n, b)| json!({"name": n, "basenames": b})).collect::<Vec<_>>()
         },
@@ -147,7 +147,8 @@ fn records() -> Value {
         "Scalar":     { "bytes": "u64", "files": "u64" },
         "Snapshot":   { "path": "string", "id": "string?", "bytes": "u64" },
         "CleanupHit":      { "category": "string", "path": "string", "bytes": "u64", "files": "u64", "link": "string? (outermost symlink on the way to path, same volume only)", "real_path": "string? (where path really is; present with link)" },
-        "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing", "detail": "string", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)" },
+        "NotInspectedCount": { "own": "u64 (processes of the current user that refused inspection)", "other": "u64 (other users' processes that refused; also counts ones whose owner is unknown)" },
+        "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing|in_use|in_use_unknown", "detail": "string (for in_use: names up to 3 processes with pid, then 'and N more')", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)" },
         "CategorySummary": { "category": "string", "paths": "u64", "bytes": "u64", "files": "u64" },
         "DiffRow":    { "path": "string", "kind": "added|removed|grew|shrank", "size_a": "u64", "size_b": "u64", "delta": "i64" },
         "GrowthRow":  { "path": "string", "kind": "grew|shrank|added|removed", "size_a": "u64", "size_b": "u64", "delta_bytes": "i64", "rate_bytes_per_day": "f64", "days_between": "f64" },
@@ -214,6 +215,7 @@ mod tests {
             "Stats",
             "CleanupHit",
             "Kept",
+            "NotInspectedCount",
             "DiffRow",
         ] {
             assert!(records[name].is_object(), "missing record {}", name);
