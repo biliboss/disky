@@ -103,10 +103,63 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 ### Changed
 - `Cargo.toml` version bumped 0.10.1 → 0.11.0.
 
-## [Unreleased]
+## [0.12.0] — 2026-12-07
 
+> Disk almost full? Run `disky guard run --apply` and you are back above 15 GiB free in one go. It cleans only what your tools rebuild on their own, and it leaves anything in use alone.
 
 ### Added
+- `disky guard` tells you where you stand: `free 10.6 / 228 GiB · LOW`. Exit 0 above the threshold, exit 7 below it, so scripts and agents can check before a big build. `--format json` prints `kind: "guard"`. It only reads; it never deletes.
+- `disky guard run` frees space until you are above the threshold again. It runs the scripts in `hooks/` in name order and stops as soon as there is enough room. Dry-run by default: it lists each hook and what it would free. `--apply` runs them, with one line per hook: GiB freed, or `skipped: in use`.
+- Starter hooks, ready on the first run with `disky guard hooks init`, as plain shell scripts you can edit:
+  - `10-rust-targets`: `target/` of Rust repos not built in 7 days.
+  - `20-deps`: `node_modules` and `.venv` of projects idle for 14 days.
+  - `30-pnpm`: `pnpm store prune`.
+  - `40-uv`: `uv cache clean`.
+  - `50-caches`: Chrome, GoogleUpdater, sccache and bun download caches.
+- A hook skips while its tool holds its lock (cargo's build lock, uv's cache lock), so a running build keeps its files.
+- You set the line, and it stays. `disky guard threshold` shows it: one threshold for the disk, 15 GiB out of the box. `disky guard threshold 20G` saves a new one to `config.toml`, and `disky guard threshold --reset` goes back to 15 GiB. `--threshold 20G` on any guard command overrides it for that run only. Units `G`, `GiB`, `M`, `MiB`; a bad unit exits 2.
+- `disky guard hooks` lists the hooks in run order and flags any whose interpreter is missing.
+- Only one `guard run` at a time, and a hook still running after 120 s is stopped and reported.
+
+### Notes
+- Hooks delete for good, unlike `disky cleanup --reversible`: moving a cache to the Trash frees no space. Hooks only touch files their tool rebuilds.
+- New exit code `7` (`low-space`) in the taxonomy and in `disky schema`. `config.toml` and `hooks/` live in the same folder, the one `Config::default_path()` resolves (`$DISKY_CONFIG_PATH`'s folder, else the platform config dir). A missing folder, or a link to a volume that is not mounted, exits 3 and names the path; only `hooks init` and `guard threshold <SIZE>` create it.
+- Exit `7` is a state, not an error: `disky guard` prints its output on stdout and leaves stderr empty. `--format ndjson` prints one record per line, like every other command.
+- A hook gets `DISKY_APPLY=1` when it should delete and `0` when it should only measure; it prints the bytes freed (or that would be) on its last line, and exits 75 to say "skipped, tool in use". See AGENTS.md "Guard".
+
+## [Unreleased]
+
+### Fixed
+- Read commands (`top`, `dirs`, `ext`, `stats`, `query`, `find`, `cleanup`,
+  `predict`, `tui`, …) open snapshots read-only. A snapshot the current user
+  cannot write, such as one created by `sudo disky scan /`, no longer fails
+  with "Permission denied".
+- `disky cleanup` stages its target list with INSERT instead of an Appender, so
+  it still works on a read-only snapshot.
+- TUI name truncation keeps a name that fits its column exactly.
+
+### Added
+- `disky free [PATH]` — live `statvfs` probe of the volume holding `PATH`
+  (default `$HOME`). Emits `{path, total_bytes, free_bytes, used_bytes,
+  used_pct}` under `kind="volume"`. No snapshot and no scan required, so a
+  cleanup loop can gate on "keep 30 GB free" without a 3-minute traversal.
+  `stats` answers what a past scan measured; this answers what the filesystem
+  says now. `free_bytes` uses `f_bavail` (unprivileged-writable), not the
+  root-only figure.
+- New `volume` module: `volume::probe(path)` and `volume::free_bytes(path)`.
+  The latter returns `None` on probe failure — never `0`, which would read as
+  a full disk.
+
+### Changed
+- `disky guard` reads free space through `volume::probe`, the same `statvfs`
+  reading as `disky free`.
+- `disky predict` defaults `--free-bytes` to the live `$HOME`-volume free
+  space. Previously omitting the flag produced `fill_at: null` with reason
+  "provide --free-bytes", which made the command useless by default and
+  forced callers into `df -k / | awk '{print $4*1024}'`.
+- `disky growth --over-n` defaults `--fill-target` the same way. Its `--help`
+  already claimed this default; the code never implemented it.
+
 - `disky cleanup` (CLI + MCP) now adds `summary: [CategorySummary]` and
   `total_bytes` to the JSON envelope, aggregating hits across paths per
   category. Text mode prints a second table beneath the per-path list

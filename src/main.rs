@@ -1,4 +1,5 @@
 mod cli;
+mod guard_cmd;
 mod tui;
 
 use clap::Parser;
@@ -42,7 +43,11 @@ fn main() -> ProcExit {
         Ok(()) => ProcExit::from(ExitCode::Ok as u8),
         Err(err) => {
             let derr = classify(err);
-            emit_error(&derr, format);
+            // `disky guard` already printed the state on stdout; exit 7 alone
+            // carries "low", so no problem-details payload on stderr.
+            if derr.code != ExitCode::LowSpace {
+                emit_error(&derr, format);
+            }
             ProcExit::from(derr.code as u8)
         }
     }
@@ -67,7 +72,7 @@ fn emit_error(err: &DiskyError, format: Format) {
 
 fn open_snapshot(spec: &str) -> anyhow::Result<duckdb::Connection> {
     let path = snapshots::resolve(spec)?;
-    db::open(&path)
+    db::open_read_only(&path)
 }
 
 fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
@@ -95,7 +100,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let want_bundle =
                 emit_top.is_some() || emit_dirs.is_some() || emit_ext.is_some() || emit_stats;
             if want_bundle {
-                let conn = db::open(&db_path)?;
+                let conn = db::open_read_only(&db_path)?;
                 let mut bundle = serde_json::Map::new();
                 bundle.insert("schema_version".into(), json!(disky::query::SCHEMA_VERSION));
                 bundle.insert("kind".into(), json!("scan_bundle"));
@@ -306,6 +311,8 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 }
                 // list_snapshots() returns oldest..newest; take the last N.
                 let pick: Vec<(String, i64)> = parsed[parsed.len() - n..].to_vec();
+                // Same default as `predict`: probe the volume when unset.
+                let fill_target = fill_target.or_else(|| disky::volume::free_bytes(None));
                 let rows = query::growth_over_n(&pick, limit, fill_target)?;
                 if format.is_machine() {
                     let payload = json!({
@@ -416,7 +423,10 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             }
         }
         Command::Predict { free_bytes } => {
-            let rec = disky::predict::predict(physical, free_bytes)?;
+            // Without a budget the fit has nothing to extrapolate against, so
+            // fall back to the live volume rather than emitting a null date.
+            let budget = free_bytes.or_else(|| disky::volume::free_bytes(None));
+            let rec = disky::predict::predict(physical, budget)?;
             if format.is_machine() {
                 let payload = json!({
                     "schema_version": SCHEMA_VERSION,
@@ -443,6 +453,27 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                         rec.reason.as_deref().unwrap_or("unknown")
                     ),
                 }
+            }
+        }
+        Command::Free { path } => {
+            let target = path
+                .or_else(dirs::home_dir)
+                .ok_or_else(|| DiskyError::new(ExitCode::Io, "no path", "home dir unavailable"))?;
+            let v = disky::volume::probe(&target)
+                .map_err(|e| DiskyError::new(ExitCode::Io, "statvfs failed", e.to_string()))?;
+            if format.is_machine() {
+                let payload = json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "kind": "volume",
+                    "records": [&v],
+                });
+                println!("{}", payload);
+            } else {
+                let gb = |b: u64| b as f64 / 1024.0_f64.powi(3);
+                println!("Path:  {}", v.path);
+                println!("Total: {:>10.1} GB", gb(v.total_bytes));
+                println!("Used:  {:>10.1} GB  ({:.0}%)", gb(v.used_bytes), v.used_pct);
+                println!("Free:  {:>10.1} GB", gb(v.free_bytes));
             }
         }
         Command::Churn {
@@ -548,6 +579,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 }
             }
         }
+        Command::Guard { threshold, action } => guard_cmd::run(threshold, action, format)?,
         Command::Forget {
             keep_last,
             keep_daily,

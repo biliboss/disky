@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Frame,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn render(frame: &mut Frame, app: &App, list_state: &mut ListState) {
     let area = frame.area();
@@ -163,9 +164,37 @@ fn size_bar(size: i64, max: i64, width: usize) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1); // reserve 1 column for '…'
+    let mut width = 0;
+    for (byte_i, ch) in s.char_indices() {
+        let ch_w = ch.width().unwrap_or(0);
+        if width + ch_w > keep {
+            return format!("{}…", &s[..byte_i]);
+        }
+        width += ch_w;
+    }
+    s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_keeps_a_string_that_fits_exactly() {
+        assert_eq!(truncate("abcde", 5), "abcde");
+        assert_eq!(truncate("日本", 4), "日本");
+    }
+
+    #[test]
+    fn truncate_cuts_on_a_char_boundary_by_display_width() {
+        assert_eq!(truncate("abcdef", 5), "abcd…");
+        // each CJK char is 2 columns wide: 1 column is reserved for '…',
+        // so only one of them fits in 4 columns.
+        assert_eq!(truncate("日本語", 4), "日…");
+        assert_eq!(truncate("héllo wörld", 6), "héllo…");
     }
 }

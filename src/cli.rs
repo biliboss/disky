@@ -154,6 +154,18 @@ pub enum Command {
         reversible: bool,
     },
 
+    /// Keep free disk space above a threshold. With no subcommand, show the
+    /// state: `free 10.6 / 228 GiB · LOW`. Exit 0 at or above the threshold,
+    /// exit 7 below it. Read-only: it never deletes.
+    Guard {
+        /// Threshold for this run only, like `20G` or `512MiB` (units G,
+        /// GiB, M, MiB). Default: the saved threshold, else 15 GiB.
+        #[arg(long, global = true, value_name = "SIZE")]
+        threshold: Option<String>,
+        #[command(subcommand)]
+        action: Option<GuardAction>,
+    },
+
     /// Diff two snapshots — added / removed / grew / shrank files
     Diff {
         /// Snapshot A (the "before"). Accepts @latest, ID, or path.
@@ -217,8 +229,8 @@ pub enum Command {
         #[arg(long, value_name = "N")]
         over_n: Option<usize>,
         /// Free-byte budget the projection extrapolates against. Only used
-        /// with `--over-n`. Default: free bytes on the volume that holds
-        /// `$HOME` (best-effort; may be 0 if `statvfs` fails).
+        /// with `--over-n`. Default: live free bytes on the volume that holds
+        /// `$HOME` (omitted from the projection if `statvfs` fails).
         #[arg(long, value_name = "BYTES")]
         fill_target: Option<u64>,
         #[arg(short, long, default_value_t = 50)]
@@ -226,13 +238,22 @@ pub enum Command {
     },
 
     /// Predict when the disk fills based on linear regression over all
-    /// snapshots in the data dir. Pass `--free-bytes <N>` so the fit
-    /// can compute a fill-by date.
+    /// snapshots in the data dir. Defaults the fill target to the live free
+    /// space on the `$HOME` volume — pass `--free-bytes <N>` to override.
     Predict {
-        /// Bytes currently free on the volume. Get via
-        /// `df -k / | tail -1 | awk '{print $4*1024}'`.
+        /// Bytes currently free on the volume. Default: probed live via
+        /// `statvfs` on the `$HOME` volume (see `disky free`).
         #[arg(long, value_name = "BYTES")]
         free_bytes: Option<u64>,
+    },
+
+    /// Live free space on a volume — no snapshot needed, no scan needed.
+    /// Reports total / free / used bytes and used percent for the volume
+    /// holding PATH. This is the number to gate a cleanup loop on; `stats`
+    /// reports what a past scan measured, which is a different question.
+    Free {
+        /// Path whose volume to probe. Default: `$HOME`.
+        path: Option<std::path::PathBuf>,
     },
 
     /// Per-directory churn — files modified within the last N hours/days.
@@ -284,4 +305,38 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         apply: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum GuardAction {
+    /// Show the threshold, or save a new one to config.toml.
+    Threshold {
+        /// New threshold, like `20G`. Omit to show the current one.
+        value: Option<String>,
+        /// Forget the saved threshold and go back to 15 GiB.
+        #[arg(long, conflicts_with = "value")]
+        reset: bool,
+    },
+
+    /// Free space by running the scripts in hooks/ in name order, until free
+    /// space is back at the threshold. Dry-run by default: lists each hook
+    /// and what it would free (exit 0). `--apply` runs them.
+    Run {
+        /// Run the hooks for real (default: dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+    },
+
+    /// List the hooks in run order; flags any whose interpreter is missing.
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksAction>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HooksAction {
+    /// Write the starter hooks (plain shell scripts you can edit). Existing
+    /// files are kept.
+    Init,
 }

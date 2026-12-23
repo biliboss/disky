@@ -11,7 +11,10 @@
 >
 > `--apply --reversible` picks the same folders and moves them to `~/.Trash` instead of deleting them, so it is not safe either.
 > Without `--apply`, `disky cleanup` only lists folders and deletes nothing.
-> Reproduced on 0.11.0. This warning will be removed in the version that has the fixes.
+>
+> `disky guard run --apply` is not safe yet either, and it deletes for good, with no Trash: its starter hooks clear the Chrome cache (`50-caches`), and for uv they check only uv's own lock, not the programs that run from its cache (`40-uv`). Without `--apply` it only measures and deletes nothing.
+>
+> `cleanup` cases reproduced on 0.11.0. This warning will be removed in the version that has the fixes.
 
 > **Fast macOS disk analyzer and cleanup CLI in Rust.** Scan 2M files in seconds,
 > Trash-restorable cleanup, agent-native JSON. Alternative to `ncdu`, `dust`,
@@ -74,6 +77,8 @@ brew install biliboss/tap/disky
 disky scan /                       # scan from root (~3 min for 2M files)
 disky                              # open ncdu-style TUI
 
+disky free                         # live free space on the $HOME volume (no scan)
+disky free /Volumes/EXT            # …or any other volume
 disky top --physical               # largest files (physical bytes — APFS-aware)
 disky dirs --physical              # largest directories
 disky ext                          # usage by extension
@@ -93,6 +98,7 @@ disky scan /                       # before
 disky scan /                       # after
 disky diff @latest~1 @latest       # what grew, shrank, was added or removed
 disky growth --over-n 5            # OLS fit across 5 most-recent snapshots
+disky predict                      # fill-by date; free-byte budget probed live
 ```
 
 ### Agent-native output
@@ -107,7 +113,8 @@ Every query command honours `--format`:
 
 Errors land on stderr as RFC 9457 problem details with stable `type` URIs.
 Exit codes: `0` ok · `1` generic · `2` usage · `3` io · `4` not-found ·
-`5` partial-scan · `6` lock-held.
+`5` partial-scan · `6` lock-held · `7` low-space (`disky guard`: a state,
+not an error: stdout has the report, stderr stays empty).
 
 ### Composing commands
 
