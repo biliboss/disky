@@ -11,6 +11,9 @@
 >
 > `--apply --reversible` picks the same folders and moves them to `~/.Trash` instead of deleting them, so it is not safe either.
 > Without `--apply`, `disky cleanup` only lists folders and deletes nothing.
+>
+> `disky guard run --apply` also deletes for good: its hooks run `rm -rf` on idle build and dependency folders (`target`, `node_modules`, `.venv`, caches), with no Trash. Without `--apply`, `disky guard run` only measures and deletes nothing.
+>
 > Reproduced on 0.11.0. This warning will be removed in the version that has the fixes.
 
 > **Fast macOS disk analyzer and cleanup CLI in Rust.** Scan 2M files in seconds,
