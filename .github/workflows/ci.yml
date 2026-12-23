@@ -50,9 +50,10 @@ jobs:
       # CLI tier — needs the release binary.
       - name: release build
         run: cargo build --release
-      - name: cli tier
-        run: cargo nextest run --test agentic
-      # The starter hooks of `disky guard`, run for real against a throwaway
-      # HOME (the tests refuse to run on any other).
-      - name: guard starter hooks
-        run: cargo nextest run --test guard_starters
+      # Every file in tests/ (the CLI contract, the starter hooks of `disky
+      # guard` against a throwaway HOME, the real python/npm/pnpm/cargo/uv
+      # tools), so a new test file cannot be left out. python3 (with venv) and
+      # npm are required here: the tests fail when they are missing. Skips of
+      # other tools are listed in the job summary.
+      - name: integration tier
+        run: cargo nextest run --test '*'

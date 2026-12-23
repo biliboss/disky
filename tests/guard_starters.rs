@@ -7,6 +7,8 @@
 //! `DISKY_CONFIG_PATH` inside a throwaway folder, and refuses to start
 //! otherwise (`assert_throwaway`). Nothing touches the machine's own files.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -224,13 +226,20 @@ impl HookRun {
     }
 }
 
+/// The tool runs here (`probe` is any argument that makes it exit quickly).
+/// When it does not: in CI a failure for the tools the runners have (lsof, git,
+/// pgrep); anywhere else, or for uv, the test is skipped with a visible line.
 fn have(tool: &str, probe: &str) -> bool {
-    Command::new(tool)
+    let found = Command::new(tool)
         .arg(probe)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok()
+        .is_ok();
+    if !found {
+        common::tool_missing(tool, &["lsof", "git", "pgrep"], "is not installed");
+    }
+    found
 }
 
 fn put(root: &Path, rel: &str, bytes: usize) {
@@ -438,11 +447,13 @@ fn rust_hook_does_not_follow_a_link_to_a_target_elsewhere() {
 fn a_path_behind_a_link_to_another_volume_is_kept_by_a_hook() {
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() {
+        common::skip("a second volume (/dev/shm) for the link-to-another-volume trap");
         return;
     }
     let w = World::new();
     if fs::metadata(shm).unwrap().dev() == fs::metadata(&w.root).unwrap().dev() {
-        return; // one volume: nothing to cross
+        common::skip("a second volume: /dev/shm is on the same volume as the temp folder");
+        return;
     }
     let outside = shm.join(format!("disky-starters-{}", std::process::id()));
     let _ = fs::remove_dir_all(&outside);
