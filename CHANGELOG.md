@@ -129,6 +129,58 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Changed (behaviour)
+- **`disky cleanup` now deletes a folder only when something on disk shows that
+  a tool rebuilds it.** Before, the folder NAME was enough: any `node_modules`,
+  `target`, `dist`, `build`, `.venv`, `.gradle`, `__pycache__`, `.next` or
+  `.pytest_cache` was a candidate. A folder with that name that holds
+  something nobody can recreate (a `target` that is a source folder, a `dist`
+  of release files, a `.venv` where a package was copied in by hand, a
+  `node_modules` with a patched package) was offered for deletion like any
+  other. **Folders without evidence are now kept**, so a dry run on a machine
+  can list fewer candidates than before, and `--target` no longer turns a
+  folder without evidence into a candidate.
+- Every candidate gets a label. `rebuilt`: evidence found, and the record says
+  the command that puts it back (`rebuild_command`, for example `npm ci`,
+  `cargo build`, `gradle build`) and what was found (`evidence`, for example
+  "package-lock.json beside it and npm's .package-lock.json inside"). Only
+  these are deleted or moved. `unknown`: no evidence, or doubt (an unreadable
+  folder, an odd layout): kept as `unknown_origin`, and the detail says what was
+  looked for. `gone_for_ever`: evidence that it holds something no tool rebuilds
+  (a `.env`, a database, a key or a certificate inside, bytecode whose `.py`
+  is gone, Gradle's own `~/.gradle`): kept as `not_rebuildable`. Kept entries
+  carry the label too; they are not in `records`, `summary` or `total_bytes`, and
+  `--limit` counts candidates only, as before.
+- What counts as evidence: `node_modules` needs `package.json` and a lockfile
+  of one package manager beside it (`package-lock.json`, `pnpm-lock.yaml`,
+  `yarn.lock`) and that manager's own file inside, and no `patches/` folder;
+  `target` needs `Cargo.toml` beside it and cargo's marker inside (or a Maven
+  `pom.xml`); a virtual environment needs `pyvenv.cfg`, a lock or a pinned
+  requirements file beside it, and every installed package listed there;
+  `__pycache__` needs a `.py` for each `.pyc`; `.next` needs `package.json`
+  and Next's own files; `.pytest_cache` needs its own marker; `build` and
+  `dist` (generic names) need a tool's own file (Gradle, CMake, Meson, a
+  TypeScript build). The rules are one file inside the program
+  (`src/rebuild_rules.toml`), never read from scanned folders, and the
+  commands in it are text: disky never runs them.
+- A `.env`, database, key or certificate file inside a candidate keeps it. For a
+  `node_modules` or `.venv` that file is only looked for in what the snapshot
+  holds when listing, and on disk right before each delete, so a dry run can
+  list a folder that `--apply` then keeps.
+- Inside a git repository, a `build` or `dist` that git neither tracks nor
+  ignores is kept as `unknown_origin` even with evidence: it looks like work
+  nobody has committed yet (also after a plain `mv Build build`). Git
+  ignoring a folder is never evidence by itself. Git is run with the same
+  safe options as the tracked-files check, so nothing from the repository's
+  config runs.
+- Checked when listing and again, on disk, right before each delete or move
+  (both `--apply` modes), at the real path the other checks use, so evidence
+  that disappears in between keeps the folder. The check costs a few `stat`
+  calls and runs before git and the process table. `disky schema` documents the
+  labels, the new keep reasons (`unknown_origin`, `not_rebuildable`), the new
+  fields and the rules. The human output prints the label, command and
+  evidence under each folder.
+
 ### Fixed
 - `disky cleanup` no longer deletes or moves a folder that holds files git
   tracks. A folder called `build`, `dist`, `vendor` or `target` can be source
