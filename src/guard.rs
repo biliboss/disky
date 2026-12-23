@@ -10,10 +10,8 @@
 //! tool is in use". Any other non-zero exit is a failure.
 
 use serde::Serialize;
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -135,24 +133,13 @@ pub struct Space {
 }
 
 /// Free and total bytes of the volume that holds `path`, as a normal user
-/// sees them (`statvfs`).
-#[allow(clippy::unnecessary_cast)] // field widths differ between macOS and Linux
+/// sees them. Reads through [`crate::volume::probe`], the same `statvfs`
+/// reading `disky free` reports; a failed read is an error, never zero.
 pub fn disk_space(path: &Path) -> Result<Space, DiskyError> {
-    let c = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| DiskyError::io(format!("bad path {}", path.display())))?;
-    // SAFETY: `s` is a plain C struct that statvfs fills; `c` is NUL-terminated.
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return Err(DiskyError::io(format!(
-            "statvfs {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    let frsize = s.f_frsize as u64;
+    let volume = crate::volume::probe(path).map_err(|e| DiskyError::io(e.to_string()))?;
     Ok(Space {
-        free: s.f_bavail as u64 * frsize,
-        total: s.f_blocks as u64 * frsize,
+        free: volume.free_bytes,
+        total: volume.total_bytes,
     })
 }
 
