@@ -169,9 +169,39 @@
 //!     depth, is listed in some `RECORD` (paths with `../` are resolved
 //!     below the environment and cannot leave it), or is the bytecode of such
 //!     a file, or is made by the environment tool itself (`python*`,
-//!     `activate*`, `Activate.ps1`, `pip*`, `pydoc*`, `deactivate.bat`,
+//!     `activate*`, `Activate.ps1`, `activate_this.py`, `*.bat`, `pip*`,
 //!     `_virtualenv.py` and its `.pth`). A `deploy.sh` in `bin` or a
 //!     `helper.py` in `site-packages` is none of these: unknown.
+//!
+//!   **A name is not enough for those files.** People append
+//!   `export API_KEY=...` to `bin/activate`, so each one is also checked for
+//!   what it must be:
+//!   * `activate*`, `Activate.ps1`, `activate_this.py`, `*.bat`,
+//!     `_virtualenv.py` and `_virtualenv.pth` are all written in one go when
+//!     the environment is made and nothing rewrites them later. One whose
+//!     modification time is more than 60 s after the OLDEST of the `activate*`
+//!     scripts (the margin lets a slow install finish) was edited: unknown, and
+//!     the detail names the file. A `_virtualenv.*.pyc` also needs its
+//!     `_virtualenv.py`.
+//!   * `pip`, `pip3`, `pip3.X`: pip lists them in its own `RECORD` (also after
+//!     `pip install -U pip`, and for uv's seeded pip), so they are accounted for
+//!     with their size like any package file, whenever they are rewritten. If
+//!     not listed they must be pip's own small launcher: a shebang line, the
+//!     lines pip and uv write, and an `import pip._internal`; any other line is
+//!     unknown.
+//!   * `python`, `python3`, `python3.X`, `pythonw`: a link to something named
+//!     `python*` or `pypy*`, or (`--copies`) a binary (ELF, Mach-O). A script
+//!     with that name, or a link to anything else, is unknown. `lib64` must be
+//!     a link to `lib`.
+//!   * `pyvenv.cfg` holds only `key = value` lines with keys venv, virtualenv
+//!     and uv write; `.gitignore` only comments and `*`; `CACHEDIR.TAG` the
+//!     standard signature; `.lock` nothing.
+//!
+//!   Not detected: a copy that resets every time (`cp -r` without `-p`,
+//!   unzipping, a checkout that holds a venv) hides an edit made before the
+//!   copy; an edit within 60 s of the environment being made; an edit of ALL
+//!   the `activate*` and `*.bat` files within a minute of each other (the
+//!   reference is then edited too). A test pins the copy case.
 //!
 //!   *Editable installs* are handled on purpose: pip and uv list the `.pth`
 //!   (or the `__editable__*` finder module) and `direct_url.json` in the
@@ -217,6 +247,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 /// The rules, as shipped.
 const RULES_TOML: &str = include_str!("rebuild_rules.toml");
@@ -1066,7 +1097,15 @@ fn check_venv(parent: &Path, candidate: &Path, lists: &[&str]) -> Result<Checked
     let mut other_top_dirs: Vec<String> = Vec::new();
     for (name, meta) in read_dir(candidate)? {
         let kind_ok = match name.as_str() {
-            "pyvenv.cfg" | ".gitignore" | "CACHEDIR.TAG" | ".lock" => meta.is_file(),
+            "pyvenv.cfg" | ".gitignore" | "CACHEDIR.TAG" | ".lock" => {
+                if !meta.is_file() {
+                    false
+                } else if let Some(why) = top_file_not_as_made(&name, &candidate.join(&name))? {
+                    return Ok(Checked::Fail(why));
+                } else {
+                    true
+                }
+            }
             "lib64" => {
                 meta.file_type().is_symlink()
                     && fs::read_link(candidate.join("lib64")).is_ok_and(|t| t == Path::new("lib"))
@@ -1185,6 +1224,10 @@ fn check_venv(parent: &Path, candidate: &Path, lists: &[&str]) -> Result<Checked
     roots.extend(other_top_dirs.iter().map(|n| vec![n.clone()]));
     roots.extend(sites.iter().map(|(_, parts)| parts.clone()));
     let mut files = 0usize;
+    let env = EnvMade {
+        root: candidate.to_path_buf(),
+        made_at: oldest_script(&candidate.join("bin"))?,
+    };
     for root in roots {
         let dir = root.iter().fold(candidate.to_path_buf(), |p, c| p.join(c));
         match fs::symlink_metadata(&dir) {
@@ -1192,7 +1235,7 @@ fn check_venv(parent: &Path, candidate: &Path, lists: &[&str]) -> Result<Checked
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(Doubt(format!("cannot look at {}: {e}", dir.display()))),
         }
-        if let Some(why) = account_for(&dir, &root, &claims, &read_dir, &mut files)? {
+        if let Some(why) = account_for(&dir, &root, &claims, &env, &read_dir, &mut files)? {
             return Ok(Checked::Fail(why));
         }
     }
@@ -1274,13 +1317,23 @@ fn resolve_below(base: &[String], path: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
-/// Names the environment tool makes in `bin`.
-fn is_environment_script(name: &str) -> bool {
-    const FIXED: [&str; 15] = [
-        "python",
-        "python3",
-        "pythonw",
-        "\u{1D70B}thon",
+/// What the environment tool makes in `bin` that no package lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvironmentScript {
+    /// `python`, `python3`, `python3.12`, `pythonw`: a link to an interpreter
+    /// (or, with `--copies`, the interpreter itself).
+    Interpreter,
+    /// `activate*`, `Activate.ps1`, `activate_this.py`, `*.bat`: text written
+    /// once, when the environment is made.
+    Written,
+    /// `pip`, `pip3`, `pip3.12`: the launcher pip writes (listed in pip's own
+    /// `RECORD` too).
+    PipLauncher,
+}
+
+fn environment_script_kind(name: &str) -> Option<EnvironmentScript> {
+    const INTERPRETERS: [&str; 4] = ["python", "python3", "pythonw", "\u{1D70B}thon"];
+    const WRITTEN: [&str; 11] = [
         "activate",
         "activate.csh",
         "activate.fish",
@@ -1293,8 +1346,11 @@ fn is_environment_script(name: &str) -> bool {
         "deactivate.bat",
         "pydoc.bat",
     ];
-    if FIXED.contains(&name) {
-        return true;
+    if INTERPRETERS.contains(&name) {
+        return Some(EnvironmentScript::Interpreter);
+    }
+    if WRITTEN.contains(&name) {
+        return Some(EnvironmentScript::Written);
     }
     // python3.12, pip, pip3, pip3.12
     let versioned = |prefix: &str| {
@@ -1308,7 +1364,255 @@ fn is_environment_script(name: &str) -> bool {
                 })
         })
     };
-    versioned("python") || versioned("pip")
+    if versioned("python") {
+        Some(EnvironmentScript::Interpreter)
+    } else if versioned("pip") {
+        Some(EnvironmentScript::PipLauncher)
+    } else {
+        None
+    }
+}
+
+/// The files the environment tool writes when it makes the environment all
+/// carry (about) the same time. A later change is somebody's edit.
+const EDIT_MARGIN: Duration = Duration::from_secs(60);
+
+/// What the checks of files "made by the environment tool" need.
+struct EnvMade {
+    root: PathBuf,
+    /// The oldest modification time among the files the tool writes in one go.
+    made_at: Option<SystemTime>,
+}
+
+/// The oldest modification time of `activate*`, `Activate.ps1`,
+/// `activate_this.py` and `*.bat` in `bin`: they are all written when the
+/// environment is made, and nothing rewrites them later.
+fn oldest_script(bin: &Path) -> Result<Option<SystemTime>, Doubt> {
+    let entries = match fs::read_dir(bin) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Doubt(format!("cannot read {}: {e}", bin.display()))),
+    };
+    let mut oldest: Option<SystemTime> = None;
+    for entry in entries {
+        let entry = entry.map_err(|e| Doubt(format!("cannot read {}: {e}", bin.display())))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if environment_script_kind(&name) != Some(EnvironmentScript::Written) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| Doubt(format!("cannot look at {}: {e}", entry.path().display())))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().map_err(|e| {
+            Doubt(format!(
+                "cannot read the time of {}: {e}",
+                entry.path().display()
+            ))
+        })?;
+        oldest = Some(oldest.map_or(modified, |o| o.min(modified)));
+    }
+    Ok(oldest)
+}
+
+/// Why a file that has the name of one the environment tool makes is not what
+/// the tool wrote; `None` when it looks like it. A name alone proves nothing:
+/// people append `export API_KEY=...` to `activate`.
+fn not_as_made(
+    here: &[String],
+    path: &Path,
+    meta: &fs::Metadata,
+    env: &EnvMade,
+) -> Result<Option<String>, Doubt> {
+    let shown = here.join("/");
+    let name = here.last().map(String::as_str).unwrap_or("");
+    let kind = if here.len() == 2 && here[0] == "bin" {
+        environment_script_kind(name)
+    } else {
+        Some(EnvironmentScript::Written)
+    };
+    let read = |limit: u64| -> Result<Option<Vec<u8>>, Doubt> {
+        if meta.len() > limit {
+            return Ok(None);
+        }
+        fs::read(path)
+            .map(Some)
+            .map_err(|e| Doubt(format!("cannot read {}: {e}", path.display())))
+    };
+    match kind {
+        Some(EnvironmentScript::Interpreter) => {
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(path)
+                    .map_err(|e| Doubt(format!("cannot read the link {}: {e}", path.display())))?;
+                let base = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if base.starts_with("python") || base.starts_with("pypy") {
+                    return Ok(None);
+                }
+                return Ok(Some(format!(
+                    "{shown} is a link to {}, which is not a Python interpreter",
+                    target.display()
+                )));
+            }
+            // `--copies`: the interpreter itself, a binary.
+            const BINARY_MAGIC: [[u8; 4]; 6] = [
+                *b"\x7fELF",
+                [0xfe, 0xed, 0xfa, 0xce],
+                [0xfe, 0xed, 0xfa, 0xcf],
+                [0xce, 0xfa, 0xed, 0xfe],
+                [0xcf, 0xfa, 0xed, 0xfe],
+                [0xca, 0xfe, 0xba, 0xbe],
+            ];
+            let mut head = [0u8; 4];
+            let is_binary = meta.is_file()
+                && fs::File::open(path)
+                    .and_then(|mut f| io::Read::read_exact(&mut f, &mut head))
+                    .map(|()| BINARY_MAGIC.contains(&head))
+                    .unwrap_or(false);
+            if is_binary {
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "{shown} is a plain file, not a link to an interpreter or the interpreter itself (put there by hand?)"
+                )))
+            }
+        }
+        Some(EnvironmentScript::PipLauncher) => {
+            if !meta.is_file() {
+                return Ok(Some(format!("{shown} is not a plain file")));
+            }
+            let Some(bytes) = read(4096)? else {
+                return Ok(Some(format!(
+                    "{shown} is not the small launcher pip writes and no package lists it"
+                )));
+            };
+            if is_pip_launcher(&String::from_utf8_lossy(&bytes)) {
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "{shown} is not the launcher pip writes (it has other lines) and no package lists it: edited by hand?"
+                )))
+            }
+        }
+        Some(EnvironmentScript::Written) => {
+            if !meta.is_file() {
+                return Ok(Some(format!("{shown} is not a plain file")));
+            }
+            let (Some(made), Ok(modified)) = (env.made_at, meta.modified()) else {
+                return Ok(Some(format!(
+                    "{shown} cannot be dated against the other files the environment tool wrote, so an edit cannot be ruled out"
+                )));
+            };
+            match modified.duration_since(made) {
+                Ok(later) if later > EDIT_MARGIN => Ok(Some(format!(
+                    "{shown} was changed {} s after the environment was made (the other files the tool wrote are older): edited by hand?",
+                    later.as_secs()
+                ))),
+                _ => Ok(None),
+            }
+        }
+        None => Ok(Some(format!("{shown} is not made by an environment tool"))),
+    }
+}
+
+/// The launcher pip (or uv's pip) writes: only these lines, and one that
+/// imports `pip._internal`. Anything added makes it somebody's script.
+fn is_pip_launcher(text: &str) -> bool {
+    const ALLOWED: [&str; 14] = [
+        "# -*- coding: utf-8 -*-",
+        "import re",
+        "import sys",
+        "from pip._internal.cli.main import main",
+        "from pip._internal.cli.main import cli",
+        "if __name__ == '__main__':",
+        "if __name__ == \"__main__\":",
+        "sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])",
+        "if sys.argv[0].endswith(\"-script.pyw\"):",
+        "sys.argv[0] = sys.argv[0][:-11]",
+        "elif sys.argv[0].endswith(\".exe\"):",
+        "sys.argv[0] = sys.argv[0][:-4]",
+        "sys.exit(main())",
+        "sys.exit(cli())",
+    ];
+    let mut lines = text.lines();
+    if !lines.next().is_some_and(|l| l.starts_with("#!")) {
+        return false;
+    }
+    let mut imports_pip = false;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !ALLOWED.contains(&line) {
+            return false;
+        }
+        imports_pip |= line.starts_with("from pip._internal");
+    }
+    imports_pip
+}
+
+/// `pyvenv.cfg`, `.gitignore`, `CACHEDIR.TAG` and `.lock` at the top of the
+/// environment: why one is not what the tool writes, `None` when it is.
+fn top_file_not_as_made(name: &str, path: &Path) -> Result<Option<String>, Doubt> {
+    const PYVENV_KEYS: [&str; 17] = [
+        "home",
+        "implementation",
+        "version",
+        "version_info",
+        "python-version",
+        "include-system-site-packages",
+        "executable",
+        "command",
+        "uv",
+        "seed",
+        "virtualenv",
+        "base-prefix",
+        "base-exec-prefix",
+        "base-executable",
+        "prompt",
+        "relocatable",
+        "extends-environment",
+    ];
+    let bytes =
+        fs::read(path).map_err(|e| Doubt(format!("cannot read {}: {e}", path.display())))?;
+    if bytes.len() > 16 * 1024 {
+        return Ok(Some(format!(
+            "{name} is much bigger than the tool writes it"
+        )));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let problem = match name {
+        "pyvenv.cfg" => text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .find_map(|l| {
+                let key = l.split_once('=').map(|(k, _)| k.trim());
+                match key {
+                    Some(k) if PYVENV_KEYS.contains(&k) => None,
+                    Some(k) => Some(format!("it has the line `{k} = ...`, which no tool writes")),
+                    None => Some(format!("it has a line that is not `key = value`: {l}")),
+                }
+            }),
+        ".gitignore" => text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "*")
+            .map(|l| format!("it has the line `{l}`"))
+            .next(),
+        "CACHEDIR.TAG" => (!text.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
+            || text
+                .lines()
+                .skip(1)
+                .any(|l| !l.trim().is_empty() && !l.starts_with('#')))
+        .then(|| "it is not the cache-directory tag".to_string()),
+        _ => (!bytes.is_empty()).then(|| "it is not empty".to_string()),
+    };
+    Ok(problem.map(|p| format!("{name}: {p} (edited by hand?)")))
 }
 
 /// The names and metadata of what a folder holds.
@@ -1320,6 +1624,7 @@ fn account_for(
     dir: &Path,
     parts: &[String],
     claims: &HashMap<Vec<String>, Option<u64>>,
+    env: &EnvMade,
     read_dir: &dyn Fn(&Path) -> Result<DirEntries, Doubt>,
     files: &mut usize,
 ) -> Result<Option<String>, Doubt> {
@@ -1328,7 +1633,7 @@ fn account_for(
         here.push(name.clone());
         let shown = here.join("/");
         if meta.is_dir() {
-            if let Some(why) = account_for(&dir.join(&name), &here, claims, read_dir, files)? {
+            if let Some(why) = account_for(&dir.join(&name), &here, claims, env, read_dir, files)? {
                 return Ok(Some(why));
             }
             continue;
@@ -1354,21 +1659,30 @@ fn account_for(
                 }
             }
         }
-        // Made by the environment tool itself.
-        let made_by_environment = match here.as_slice() {
-            [bin, script] if bin == "bin" => is_environment_script(script),
+        // Made by the environment tool itself: the name is not enough, the
+        // file must also look like what the tool writes.
+        let names_environment_file = match here.as_slice() {
+            [bin, script] if bin == "bin" => environment_script_kind(script).is_some(),
             [lib, _, site, file] if lib == "lib" && site == "site-packages" => {
                 matches!(file.as_str(), "_virtualenv.py" | "_virtualenv.pth")
             }
             [lib, _, site, pycache, file]
                 if lib == "lib" && site == "site-packages" && pycache == "__pycache__" =>
             {
-                file.starts_with("_virtualenv.") && file.ends_with(".pyc")
+                file.starts_with("_virtualenv.")
+                    && file.ends_with(".pyc")
+                    && env
+                        .root
+                        .join(format!("lib/{}/site-packages/_virtualenv.py", here[1]))
+                        .is_file()
             }
             _ => false,
         };
-        if made_by_environment {
-            continue;
+        if names_environment_file {
+            match not_as_made(&here, &dir.join(&name), &meta, env)? {
+                None => continue,
+                Some(why) => return Ok(Some(why)),
+            }
         }
         return Ok(Some(format!(
             "{shown} is in the environment but no installed package lists it and no environment tool makes it (put there by hand?)"
@@ -1851,6 +2165,7 @@ mod tests {
                 "requests==2.0\n"
             }
             "pyproject.toml" => "[project]\nname = \"proj\"\n",
+            "pyvenv.cfg" => "home = /usr/bin\n",
             _ => "x",
         }
     }
@@ -2305,31 +2620,48 @@ mod tests {
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
     }
 
-    #[test]
-    fn what_an_environment_tool_makes_itself_is_accounted_for() {
+    const PIP_LAUNCHER: &str = "#!/home/me/p/.venv/bin/python3\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom pip._internal.cli.main import main\nif __name__ == '__main__':\n    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])\n    sys.exit(main())\n";
+    const UV_PIP_LAUNCHER: &str = "#!/home/me/p/.venv/bin/python\n# -*- coding: utf-8 -*-\nimport sys\nfrom pip._internal.cli.main import cli\nif __name__ == \"__main__\":\n    if sys.argv[0].endswith(\"-script.pyw\"):\n        sys.argv[0] = sys.argv[0][:-11]\n    elif sys.argv[0].endswith(\".exe\"):\n        sys.argv[0] = sys.argv[0][:-4]\n    sys.exit(cli())\n";
+
+    /// A `.venv` with what `python -m venv` and `uv venv` leave around the
+    /// packages: scripts, links, `pyvenv.cfg`, `.gitignore`.
+    fn venv_with_scripts() -> Tree {
         let t = rebuilt_venv();
-        for top in ["pyvenv.cfg", ".gitignore", "CACHEDIR.TAG", ".lock"] {
-            t.file(&format!("p/.venv/{top}"), "x");
-        }
+        t.file(
+            "p/.venv/pyvenv.cfg",
+            "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.1\nexecutable = /usr/bin/python3.12\ncommand = /usr/bin/python3 -m venv /home/me/p/.venv\nuv = 0.14.0\n",
+        )
+        .file("p/.venv/.gitignore", "# Created by venv\n*\n")
+        .file(
+            "p/.venv/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .file("p/.venv/.lock", "");
         std::os::unix::fs::symlink("lib", t.path("p/.venv/lib64")).unwrap();
         for script in [
             "activate",
+            "activate.csh",
             "activate.fish",
             "activate.nu",
             "activate.xsh",
+            "activate.bat",
             "Activate.ps1",
             "activate_this.py",
-            "pip",
-            "pip3",
-            "pip3.12",
+            "deactivate.bat",
             "pydoc.bat",
-            "python3.12",
         ] {
-            t.file(&format!("p/.venv/bin/{script}"), "x");
+            t.file(&format!("p/.venv/bin/{script}"), "# written by the tool\n");
         }
+        for pip in ["pip", "pip3", "pip3.12"] {
+            t.file(&format!("p/.venv/bin/{pip}"), PIP_LAUNCHER);
+        }
+        std::os::unix::fs::symlink("/usr/bin/python3.12", t.path("p/.venv/bin/python3.12"))
+            .unwrap();
+        std::os::unix::fs::symlink("python3.12", t.path("p/.venv/bin/python3")).unwrap();
         std::os::unix::fs::symlink("python3", t.path("p/.venv/bin/python")).unwrap();
-        t.file(&format!("{SITE}/_virtualenv.py"), "x")
-            .file(&format!("{SITE}/_virtualenv.pth"), "x")
+        std::os::unix::fs::symlink("python3", t.path("p/.venv/bin/\u{1D70B}thon")).unwrap();
+        t.file(&format!("{SITE}/_virtualenv.py"), "# the tool\n")
+            .file(&format!("{SITE}/_virtualenv.pth"), "import _virtualenv\n")
             .file(
                 &format!("{SITE}/__pycache__/_virtualenv.cpython-312.pyc"),
                 "x",
@@ -2340,6 +2672,26 @@ mod tests {
                 "x",
             )
             .dir("p/.venv/include/site");
+        t
+    }
+
+    /// Moves a file's modification time `secs` into the future, as an edit
+    /// made long after the environment was.
+    fn touch_later(t: &Tree, rel: &str, secs: u64) {
+        let file = fs::File::options().write(true).open(t.path(rel)).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn what_an_environment_tool_makes_itself_is_accounted_for() {
+        let t = venv_with_scripts();
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // A copy of the interpreter (`--copies`) is a binary, and uv's pip
+        // launcher is another shape of the same thing.
+        fs::remove_file(t.path("p/.venv/bin/python3.12")).unwrap();
+        fs::write(t.path("p/.venv/bin/python3.12"), b"\x7fELF\x02\x01\x01").unwrap();
+        t.file("p/.venv/bin/pip", UV_PIP_LAUNCHER);
         assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
         // lib64 that is not the usual link to lib, a link nobody makes, and
         // bytecode of a file nobody lists are not.
@@ -2347,11 +2699,154 @@ mod tests {
         std::os::unix::fs::symlink("/etc", t.path("p/.venv/lib64")).unwrap();
         assert_unknown(t.judge("p/.venv"), "lib64");
         fs::remove_file(t.path("p/.venv/lib64")).unwrap();
+        std::os::unix::fs::symlink("lib", t.path("p/.venv/lib64")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", t.path("p/.venv/bin/deploy")).unwrap();
         assert_unknown(t.judge("p/.venv"), "bin/deploy");
         fs::remove_file(t.path("p/.venv/bin/deploy")).unwrap();
         t.file(&format!("{SITE}/__pycache__/helper.cpython-312.pyc"), "x");
         assert_unknown(t.judge("p/.venv"), "helper.cpython-312.pyc");
+    }
+
+    #[test]
+    fn a_script_edited_after_the_environment_was_made_is_unknown_and_named() {
+        // People append `export API_KEY=...` to activate.
+        for file in [
+            "bin/activate",
+            "bin/activate.fish",
+            "bin/activate.csh",
+            "bin/Activate.ps1",
+            "bin/activate_this.py",
+            "bin/deactivate.bat",
+            "lib/python3.12/site-packages/_virtualenv.py",
+            "lib/python3.12/site-packages/_virtualenv.pth",
+        ] {
+            let t = venv_with_scripts();
+            assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)), "{file}");
+            let rel = format!("p/.venv/{file}");
+            t.file(&rel, "# written by the tool\nexport API_KEY=abc\n");
+            touch_later(&t, &rel, 600);
+            let detail = kept(t.judge("p/.venv")).detail;
+            assert!(
+                detail.contains(file) && detail.contains("after the environment was made"),
+                "{file}: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_within_a_minute_of_the_environment_is_not_told_from_the_environment() {
+        // Known limit: the margin that lets a slow `pip` install finish.
+        let t = venv_with_scripts();
+        touch_later(&t, "p/.venv/bin/activate", 30);
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        touch_later(&t, "p/.venv/bin/activate", 120);
+        assert_unknown(t.judge("p/.venv"), "bin/activate was changed");
+    }
+
+    #[test]
+    fn a_copy_that_resets_every_time_is_not_detected() {
+        // `cp -r` (without -p) gives every file the time of the copy, so an
+        // edit made before the copy cannot be seen. Pinned, and documented.
+        let t = venv_with_scripts();
+        t.file("p/.venv/bin/activate", "# edited\nexport API_KEY=abc\n");
+        touch_later(&t, "p/.venv/bin/activate", 600);
+        assert_unknown(t.judge("p/.venv"), "bin/activate");
+        let now = SystemTime::now();
+        for entry in fs::read_dir(t.path("p/.venv/bin")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() && !fs::symlink_metadata(&path).unwrap().is_symlink() {
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(now)
+                    .unwrap();
+            }
+        }
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+    }
+
+    #[test]
+    fn pip_scripts_are_listed_by_pip_or_are_pips_own_launcher() {
+        let t = venv_with_scripts();
+        // Written by the tool and not listed: the standard launcher passes.
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // A line added to it does not.
+        t.file(
+            "p/.venv/bin/pip",
+            &format!("{PIP_LAUNCHER}os.environ['TOKEN'] = 'x'\n"),
+        );
+        assert_unknown(t.judge("p/.venv"), "bin/pip is not the launcher pip writes");
+        // After `pip install -U pip`, pip lists its scripts: any content with the
+        // listed size is accepted, and the old time does not matter.
+        t.file(
+            "p/.venv/bin/pip",
+            "#!/home/me/p/.venv/bin/python\nfrom pip._internal.cli.main import main\nmain()\n",
+        );
+        let size = fs::metadata(t.path("p/.venv/bin/pip")).unwrap().len();
+        t.file(
+            &format!("{SITE}/requests-2.0.dist-info/RECORD"),
+            &format!(
+                "requests/__init__.py,sha256=x,1\nrequests-2.0.dist-info/RECORD,,\n../../../bin/pip,sha256=x,{size}\n"
+            ),
+        );
+        touch_later(&t, "p/.venv/bin/pip", 86_400);
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // Listed with another size: hand-edited since.
+        t.file("p/.venv/bin/pip", "#!/bin/sh\nrm -rf ~\n");
+        assert_unknown(t.judge("p/.venv"), "edited by hand");
+    }
+
+    #[test]
+    fn python_names_must_be_links_to_an_interpreter_or_an_interpreter() {
+        let t = venv_with_scripts();
+        // A script named python3.
+        fs::remove_file(t.path("p/.venv/bin/python3")).unwrap();
+        t.file("p/.venv/bin/python3", "#!/bin/sh\necho hi\n");
+        assert_unknown(t.judge("p/.venv"), "bin/python3 is a plain file");
+        // A link to something that is no interpreter.
+        fs::remove_file(t.path("p/.venv/bin/python3")).unwrap();
+        std::os::unix::fs::symlink("/home/me/secret.sh", t.path("p/.venv/bin/python3")).unwrap();
+        assert_unknown(t.judge("p/.venv"), "not a Python interpreter");
+        // An interpreter named by its path, as uv and Homebrew make them.
+        fs::remove_file(t.path("p/.venv/bin/python3")).unwrap();
+        std::os::unix::fs::symlink(
+            "/opt/homebrew/opt/python@3.12/bin/python3.12",
+            t.path("p/.venv/bin/python3"),
+        )
+        .unwrap();
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // A folder named python.
+        fs::remove_file(t.path("p/.venv/bin/python")).unwrap();
+        t.file("p/.venv/bin/python/x", "mine");
+        assert_unknown(t.judge("p/.venv"), "bin/python/x");
+    }
+
+    #[test]
+    fn the_files_at_the_top_must_look_like_what_the_tool_writes() {
+        for (file, bad, why) in [
+            (
+                "pyvenv.cfg",
+                "home = /usr/bin\nextra = 1\n",
+                "`extra = ...`",
+            ),
+            (
+                "pyvenv.cfg",
+                "home = /usr/bin\njust text\n",
+                "not `key = value`",
+            ),
+            (".gitignore", "*\n!keep.txt\n", "`!keep.txt`"),
+            ("CACHEDIR.TAG", "Signature: nope", "cache-directory tag"),
+            (".lock", "somebody's note", "not empty"),
+        ] {
+            let t = venv_with_scripts();
+            t.file(&format!("p/.venv/{file}"), bad);
+            let detail = kept(t.judge("p/.venv")).detail;
+            assert!(
+                detail.contains(file) && detail.contains(why),
+                "{file}: {detail}"
+            );
+        }
     }
 
     #[test]

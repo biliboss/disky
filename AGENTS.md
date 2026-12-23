@@ -113,7 +113,7 @@ files. A folder may be `rebuilt` only if (a) the tool's own ordinary command
 already empties the WHOLE folder (`emptied_by` + `emptied_source`, both
 required and validated: `npm ci`, `cargo clean`, `mvn clean`, `gradle clean`),
 or (b) EVERY file in it is accounted for by the tool's own list (`check`:
-`venv_accounted` walks the whole venv against the `RECORD` files, with sizes;
+`venv_accounted` walks the whole venv against the `RECORD` files, with sizes; files accepted only by name get a content check too: `activate*`/`*.bat`/`_virtualenv.*` must not be changed more than 60 s after the oldest `activate`, `pip*` by RECORD or pip's launcher shape, `python*` a link to `python*` or a binary, `pyvenv.cfg` known keys; a copy that resets all times is not detected, a test pins it;
 `pycache_sources`). Otherwise it is `unknown`. So there is no rule for `tsc`
 `dist`, CMake or Meson `build`, pnpm, yarn, `.next`, `.pytest_cache` or a
 project `.gradle`. For kind (a), a hand-made file in the folder is not

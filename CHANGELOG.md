@@ -177,6 +177,16 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   (a different size means edited by hand), is bytecode of such a file, or is
   made by the environment tool itself; editable installs are accepted only
   through their `RECORD`; `__pycache__` needs a `.py` for each `.pyc`.
+  Files accepted by name are also checked for what they must be: an
+  `activate*`, `Activate.ps1`, `activate_this.py` or `*.bat` file (and
+  `_virtualenv.py`) changed more than 60 s after the oldest `activate` script
+  was edited (people append `export API_KEY=...` there) and keeps the venv,
+  with the file named; `pip*` scripts are accounted for by pip's own `RECORD`
+  (so a reinstalled pip is fine) or must be pip's small launcher; `python*` must
+  be a link to a `python*`/`pypy*` or a real binary, `lib64` a link to `lib`;
+  `pyvenv.cfg`, `.gitignore`, `CACHEDIR.TAG` and `.lock` must hold only what the
+  tools write. A copy that resets every time (`cp -r`) hides an edit made
+  before the copy; that is not detected.
 - **No longer rebuilt, now kept as `unknown_origin`:** a TypeScript `dist`, a
   CMake or Meson `build`, a pnpm or yarn `node_modules` (their install does not
   empty the folder), `.next`, `.pytest_cache`, a project's `.gradle`, and

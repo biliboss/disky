@@ -4507,18 +4507,66 @@ mod cleanup_labels {
         assert!(sb.exists("v/.venv"));
     }
 
+    /// What `python -m venv` leaves next to the packages.
+    fn venv_scripts(sb: &Sandbox, rel: &str) {
+        for script in ["activate", "activate.fish", "activate.csh", "Activate.ps1"] {
+            sb.file(&format!("{rel}/.venv/bin/{script}"), "# written by venv\n");
+        }
+        symlink(
+            "/usr/bin/python3",
+            sb.path(&format!("{rel}/.venv/bin/python3")),
+        )
+        .unwrap();
+        symlink("python3", sb.path(&format!("{rel}/.venv/bin/python"))).unwrap();
+        sb.file(&format!("{rel}/.venv/.gitignore"), "*\n").file(
+            &format!("{rel}/.venv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+    }
+
     #[test]
     fn a_venv_nothing_added_to_is_rebuilt() {
         let sb = Sandbox::new();
         venv_with_requests(&sb, "v");
-        sb.file("v/.venv/bin/activate", "x")
-            .file("v/.venv/bin/python", "x")
-            .file("v/.venv/.gitignore", "*")
-            .file("v/.venv/CACHEDIR.TAG", "x");
+        venv_scripts(&sb, "v");
         sb.scan();
         let v = sb.json(&["--apply"], &[]);
         assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{v}");
         assert!(!sb.exists("v/.venv"));
+    }
+
+    /// People put `export API_KEY=...` in `bin/activate`: the name of the
+    /// file is not enough to call it "made by the tool".
+    #[test]
+    fn a_venv_whose_activate_script_was_edited_is_kept_in_every_mode() {
+        for file in ["activate", "activate.fish", "Activate.ps1"] {
+            for (label, mode) in MODES {
+                let sb = Sandbox::new();
+                venv_with_requests(&sb, "v");
+                venv_scripts(&sb, "v");
+                sb.scan();
+                // The edit comes ten minutes after the environment was made.
+                let path = sb.path(&format!("v/.venv/bin/{file}"));
+                fs::write(&path, "# written by venv\nexport API_KEY=abc\n").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                    )
+                    .unwrap();
+                let v = sb.json(mode, &[]);
+                assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+                assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+                let detail = v["kept"][0]["detail"].as_str().unwrap();
+                assert!(
+                    detail.contains(&format!("bin/{file}")) && detail.contains("edited by hand"),
+                    "{label}: {detail}"
+                );
+                assert!(sb.exists("v/.venv/bin/activate"), "{label}");
+            }
+        }
     }
 
     #[test]
