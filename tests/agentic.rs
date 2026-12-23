@@ -312,6 +312,39 @@ fn cleanup_summarises_by_category() {
     assert!(v["total_bytes"].as_u64().unwrap() >= 13312);
 }
 
+/// `cleanup` stages its target list in a TEMP table. On a snapshot opened
+/// read-only (mode 0444 here, standing in for another user's `sudo disky
+/// scan`) that must still work: the preview is a read, not a write.
+#[cfg(unix)]
+#[test]
+fn cleanup_preview_works_on_a_read_only_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir();
+    fs::create_dir_all(dir.join("p1/node_modules")).unwrap();
+    fs::write(dir.join("p1/node_modules/a.js"), vec![0u8; 4096]).unwrap();
+    let db = dir.join("snap.db");
+    let out = Command::new(disky_bin())
+        .args(["scan"])
+        .arg(&dir)
+        .args(["--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let v = run_json(&[
+        "cleanup",
+        "--snapshot",
+        db.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(v["summary"][0]["category"], "node_modules");
+    assert_eq!(v["applied"], false);
+}
+
 #[test]
 fn stats_summarize_emits_scalar_envelope() {
     let (_dir, db) = scan_tiny_tree();
