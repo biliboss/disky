@@ -20,6 +20,7 @@ pub mod pattern;
 pub mod policy;
 pub mod predict;
 pub mod query;
+pub mod rebuild;
 pub mod render;
 pub mod scan;
 pub mod schema;

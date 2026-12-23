@@ -43,6 +43,52 @@ fn scan_tiny_tree() -> (PathBuf, PathBuf) {
     (dir, db)
 }
 
+/// What `disky cleanup` must see before it calls a folder rebuilt (see
+/// `src/rebuild.rs`): a lockfile and the package manager's own file for a
+/// `node_modules`, `Cargo.toml` and cargo's marker for a `target`, pytest's
+/// files for a `.pytest_cache`. Tests that are about links, running programs
+/// or ignore files make their folders with this, so they stay candidates.
+fn add_evidence(folder: &std::path::Path) {
+    fs::create_dir_all(folder).unwrap();
+    let project = folder.parent().unwrap();
+    match folder.file_name().and_then(|n| n.to_str()) {
+        Some("node_modules") => {
+            fs::write(project.join("package.json"), "{}").unwrap();
+            fs::write(project.join("package-lock.json"), "{}").unwrap();
+            fs::write(folder.join(".package-lock.json"), "{}").unwrap();
+        }
+        Some("target") => {
+            fs::write(project.join("Cargo.toml"), "[package]\n").unwrap();
+            fs::write(folder.join(".rustc_info.json"), "{}").unwrap();
+        }
+        Some(".pytest_cache") => {
+            fs::write(
+                folder.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )
+            .unwrap();
+            fs::create_dir_all(folder.join("v/cache")).unwrap();
+        }
+        _ => {}
+    }
+}
+
+/// [`add_evidence`] for every folder on the way to `path` that cleanup looks at.
+fn add_evidence_on_the_way(path: &std::path::Path) {
+    for ancestor in path.ancestors() {
+        add_evidence_if_candidate(ancestor);
+    }
+}
+
+fn add_evidence_if_candidate(folder: &std::path::Path) {
+    if matches!(
+        folder.file_name().and_then(|n| n.to_str()),
+        Some("node_modules" | "target" | ".pytest_cache")
+    ) {
+        add_evidence(folder);
+    }
+}
+
 fn run_json(args: &[&str]) -> Value {
     let out = Command::new(disky_bin()).args(args).output().unwrap();
     assert!(out.status.success(), "{:?} failed: {:?}", args, out);
@@ -214,6 +260,7 @@ fn cleanup_reversible_moves_to_trash() {
     let dir = temp_dir();
     fs::create_dir_all(dir.join("proj/node_modules")).unwrap();
     fs::write(dir.join("proj/node_modules/big.js"), vec![0u8; 1024]).unwrap();
+    add_evidence(&dir.join("proj/node_modules"));
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -283,6 +330,9 @@ fn cleanup_summarises_by_category() {
     fs::write(dir.join("p1/node_modules/a.js"), vec![0u8; 4096]).unwrap();
     fs::write(dir.join("p2/node_modules/b.js"), vec![0u8; 1024]).unwrap();
     fs::write(dir.join("p1/target/blob"), vec![0u8; 8192]).unwrap();
+    for folder in ["p1/node_modules", "p2/node_modules", "p1/target"] {
+        add_evidence(&dir.join(folder));
+    }
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -324,6 +374,7 @@ fn cleanup_preview_works_on_a_read_only_snapshot() {
     let dir = temp_dir();
     fs::create_dir_all(dir.join("p1/node_modules")).unwrap();
     fs::write(dir.join("p1/node_modules/a.js"), vec![0u8; 4096]).unwrap();
+    add_evidence(&dir.join("p1/node_modules"));
     let db = dir.join("snap.db");
     let out = Command::new(disky_bin())
         .args(["scan"])
@@ -1357,6 +1408,7 @@ mod cleanup_links {
         fn filled(&self, rel: &str) -> PathBuf {
             let p = self.dir(rel);
             fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence_on_the_way(&p);
             p
         }
         fn db(&self) -> PathBuf {
@@ -1453,6 +1505,7 @@ mod cleanup_links {
                 vec![0u8; 4096],
             )
             .unwrap();
+            add_evidence(&real.join("archive/proj/node_modules"));
             sb.dir("home");
             symlink(real.join("archive"), sb.root.join("home/archive")).unwrap();
             // The user scans through the link, as in `disky scan ~/archive/proj`.
@@ -1535,6 +1588,7 @@ mod cleanup_links {
             let real = fs::canonicalize(vol2.path()).unwrap();
             fs::create_dir_all(real.join("proj/node_modules")).unwrap();
             fs::write(real.join("proj/node_modules/big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence(&real.join("proj/node_modules"));
             sb.scan(&real.join("proj"));
             // The Trash must be on that volume too, or the move cannot work.
             let home = real.join("trash-home");
@@ -1683,6 +1737,7 @@ mod cleanup_links {
         // `big` is the biggest match, then becomes a dangling link.
         fs::create_dir_all(sb.root.join("big/node_modules")).unwrap();
         fs::write(sb.root.join("big/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        add_evidence(&sb.root.join("big/node_modules"));
         sb.filled("small/node_modules");
         sb.scan(&sb.root);
         fs::remove_dir_all(sb.root.join("big/node_modules")).unwrap();
@@ -1930,6 +1985,7 @@ mod cleanup_links {
         let sb = Sandbox::new();
         fs::create_dir_all(sb.root.join("busy/node_modules")).unwrap();
         fs::write(sb.root.join("busy/node_modules/big.js"), vec![0u8; 65536]).unwrap();
+        add_evidence(&sb.root.join("busy/node_modules"));
         let free = sb.filled("free/node_modules");
         sb.scan(&sb.root);
         let _child = sleep_in(&sb.root.join("busy/node_modules"));
@@ -2021,6 +2077,7 @@ mod cleanup_exclude {
             let p = self.root.join(rel);
             fs::create_dir_all(&p).unwrap();
             fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            add_evidence_on_the_way(&p);
             p
         }
         fn write(&self, rel: &str, body: &str) {
@@ -2667,6 +2724,7 @@ mod cleanup_exclude {
             vec![0u8; 65536],
         )
         .unwrap();
+        add_evidence(&sb.root.join("home/work/Vault/node_modules"));
         sb.filled("home/work/small/node_modules");
         sb.scan("home");
         let v = sb.json(&[], &["--exclude", "Vault", "--limit", "1"]);
@@ -2785,6 +2843,7 @@ mod relative_paths {
                 let nm = root.join(d).join("proj/node_modules");
                 fs::create_dir_all(&nm).unwrap();
                 fs::write(nm.join("big.js"), vec![0u8; 4096]).unwrap();
+                add_evidence(&nm);
             }
             Two { _tmp: tmp, root }
         }

@@ -15,6 +15,7 @@
 
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache, Relation};
 use crate::in_use::Usage;
+use crate::rebuild::Label;
 use serde::Serialize;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -55,11 +56,18 @@ pub enum KeepReason {
     /// table could not be read in time, or the path could not be resolved).
     /// Kept: only a positive "nothing found" lets a delete go on.
     InUseUnknown,
+    /// Nothing on disk shows that a tool rebuilds the folder (label `unknown`):
+    /// no lockfile, no marker, or doubt. See [`crate::rebuild`].
+    UnknownOrigin,
+    /// The folder holds something no tool rebuilds (label `gone_for_ever`): a
+    /// `.pyc` whose source is gone, a Gradle user home, a `.env` or database
+    /// inside. See [`crate::rebuild`].
+    NotRebuildable,
 }
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 8] = [
+    pub const ALL: [KeepReason; 10] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
@@ -68,6 +76,8 @@ impl KeepReason {
         KeepReason::Excluded,
         KeepReason::InUse,
         KeepReason::InUseUnknown,
+        KeepReason::UnknownOrigin,
+        KeepReason::NotRebuildable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -80,6 +90,8 @@ impl KeepReason {
             KeepReason::Excluded => "excluded",
             KeepReason::InUse => "in_use",
             KeepReason::InUseUnknown => "in_use_unknown",
+            KeepReason::UnknownOrigin => "unknown_origin",
+            KeepReason::NotRebuildable => "not_rebuildable",
         }
     }
 }
@@ -107,6 +119,10 @@ pub struct Kept {
     /// For `excluded`: the `.diskyignore` file, or `--exclude`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// For `unknown_origin` (`unknown`) and `not_rebuildable` (`gone_for_ever`):
+    /// what cleanup knows about how the folder came to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
 }
 
 impl Kept {
@@ -115,7 +131,7 @@ impl Kept {
         Kept::new(path, KeepReason::Unresolvable, detail)
     }
 
-    fn new(path: &str, reason: KeepReason, detail: String) -> Self {
+    pub(crate) fn new(path: &str, reason: KeepReason, detail: String) -> Self {
         Kept {
             path: path.to_string(),
             reason,
@@ -125,6 +141,7 @@ impl Kept {
             volume: None,
             pattern: None,
             source: None,
+            label: None,
         }
     }
 }
@@ -823,7 +840,9 @@ mod tests {
                 "relative_path",
                 "excluded",
                 "in_use",
-                "in_use_unknown"
+                "in_use_unknown",
+                "unknown_origin",
+                "not_rebuildable"
             ]
         );
         for r in KeepReason::ALL {

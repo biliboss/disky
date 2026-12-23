@@ -4,6 +4,7 @@
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
+use crate::rebuild::{self, Rebuild, UserData, Verdict};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
@@ -75,6 +76,11 @@ pub struct CleanupHit {
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub real_path: Option<String>,
+    /// How the folder comes back (`label`, `rebuild_command`, `evidence`),
+    /// flat in the record. Set by [`list`]; [`scan`] only reads the snapshot
+    /// and leaves it empty. See [`crate::rebuild`].
+    #[serde(flatten)]
+    pub rebuild: Option<Rebuild>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +139,7 @@ mod tests {
             files,
             link: None,
             real_path: None,
+            rebuild: None,
         }
     }
 
@@ -234,6 +241,18 @@ mod tests {
             }
         }
 
+        /// A `node_modules` with the evidence that npm put it there:
+        /// `package.json` and `package-lock.json` beside it, npm's own
+        /// `.package-lock.json` inside. Without them cleanup keeps the folder
+        /// (see `rebuild`); these tests are about the other checks.
+        fn make_nm(nm: &Path) {
+            fs::create_dir_all(nm).unwrap();
+            let project = nm.parent().unwrap();
+            fs::write(project.join("package.json"), b"{}").unwrap();
+            fs::write(project.join("package-lock.json"), b"{}").unwrap();
+            fs::write(nm.join(".package-lock.json"), b"{}").unwrap();
+        }
+
         fn temp_root() -> (tempfile::TempDir, std::path::PathBuf) {
             let tmp = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(tmp.path()).unwrap();
@@ -243,7 +262,7 @@ mod tests {
         #[test]
         fn unchanged_path_is_deleted() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             fs::write(root.join("proj/node_modules/a.js"), b"x").unwrap();
             let hits = [plain_hit(&root.join("proj/node_modules"))];
             let applied = apply(&hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
@@ -255,8 +274,8 @@ mod tests {
         #[test]
         fn same_volume_link_retargeted_after_listing_is_skipped_and_reported() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
-            fs::create_dir_all(root.join("two/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
+            make_nm(&root.join("two/node_modules"));
             fs::write(root.join("one/node_modules/a.js"), b"x").unwrap();
             fs::write(root.join("two/node_modules/b.js"), b"y").unwrap();
             symlink(root.join("one"), root.join("alias")).unwrap();
@@ -287,7 +306,7 @@ mod tests {
         #[test]
         fn trash_mode_also_skips_a_swapped_path_without_touching_the_trash() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: changed.
             let hit = plain_hit(&root.join("alias/node_modules"));
@@ -358,7 +377,7 @@ mod tests {
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 let (_tmp, root) = temp_root();
                 let nm = root.join("proj/node_modules");
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 // Listed while nothing ran there...
                 let hit = plain_hit(&nm);
@@ -395,7 +414,7 @@ mod tests {
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 let (_tmp, root) = temp_root();
                 let nm = root.join("proj/node_modules");
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 let hit = plain_hit(&nm);
                 let applied = apply_with(&[hit], mode, &Exclusions::default(), &|_| {
@@ -415,7 +434,7 @@ mod tests {
             let mut hits = Vec::new();
             for n in 0..3 {
                 let nm = root.join(format!("p{n}/node_modules"));
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 hits.push(plain_hit(&nm));
             }
             let asked = std::cell::RefCell::new(Vec::new());
@@ -431,7 +450,7 @@ mod tests {
         #[test]
         fn link_checks_run_before_the_in_use_check() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: kept for that reason
             // without ever asking who uses it.
@@ -449,7 +468,7 @@ mod tests {
         #[test]
         fn a_candidate_behind_a_same_volume_link_is_checked_at_its_real_path() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("one/node_modules")).unwrap();
+            make_nm(&root.join("one/node_modules"));
             symlink(root.join("one"), root.join("alias")).unwrap();
             let via =
                 match crate::keep::check(&root.join("alias/node_modules").display().to_string()) {
@@ -476,8 +495,8 @@ mod tests {
             let (_tmp, root) = temp_root();
             let a = root.join("a/node_modules");
             let b = root.join("b/node_modules");
-            fs::create_dir_all(&a).unwrap();
-            fs::create_dir_all(&b).unwrap();
+            make_nm(&a);
+            make_nm(&b);
             let conn = snapshot_of(&[(&a, 10), (&b, 20)]);
             let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
                 Err(SnapshotError {
@@ -499,7 +518,7 @@ mod tests {
             let mut folders = Vec::new();
             for n in 0..5 {
                 let nm = root.join(format!("p{n}/node_modules"));
-                fs::create_dir_all(&nm).unwrap();
+                make_nm(&nm);
                 folders.push(nm);
             }
             let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
@@ -539,8 +558,8 @@ mod tests {
             let (_tmp, root) = temp_root();
             let big = root.join("big/node_modules");
             let small = root.join("small/node_modules");
-            fs::create_dir_all(&big).unwrap();
-            fs::create_dir_all(&small).unwrap();
+            make_nm(&big);
+            make_nm(&small);
             let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
             let _child = Child::sleeping_in(&big);
             let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
@@ -562,7 +581,7 @@ mod tests {
         #[test]
         fn ignore_file_added_after_listing_is_honoured_before_the_delete() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let before = rules(&root, &[]);
             assert!(before.is_empty());
             let hits = [plain_hit(&root.join("proj/node_modules"))];
@@ -609,7 +628,7 @@ mod tests {
             let b = root.join("proj/inner/node_modules");
             let c = root.join("other/node_modules");
             for d in [&a, &b, &c] {
-                fs::create_dir_all(d).unwrap();
+                make_nm(d);
             }
             // One candidate holds a folder that only `proj/.diskyignore` names.
             fs::create_dir_all(a.join("pkg/Precious")).unwrap();
@@ -637,8 +656,8 @@ mod tests {
         #[test]
         fn file_between_the_root_and_the_candidate_added_after_listing_is_honoured() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
-            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
+            make_nm(&root.join("other/node_modules"));
             let r = rules(&root, &[]);
             let hits = [
                 plain_hit(&root.join("proj/node_modules")),
@@ -655,8 +674,8 @@ mod tests {
         #[test]
         fn file_between_that_is_broken_at_delete_time_keeps_only_the_candidates_under_it() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
-            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
+            make_nm(&root.join("other/node_modules"));
             let r = rules(&root, &[]);
             let hits = [
                 plain_hit(&root.join("proj/node_modules")),
@@ -673,7 +692,7 @@ mod tests {
         #[test]
         fn excluded_folder_created_inside_a_candidate_after_listing_keeps_it() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let r = rules(&root, &["Precious"]);
             let hits = [plain_hit(&root.join("proj/node_modules"))];
             fs::create_dir_all(root.join("proj/node_modules/x/Precious")).unwrap();
@@ -686,8 +705,8 @@ mod tests {
         #[test]
         fn ignore_file_that_becomes_unreadable_stops_every_later_delete() {
             let (_tmp, root) = temp_root();
-            fs::create_dir_all(root.join("a/node_modules")).unwrap();
-            fs::create_dir_all(root.join("b/node_modules")).unwrap();
+            make_nm(&root.join("a/node_modules"));
+            make_nm(&root.join("b/node_modules"));
             let r = rules(&root, &[]);
             fs::write(root.join(".diskyignore"), "*\n").unwrap();
             let hits = [
@@ -720,7 +739,7 @@ mod tests {
                 return;
             }
             fs::write(vol2.path().join("precious.txt"), b"keep me").unwrap();
-            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            make_nm(&root.join("proj/node_modules"));
             let hit = plain_hit(&root.join("proj/node_modules"));
 
             fs::remove_dir_all(root.join("proj/node_modules")).unwrap();
@@ -836,6 +855,9 @@ pub fn list_with(
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
     let mut folder_files = FolderCache::default();
+    // The snapshot's hand-made files, read once, and only if a candidate gets
+    // this far.
+    let mut hand_made: Option<rebuild::UserDataIndex> = None;
     for mut hit in find_all(conn, targets)? {
         if listing.hits.len() >= limit {
             break;
@@ -863,6 +885,23 @@ pub fn list_with(
         ) {
             listing.kept.push(kept);
             continue;
+        }
+        // Is there evidence a tool rebuilds it? A few `stat` calls: before the
+        // process table, which is the expensive one.
+        if hand_made.is_none() {
+            hand_made = Some(rebuild::UserDataIndex::load(conn)?);
+        }
+        let index = hand_made.as_ref().expect("loaded just above");
+        match rebuild::judge(
+            &hit.path,
+            Path::new(checked_path(&hit)),
+            UserData::Snapshot(index),
+        ) {
+            Verdict::Rebuilt(rebuilt) => hit.rebuild = Some(rebuilt),
+            Verdict::Keep(kept) => {
+                listing.kept.push(kept);
+                continue;
+            }
         }
         let taken = snapshot.get_or_insert_with(|| {
             let taken = take_snapshot();
@@ -1062,6 +1101,7 @@ fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
             files: files as u64,
             link: None,
             real_path: None,
+            rebuild: None,
         });
     }
     drop(grouped);
@@ -1133,6 +1173,14 @@ pub fn apply_with(
         };
         if let Some(kept) =
             keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh_rules, Below::OnDisk)
+        {
+            applied.kept.push(kept);
+            continue;
+        }
+        // Evidence can vanish and a hand-made file can appear after listing:
+        // judge again, on disk, at the real path.
+        if let Verdict::Keep(kept) =
+            rebuild::judge(&h.path, Path::new(checked_path(h)), UserData::Disk)
         {
             applied.kept.push(kept);
             continue;
