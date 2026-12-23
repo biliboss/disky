@@ -684,6 +684,222 @@ fn a_link_to_another_volume_is_kept_in_the_plan() {
     );
 }
 
+// --- `path_lossy` is about the names, not about the reason ---------------------
+
+/// The flag is on a kept entry whatever its reason: a real folder whose name
+/// has the character U+FFFD, kept because a `.diskyignore` excludes it.
+#[test]
+fn a_real_name_with_the_replacement_character_kept_as_excluded_is_flagged_and_valid() {
+    let sb = Sandbox::new();
+    let odd = sb.rebuilt("home/work/ign\u{FFFD}/node_modules");
+    sb.rebuilt("home/work/ok/node_modules");
+    sb.file("home/work/.diskyignore", "ign\u{FFFD}\n".as_bytes());
+    sb.scan("home/work");
+    let validator = Validator::new();
+
+    // A snapshot run.
+    let plan_file = sb.plan_file();
+    sb.cleanup_json(&["--plan", plan_file.to_str().unwrap()]);
+    let (plan, value) = assert_plan_is_sound(&validator, &plan_file);
+    let entry = plan
+        .kept
+        .iter()
+        .find(|k| k.kept.path == odd.display().to_string())
+        .unwrap_or_else(|| panic!("{value:#}"));
+    assert_eq!(entry.kept.reason.as_str(), "excluded");
+    assert!(entry.path_lossy, "{value:#}");
+    assert_eq!(plan.steps.len(), 1, "only `ok` is a step: {value:#}");
+
+    // The same folder named with --path.
+    let by_path = sb.root.join("by-path.json");
+    let out = sb.cleanup_paths(
+        &[
+            "--path",
+            odd.to_str().unwrap(),
+            "--plan",
+            by_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let (plan, value) = assert_plan_is_sound(&validator, &by_path);
+    assert!(plan.steps.is_empty());
+    assert_eq!(plan.kept.len(), 1, "{value:#}");
+    assert_eq!(plan.kept[0].kept.reason.as_str(), "excluded");
+    assert!(plan.kept[0].path_lossy);
+    assert!(odd.exists());
+}
+
+/// A link into another volume whose real folder has U+FFFD in its name: the
+/// flag is set by `real_path`, and the reason is `link_to_other_volume`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_to_another_volume_with_the_replacement_character_in_real_path_is_flagged_and_valid() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let sb = Sandbox::new();
+    let shm = Path::new("/dev/shm");
+    let second = shm
+        .is_dir()
+        .then(|| tempfile::tempdir_in(shm).ok())
+        .flatten();
+    let Some(second) = second
+        .filter(|d| fs::metadata(d.path()).unwrap().dev() != fs::metadata(&sb.root).unwrap().dev())
+    else {
+        if common::in_ci() {
+            panic!("CI: /dev/shm is not a second volume; this test cannot run");
+        }
+        common::skip("/dev/shm is not on another device: no second volume");
+        return;
+    };
+    let real = fs::canonicalize(second.path())
+        .unwrap()
+        .join("proj\u{FFFD}");
+    fs::create_dir_all(real.join("node_modules")).unwrap();
+    fs::write(real.join("package.json"), "{}").unwrap();
+    fs::write(real.join("package-lock.json"), "{}").unwrap();
+    symlink(&real, sb.work().join("archive")).unwrap();
+    let through = sb.work().join("archive/node_modules");
+
+    let plan_file = sb.plan_file();
+    let out = sb.cleanup_paths(
+        &[
+            "--path",
+            through.to_str().unwrap(),
+            "--plan",
+            plan_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let (plan, value) = assert_plan_is_sound(&Validator::new(), &plan_file);
+    assert!(plan.steps.is_empty());
+    assert_eq!(kept_reason(&value, &through), Some("link_to_other_volume"));
+    let entry = &plan.kept[0];
+    assert!(!entry.kept.path.contains('\u{FFFD}'));
+    assert!(entry.kept.real_path.as_ref().unwrap().contains('\u{FFFD}'));
+    assert!(entry.path_lossy, "{value:#}");
+    assert!(real.exists());
+}
+
+/// What `Plan::build` makes and what the schema accepts must be the same set,
+/// for every reason and for U+FFFD in each of the four names.
+#[test]
+fn build_and_the_schema_agree_on_every_reason_with_and_without_the_replacement_character() {
+    use disky::cleanup::NotInspectedCount;
+    use disky::keep::{KeepReason, Kept};
+    use disky::plan::PlanParts;
+
+    let validator = Validator::new();
+    let none = [
+        None,
+        Some("path"),
+        Some("link"),
+        Some("real_path"),
+        Some("volume"),
+    ];
+    let mut checked = 0;
+    for reason in KeepReason::ALL {
+        for lossy_field in none {
+            for label in [None, Some("unknown"), Some("gone_for_ever")] {
+                let name = |field: &str, plain: &str| {
+                    if lossy_field == Some(field) {
+                        format!("{plain}\u{FFFD}x")
+                    } else {
+                        plain.to_string()
+                    }
+                };
+                let mut entry = json!({
+                    "path": name("path", "/h/k/node_modules"),
+                    "reason": reason.as_str(),
+                    "detail": "because",
+                    "link": name("link", "/h/k"),
+                    "real_path": name("real_path", "/v/k/node_modules"),
+                    "volume": name("volume", "/v"),
+                });
+                if reason == KeepReason::RelativePath {
+                    entry["path"] = json!(name("path", "k/node_modules"));
+                }
+                if reason == KeepReason::Excluded {
+                    entry["pattern"] = json!("k");
+                    entry["source"] = json!("--exclude");
+                }
+                if let Some(label) = label {
+                    entry["label"] = json!(label);
+                }
+                let kept: Kept = serde_json::from_value(entry).unwrap();
+                let case = format!("{reason:?} lossy={lossy_field:?} label={label:?}");
+
+                let plan = Plan::build(PlanParts {
+                    created_at: chrono::Utc::now(),
+                    source: PlanSource::Paths {
+                        paths: vec![],
+                        tool_cache: None,
+                    },
+                    exclusions: vec![],
+                    hits: &[],
+                    kept: &[kept],
+                    not_inspected: NotInspectedCount::default(),
+                })
+                .unwrap_or_else(|e| panic!("{case}: build refused it: {e}"));
+                let text = plan.to_json_pretty();
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if let Err(why) = validator.check(&value) {
+                    panic!("{case}: build wrote a plan the schema refuses: {why}\n{text}");
+                }
+                assert_eq!(Plan::parse(text.as_bytes()).unwrap(), plan, "{case}");
+                assert_eq!(
+                    value["kept"][0].get("path_lossy"),
+                    lossy_field.map(|_| &json!(true)),
+                    "{case}"
+                );
+
+                // A wrong flag is refused by both.
+                let mut wrong = value.clone();
+                if lossy_field.is_some() {
+                    wrong["kept"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("path_lossy");
+                } else {
+                    wrong["kept"][0]["path_lossy"] = json!(true);
+                }
+                assert!(
+                    validator.check(&wrong).is_err(),
+                    "{case}: schema took a wrong flag"
+                );
+                assert!(
+                    Plan::parse(wrong.to_string().as_bytes()).is_err(),
+                    "{case}: reader took a wrong flag"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, KeepReason::ALL.len() * 5 * 3);
+}
+
+#[test]
+fn a_kept_path_is_never_labelled_rebuilt_and_a_version_has_no_leading_zero() {
+    let validator = Validator::new();
+    let base = base_plan_value();
+    for (name, change) in [
+        (
+            "kept labelled rebuilt",
+            (|v: &mut Value| v["kept"][0]["label"] = json!("rebuilt")) as fn(&mut Value),
+        ),
+        ("major 01", |v| v["format_version"] = json!("01.0")),
+    ] {
+        let mut doc = base.clone();
+        change(&mut doc);
+        assert!(validator.check(&doc).is_err(), "{name}: schema");
+        assert!(
+            Plan::parse(doc.to_string().as_bytes()).is_err(),
+            "{name}: reader"
+        );
+    }
+}
+
 // --- the flag itself: what it refuses, what it never does ---------------------
 
 #[test]
@@ -697,6 +913,11 @@ fn a_plan_never_replaces_a_file() {
     assert!(out.stdout.is_empty(), "no report after a failed plan");
     assert_eq!(fs::read(&target).unwrap(), b"do not overwrite me");
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        error["retryable"],
+        json!(false),
+        "the same command never works against a file that is there: {error}"
+    );
     assert!(
         error["detail"].as_str().unwrap().contains("never replaces"),
         "{error}"
@@ -1033,7 +1254,7 @@ fn the_schema_and_the_reader_refuse_the_same_wrong_plans() {
         (
             "a lossy name with no flag",
             |v| v["kept"][0]["path"] = json!("/h/bad\u{FFFD}"),
-            false,
+            true,
             true,
         ),
         (
