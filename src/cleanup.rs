@@ -2,8 +2,9 @@
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
 use crate::git_check::{self, GitCheck, Lookahead};
+use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
-use crate::keep::{self, Checked, Kept};
+use crate::keep::{self, Below, Checked, Kept};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::Serialize;
@@ -246,7 +247,7 @@ mod tests {
             fs::create_dir_all(root.join("proj/node_modules")).unwrap();
             fs::write(root.join("proj/node_modules/a.js"), b"x").unwrap();
             let hits = [plain_hit(&root.join("proj/node_modules"))];
-            let applied = apply(&hits, ApplyMode::Delete).unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &Exclusions::default()).unwrap();
             assert_eq!(applied.handled.len(), 1);
             assert!(applied.kept.is_empty());
             assert!(!root.join("proj/node_modules").exists());
@@ -276,7 +277,7 @@ mod tests {
             fs::remove_file(root.join("alias")).unwrap();
             symlink(root.join("two"), root.join("alias")).unwrap();
 
-            let applied = apply(&[hit], ApplyMode::Delete).unwrap();
+            let applied = apply(&[hit], ApplyMode::Delete, &Exclusions::default()).unwrap();
             assert!(applied.handled.is_empty());
             assert_eq!(applied.kept.len(), 1);
             assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
@@ -291,7 +292,7 @@ mod tests {
             symlink(root.join("one"), root.join("alias")).unwrap();
             // Listed as a plain path, now behind a link: changed.
             let hit = plain_hit(&root.join("alias/node_modules"));
-            let applied = apply(&[hit], ApplyMode::Trash).unwrap();
+            let applied = apply(&[hit], ApplyMode::Trash, &Exclusions::default()).unwrap();
             assert!(applied.handled.is_empty());
             assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
             assert!(root.join("one/node_modules").exists());
@@ -365,7 +366,8 @@ mod tests {
                 // ...then a program starts with its working directory inside.
                 let mut child = Child::sleeping_in(&nm);
 
-                let applied = apply(std::slice::from_ref(&hit), mode).unwrap();
+                let applied =
+                    apply(std::slice::from_ref(&hit), mode, &Exclusions::default()).unwrap();
                 assert!(applied.handled.is_empty(), "{mode:?}");
                 assert_eq!(applied.kept.len(), 1, "{mode:?}");
                 assert_eq!(applied.kept[0].reason, KeepReason::InUse, "{mode:?}");
@@ -382,7 +384,7 @@ mod tests {
                 // put a folder in the real Trash.
                 if mode == ApplyMode::Delete {
                     child.end();
-                    let applied = apply(&[hit], mode).unwrap();
+                    let applied = apply(&[hit], mode, &Exclusions::default()).unwrap();
                     assert_eq!(applied.handled.len(), 1);
                     assert!(!nm.exists());
                 }
@@ -397,7 +399,7 @@ mod tests {
                 fs::create_dir_all(&nm).unwrap();
                 fs::write(nm.join("a.js"), b"x").unwrap();
                 let hit = plain_hit(&nm);
-                let applied = apply_with(&[hit], mode, &|_| {
+                let applied = apply_with(&[hit], mode, &Exclusions::default(), &|_| {
                     Usage::Unknown("injected failure".to_string())
                 })
                 .unwrap();
@@ -418,7 +420,7 @@ mod tests {
                 hits.push(plain_hit(&nm));
             }
             let asked = std::cell::RefCell::new(Vec::new());
-            let applied = apply_with(&hits, ApplyMode::Delete, &|p| {
+            let applied = apply_with(&hits, ApplyMode::Delete, &Exclusions::default(), &|p| {
                 asked.borrow_mut().push(p.to_path_buf());
                 Usage::Free
             })
@@ -435,7 +437,13 @@ mod tests {
             // Listed as a plain path, now behind a link: kept for that reason
             // without ever asking who uses it.
             let hit = plain_hit(&root.join("alias/node_modules"));
-            let applied = apply_with(&[hit], ApplyMode::Delete, &never_free).unwrap();
+            let applied = apply_with(
+                &[hit],
+                ApplyMode::Delete,
+                &Exclusions::default(),
+                &never_free,
+            )
+            .unwrap();
             assert_eq!(applied.kept[0].reason, KeepReason::ChangedSinceListing);
         }
 
@@ -455,7 +463,7 @@ mod tests {
                 ..plain_hit(&root.join("alias/node_modules"))
             };
             let asked = std::cell::RefCell::new(Vec::new());
-            let applied = apply_with(&[hit], ApplyMode::Delete, &|p| {
+            let applied = apply_with(&[hit], ApplyMode::Delete, &Exclusions::default(), &|p| {
                 asked.borrow_mut().push(p.display().to_string());
                 Usage::Free
             })
@@ -472,7 +480,7 @@ mod tests {
             fs::create_dir_all(&a).unwrap();
             fs::create_dir_all(&b).unwrap();
             let conn = snapshot_of(&[(&a, 10), (&b, 20)]);
-            let listing = list_with(&conn, &targets(), 10, &|| {
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
                 Err(SnapshotError {
                     reason: "injected failure".to_string(),
                 })
@@ -497,7 +505,7 @@ mod tests {
             }
             let conn = snapshot_of(&folders.iter().map(|f| (f.as_path(), 1)).collect::<Vec<_>>());
             let reads = std::cell::Cell::new(0);
-            let listing = list_with(&conn, &targets(), 10, &|| {
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
                 reads.set(reads.get() + 1);
                 ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
             })
@@ -511,7 +519,7 @@ mod tests {
             let (_tmp, root) = temp_root();
             // No match at all.
             let empty = snapshot_of(&[]);
-            let listing = list_with(&empty, &targets(), 10, &|| {
+            let listing = list_with(&empty, &targets(), 10, &Exclusions::default(), &|| {
                 panic!("no candidate, no process table")
             })
             .unwrap();
@@ -519,7 +527,7 @@ mod tests {
             // A match that the link checks reject (the folder is gone).
             let gone = root.join("gone/node_modules");
             let conn = snapshot_of(&[(&gone, 5)]);
-            let listing = list_with(&conn, &targets(), 10, &|| {
+            let listing = list_with(&conn, &targets(), 10, &Exclusions::default(), &|| {
                 panic!("the only path was already kept")
             })
             .unwrap();
@@ -536,7 +544,7 @@ mod tests {
             fs::create_dir_all(&small).unwrap();
             let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
             let _child = Child::sleeping_in(&big);
-            let listing = list_with(&conn, &targets(), 1, &|| {
+            let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
                 ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
             })
             .unwrap();
@@ -545,6 +553,152 @@ mod tests {
             assert_eq!(listing.kept.len(), 1);
             assert_eq!(listing.kept[0].reason, KeepReason::InUse);
             assert_eq!(listing.kept[0].path, big.display().to_string());
+        }
+
+        fn rules(root: &Path, flags: &[&str]) -> Exclusions {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            Exclusions::load_from(Some(root), Some(root), &flags).unwrap()
+        }
+
+        #[test]
+        fn ignore_file_added_after_listing_is_honoured_before_the_delete() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            let before = rules(&root, &[]);
+            assert!(before.is_empty());
+            let hits = [plain_hit(&root.join("proj/node_modules"))];
+
+            fs::write(root.join(".diskyignore"), "proj\n").unwrap();
+            for mode in [ApplyMode::Delete, ApplyMode::Trash] {
+                let applied = apply(&hits, mode, &before).unwrap();
+                assert!(applied.handled.is_empty(), "{mode:?}");
+                assert_eq!(applied.kept[0].reason, KeepReason::Excluded, "{mode:?}");
+                assert!(root.join("proj/node_modules").exists(), "{mode:?}");
+            }
+        }
+
+        #[test]
+        fn listing_and_the_check_on_disk_agree_on_case() {
+            let (_tmp, root) = temp_root();
+            let a = root.join("proj/node_modules");
+            fs::create_dir_all(a.join("pkg/PRECIOUS")).unwrap();
+            let conn = snapshot_of(&[(&a, 10)]);
+            conn.execute(
+                "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'PRECIOUS', 0, true, 3)",
+                duckdb::params![a.join("pkg/PRECIOUS").display().to_string()],
+            )
+            .unwrap();
+            let r = rules(&root, &["Precious"]);
+            // The snapshot query keeps it ...
+            let listing = list_with(&conn, &targets(), 10, &r, &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            assert!(listing.hits.is_empty(), "{:?}", listing.hits);
+            assert_eq!(listing.kept[0].reason, KeepReason::Excluded);
+            // ... and so does the walk on disk, right before a delete.
+            let applied = apply(&[plain_hit(&a)], ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(a.join("pkg/PRECIOUS").exists());
+        }
+
+        #[test]
+        fn listing_reads_a_file_between_the_root_and_the_candidate_once_and_looks_inside() {
+            let (_tmp, root) = temp_root();
+            let a = root.join("proj/node_modules");
+            let b = root.join("proj/inner/node_modules");
+            let c = root.join("other/node_modules");
+            for d in [&a, &b, &c] {
+                fs::create_dir_all(d).unwrap();
+            }
+            // One candidate holds a folder that only `proj/.diskyignore` names.
+            fs::create_dir_all(a.join("pkg/Precious")).unwrap();
+            fs::write(root.join("proj/.diskyignore"), "Precious\n").unwrap();
+            let conn = snapshot_of(&[(&a, 10), (&b, 20), (&c, 30)]);
+            conn.execute(
+                "INSERT INTO files (path, name, size, is_dir, depth) VALUES (?, 'Precious', 0, true, 3)",
+                duckdb::params![a.join("pkg/Precious").display().to_string()],
+            )
+            .unwrap();
+            let listing = list_with(&conn, &targets(), 10, &rules(&root, &[]), &|| {
+                ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
+            })
+            .unwrap();
+            let mut listed: Vec<_> = listing.hits.iter().map(|h| h.path.clone()).collect();
+            listed.sort();
+            let mut expected = vec![c.display().to_string(), b.display().to_string()];
+            expected.sort();
+            assert_eq!(listed, expected, "kept: {:?}", listing.kept);
+            assert_eq!(listing.kept.len(), 1);
+            assert_eq!(listing.kept[0].reason, KeepReason::Excluded);
+            assert_eq!(listing.kept[0].path, a.display().to_string());
+        }
+
+        #[test]
+        fn file_between_the_root_and_the_candidate_added_after_listing_is_honoured() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            let hits = [
+                plain_hit(&root.join("proj/node_modules")),
+                plain_hit(&root.join("other/node_modules")),
+            ];
+            fs::write(root.join("proj/.diskyignore"), "node_modules\n").unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert_eq!(applied.kept.len(), 1, "{:?}", applied.kept);
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(root.join("proj/node_modules").exists());
+            assert!(!root.join("other/node_modules").exists());
+        }
+
+        #[test]
+        fn file_between_that_is_broken_at_delete_time_keeps_only_the_candidates_under_it() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            fs::create_dir_all(root.join("other/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            let hits = [
+                plain_hit(&root.join("proj/node_modules")),
+                plain_hit(&root.join("other/node_modules")),
+            ];
+            fs::write(root.join("proj/.diskyignore"), "*.log\n").unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert_eq!(applied.kept.len(), 1, "{:?}", applied.kept);
+            assert_eq!(applied.kept[0].reason, KeepReason::Unresolvable);
+            assert!(root.join("proj/node_modules").exists());
+            assert!(!root.join("other/node_modules").exists(), "the run goes on");
+        }
+
+        #[test]
+        fn excluded_folder_created_inside_a_candidate_after_listing_keeps_it() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("proj/node_modules")).unwrap();
+            let r = rules(&root, &["Precious"]);
+            let hits = [plain_hit(&root.join("proj/node_modules"))];
+            fs::create_dir_all(root.join("proj/node_modules/x/Precious")).unwrap();
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept[0].reason, KeepReason::Excluded);
+            assert!(root.join("proj/node_modules/x/Precious").exists());
+        }
+
+        #[test]
+        fn ignore_file_that_becomes_unreadable_stops_every_later_delete() {
+            let (_tmp, root) = temp_root();
+            fs::create_dir_all(root.join("a/node_modules")).unwrap();
+            fs::create_dir_all(root.join("b/node_modules")).unwrap();
+            let r = rules(&root, &[]);
+            fs::write(root.join(".diskyignore"), "*\n").unwrap();
+            let hits = [
+                plain_hit(&root.join("a/node_modules")),
+                plain_hit(&root.join("b/node_modules")),
+            ];
+            let applied = apply(&hits, ApplyMode::Delete, &r).unwrap();
+            assert!(applied.handled.is_empty());
+            assert_eq!(applied.kept.len(), 2);
+            assert!(root.join("a/node_modules").exists() && root.join("b/node_modules").exists());
         }
 
         /// Runs real git in `cwd` with a HOME and config of its own.
@@ -588,7 +742,8 @@ mod tests {
                 // ...then the user adds a file to git.
                 git(&home, &repo, &["add", "build/a.js"]);
 
-                let applied = apply_with(&[hit], mode, &|_| Usage::Free).unwrap();
+                let applied =
+                    apply_with(&[hit], mode, &Exclusions::default(), &|_| Usage::Free).unwrap();
                 assert!(applied.handled.is_empty(), "{mode:?}");
                 assert_eq!(applied.kept.len(), 1, "{mode:?}");
                 assert_eq!(applied.kept[0].reason, KeepReason::GitTracked, "{mode:?}");
@@ -612,8 +767,14 @@ mod tests {
             let broken = GitCheck::with_program("/nonexistent/git");
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
                 // The cheaper check answers first: the process table is not read.
-                let applied =
-                    apply_with_git(&[plain_hit(&nm)], mode, &never_free, &broken).unwrap();
+                let applied = apply_with_git(
+                    &[plain_hit(&nm)],
+                    mode,
+                    &Exclusions::default(),
+                    &never_free,
+                    &broken,
+                )
+                .unwrap();
                 assert_eq!(applied.kept[0].reason, KeepReason::GitUnknown, "{mode:?}");
                 assert!(applied.kept[0].detail.contains("not installed"));
                 assert!(nm.join("a.js").exists(), "{mode:?}");
@@ -641,7 +802,8 @@ mod tests {
                 real_path: Some(via.real_path),
                 ..plain_hit(&root.join("plain/proj/build"))
             };
-            let applied = apply_with(&[hit], ApplyMode::Delete, &free).unwrap();
+            let applied =
+                apply_with(&[hit], ApplyMode::Delete, &Exclusions::default(), &free).unwrap();
             assert_eq!(applied.kept[0].reason, KeepReason::GitTracked);
             assert!(repo.join("proj/build/a.js").exists());
         }
@@ -659,7 +821,7 @@ mod tests {
             fs::write(small.join("u.js"), b"x").unwrap();
             git(&root.join("home"), &repo, &["add", "big"]);
             let conn = snapshot_of(&[(&big, 1000), (&small, 1)]);
-            let listing = list_with(&conn, &targets(), 1, &|| {
+            let listing = list_with(&conn, &targets(), 1, &Exclusions::default(), &|| {
                 ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
             })
             .unwrap();
@@ -685,6 +847,7 @@ mod tests {
                 &conn,
                 &targets(),
                 10,
+                &Exclusions::default(),
                 &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
                 &broken,
             )
@@ -727,6 +890,7 @@ mod tests {
                 &conn,
                 &targets(),
                 10,
+                &Exclusions::default(),
                 &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
                 &GitCheck::with_program(&wrapper),
             )
@@ -762,7 +926,8 @@ mod tests {
             symlink(vol2.path(), root.join("proj/node_modules")).unwrap();
 
             for mode in [ApplyMode::Delete, ApplyMode::Trash] {
-                let applied = apply(std::slice::from_ref(&hit), mode).unwrap();
+                let applied =
+                    apply(std::slice::from_ref(&hit), mode, &Exclusions::default()).unwrap();
                 assert!(applied.handled.is_empty(), "{mode:?}");
                 assert_eq!(
                     applied.kept[0].reason,
@@ -835,7 +1000,7 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
 }
 
 /// Snapshot matches, biggest first, each run through [`keep::check`] (links),
-/// then the git check ([`crate::git_check`]: tracked files, a repository
+/// the exclusions (`.diskyignore`, `--exclude`), then the git check ([`crate::git_check`]: tracked files, a repository
 /// inside), then the in-use check. The git check goes before the process
 /// table because it is far cheaper (a few ms against a full process read)
 /// and its answer does not change from one minute to the next; every check
@@ -847,8 +1012,13 @@ pub fn scan(conn: &Connection, targets: &[String], limit: usize) -> Result<Vec<C
 ///
 /// The process table is read once for all candidates, and only when a
 /// candidate got past the link checks.
-pub fn list(conn: &Connection, targets: &[String], limit: usize) -> Result<Listing> {
-    list_with(conn, targets, limit, &|| {
+pub fn list(
+    conn: &Connection,
+    targets: &[String],
+    limit: usize,
+    rules: &Exclusions,
+) -> Result<Listing> {
+    list_with(conn, targets, limit, rules, &|| {
         ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT)
     })
 }
@@ -859,9 +1029,10 @@ pub fn list_with(
     conn: &Connection,
     targets: &[String],
     limit: usize,
+    rules: &Exclusions,
     take_snapshot: &SnapshotSource<'_>,
 ) -> Result<Listing> {
-    list_with_git(conn, targets, limit, take_snapshot, &GitCheck::new())
+    list_with_git(conn, targets, limit, rules, take_snapshot, &GitCheck::new())
 }
 
 /// [`list_with`] with the git program supplied, so tests can break it.
@@ -869,6 +1040,7 @@ pub fn list_with_git(
     conn: &Connection,
     targets: &[String],
     limit: usize,
+    rules: &Exclusions,
     take_snapshot: &SnapshotSource<'_>,
     git: &GitCheck,
 ) -> Result<Listing> {
@@ -878,6 +1050,8 @@ pub fn list_with_git(
         not_inspected: NotInspectedCount::default(),
     };
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
+    let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
+    let mut folder_files = FolderCache::default();
     let all = find_all(conn, targets)?;
     let mut git_answers = Lookahead::new(
         git,
@@ -899,6 +1073,18 @@ pub fn list_with_git(
                 listing.kept.push(kept);
                 continue;
             }
+        }
+        let under =
+            |extra: &Exclusions, candidate: &Path| excluded_dir_under(conn, extra, candidate);
+        if let Some(kept) = keep::check_excluded_cached(
+            &hit.path,
+            hit.real_path.as_deref(),
+            rules,
+            &mut folder_files,
+            Below::Listed(&excluded_dirs, &under),
+        ) {
+            listing.kept.push(kept);
+            continue;
         }
         let finding = git_answers.finding(index, limit - listing.hits.len());
         if let Some(kept) = keep::from_git(&hit.path, finding) {
@@ -928,6 +1114,52 @@ pub fn list_with_git(
 /// goes through a same-volume link.
 fn checked_path(hit: &CleanupHit) -> &str {
     hit.real_path.as_deref().unwrap_or(&hit.path)
+}
+
+/// Folders in the snapshot whose basename matches a name rule of the run, so
+/// a candidate that holds one can be kept without walking the disk at listing
+/// time. Every folder is read and the rule itself decides (case-insensitive,
+/// scoped), so the listing and the check on disk cannot disagree.
+fn excluded_dirs_in_snapshot(conn: &Connection, rules: &Exclusions) -> Result<Vec<ExcludeHit>> {
+    if !rules.has_name_rules() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT path FROM files WHERE is_dir")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for path in rows {
+        if let Some(hit) = rules.name_rule_matches_dir(Path::new(&path?)) {
+            out.push(hit);
+        }
+    }
+    Ok(out)
+}
+
+/// The same for the rules of ONE candidate that the run does not have: the
+/// `.diskyignore` of folders between the scan root and the candidate. Looks
+/// only at the folders under the candidate.
+fn excluded_dir_under(
+    conn: &Connection,
+    extra: &Exclusions,
+    candidate: &Path,
+) -> Result<Option<ExcludeHit>, String> {
+    if !extra.has_name_rules() {
+        return Ok(None);
+    }
+    let prefix = format!("{}/", candidate.display());
+    let mut stmt = conn
+        .prepare("SELECT path FROM files WHERE is_dir AND starts_with(path, ?)")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([prefix], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for path in rows {
+        let path = path.map_err(|e| e.to_string())?;
+        if let Some(hit) = extra.name_rule_matches_dir(Path::new(&path)) {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
 }
 
 fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
@@ -1086,35 +1318,61 @@ pub struct Applied {
 }
 
 /// Remove or trash the listed paths. Each path is checked again immediately
-/// before it is touched: the tree may have changed since it was listed, and a
+/// before it is touched: the tree may have changed since it was listed, a
 /// process may have started in it, or a file been added to git. First the
-/// links ([`keep::recheck`]), then git ([`GitCheck::check`], fresh), then a
-/// fresh read of the process table for that one path ([`in_use::check_now`]).
-/// A path that fails any check is skipped and returned in [`Applied::kept`].
-/// Both modes do all the checks; the process read costs a full pass over the
-/// process table, which is the price of an answer that is current.
-pub fn apply(hits: &[CleanupHit], mode: ApplyMode) -> Result<Applied> {
-    apply_with(hits, mode, &|path| {
+/// links ([`keep::recheck`]), then `.diskyignore` and `--exclude`, then git
+/// ([`GitCheck::check`], fresh), then a fresh read of the process table for
+/// that one path ([`in_use::check_now`]). A path that fails any check is
+/// skipped and returned in [`Applied::kept`]. Both modes do all the checks;
+/// the process read costs a full pass over the process table, which is the
+/// price of an answer that is current.
+///
+/// The ignore files are read afresh (one may have appeared since listing) and
+/// the candidate's folders are walked on disk. If the ignore files can no
+/// longer be read, that path and every later one is kept.
+pub fn apply(hits: &[CleanupHit], mode: ApplyMode, rules: &Exclusions) -> Result<Applied> {
+    apply_with(hits, mode, rules, &|path| {
         in_use::check_now(path, in_use::DEFAULT_TIMEOUT)
     })
 }
 
 /// [`apply`] with the fresh in-use check supplied, so tests can make a process
 /// appear between listing and delete, or make the check fail.
-pub fn apply_with(hits: &[CleanupHit], mode: ApplyMode, fresh: &FreshCheck<'_>) -> Result<Applied> {
-    apply_with_git(hits, mode, fresh, &GitCheck::new())
+pub fn apply_with(
+    hits: &[CleanupHit],
+    mode: ApplyMode,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+) -> Result<Applied> {
+    apply_with_git(hits, mode, rules, fresh, &GitCheck::new())
 }
 
 /// [`apply_with`] with the git program supplied, so tests can break it.
 pub fn apply_with_git(
     hits: &[CleanupHit],
     mode: ApplyMode,
+    rules: &Exclusions,
     fresh: &FreshCheck<'_>,
     git: &GitCheck,
 ) -> Result<Applied> {
     let mut applied = Applied::default();
     for h in hits {
         if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+            applied.kept.push(kept);
+            continue;
+        }
+        let fresh_rules = match rules.reload() {
+            Ok(fresh_rules) => fresh_rules,
+            Err(e) => {
+                applied
+                    .kept
+                    .push(Kept::unresolvable(&h.path, e.to_string()));
+                continue;
+            }
+        };
+        if let Some(kept) =
+            keep::check_excluded(&h.path, h.real_path.as_deref(), &fresh_rules, Below::OnDisk)
+        {
             applied.kept.push(kept);
             continue;
         }

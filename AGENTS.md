@@ -57,7 +57,11 @@ another device than the folder holding the link keeps the path
 (`link_to_other_volume`); a candidate that is itself a link is kept
 (`path_is_link`: deleting it frees nothing); anything unreadable is kept too
 (`unresolvable`); macOS `/tmp`, `/var`, `/etc` pass;
-a path that changed after listing is skipped (`changed_since_listing`).
+a path that changed after listing is skipped (`changed_since_listing`);
+a relative path in a snapshot (made by an old `disky scan .`) is kept as
+`relative_path`, never resolved against the working directory. `disky scan`
+now stores its root absolute (`scan::absolute_root`: lexical, links not
+resolved, `..` resolved on the real folder).
 Kept entries carry `reason`, `detail`, and when known `link`, `real_path`,
 `volume`; they are not in `records`, `summary` or `total_bytes`, and `--limit`
 counts candidates only. A folder scanned directly on an external volume, with
@@ -85,7 +89,8 @@ counts or the error; it never deletes. Unit tests inject failures through
 `cleanup::list_with` / `cleanup::apply_with`.
 
 **Git tracked** (`src/git_check.rs`, `src/cleanup.rs`): after the link checks
-and before the in-use check (git is far cheaper than the process table), a
+and the exclusions, before the in-use check (git is far cheaper than the
+process table), a
 candidate is kept as `git_tracked` when at least one file under it is in the
 index of the repository that CONTAINS it (nearest folder above with a `.git`,
 folder or file; a submodule or linked worktree is its own repository) and is
@@ -129,6 +134,36 @@ path right before the delete. Cost on Linux (dev build): 50 candidates in one
 20 ms/path); 50 repos: dry run 0.31 s. Tests inject failures through
 `cleanup::list_with_git` / `cleanup::apply_with_git` and
 `GitCheck::with_program`.
+
+**Exclusions** (`excluded`, `src/ignore.rs` `Exclusions` + `keep::check_excluded`):
+`cleanup` reads the `.diskyignore` files of the scan root and every folder up
+to `$HOME`, plus `$HOME/.diskyignore` even when the scan root is outside HOME,
+and the repeatable `--exclude <pattern>` flag (one run, same syntax). It also
+reads the file of every folder BETWEEN the scan root and a candidate
+(`Exclusions::applicable`, from the candidate's folder up, as listed and by
+real path; cached per folder in a listing, read afresh before each delete). A
+candidate that matches, is **inside** a match, or **contains** a match is kept
+(deleting the parent would delete the excluded child). Every name of the
+candidate is checked: as listed, the reported real path, the canonical path
+ALWAYS, and the macOS data-volume twin (`in_use::data_volume_twin`, shared).
+Listing finds folders inside a candidate from the snapshot (all folders, the
+rule decides, so listing and disk agree); before each delete cleanup reads the
+ignore files again and walks the candidate's real folders on disk. A kept entry
+has `pattern` and `source` (the file, or `--exclude`) and a `detail` sentence.
+Fail closed: an ignore file at the scan root, above it or in HOME that exists
+but cannot be read (exit 3), or a line that is a glob, a negation or a relative
+path with `/` (exit 2), stops the run before anything is listed or deleted. A
+broken file between the root and a candidate is only found with that
+candidate: it keeps the candidates under it (`unresolvable`, detail names the
+file) and the run goes on. **Scope:** a file's rules look below the folder that
+holds it (not at its name or above), for every file; `$HOME/.diskyignore` looks
+at the whole path outside HOME; `--exclude` looks at the whole path; a
+candidate not under the folder in any known spelling gets the whole path.
+**Case:** names and paths match without case on every platform (safe side). No
+Unicode normalisation (needs a dependency): document, don't add. **Name rules
+look at folders only**; a path rule may name a file and then keeps the folder
+holding it. A `.diskyignore` inside a candidate is not read. `guard` does not
+read exclusions yet.
 
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
@@ -205,7 +240,7 @@ Module `src/ignore.rs` (170 LOC, std-only) provides:
   `#` comments, blank lines skipped, no globs in v1).
 - `should_skip(basename, patterns)` — substring match.
 
-Module ships standalone in v0.11.0. Wiring into the live `src/scan.rs`
+`cleanup` is the first caller: it uses the strict reader described under Cleanup → Exclusions, not this lenient loader. The scan skip-list is still unwired. The lenient loader above ships standalone in v0.11.0. Wiring into the live `src/scan.rs`
 skip-list is a v0.11.1 deliverable (~10-line edit). 5 unit tests cover
 empty dir, single file, comments, ancestor chain, malformed lines.
 

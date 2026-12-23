@@ -14,6 +14,7 @@
 //! JSON and the table pick it up from there.
 
 use crate::git_check::Finding;
+use crate::ignore::{ExcludeHit, Exclusions, FolderCache, Relation};
 use crate::in_use::Usage;
 use serde::Serialize;
 use std::io;
@@ -38,6 +39,15 @@ pub enum KeepReason {
     /// Between listing and delete the path started going through a different
     /// link, or the same link now leads somewhere else.
     ChangedSinceListing,
+    /// The snapshot holds a relative path (an old scan of `.` or `proj`), which
+    /// names a different folder depending on where cleanup runs. Never touched:
+    /// scan again.
+    RelativePath,
+    /// The user asked to leave it alone: the path, a folder above it, or a
+    /// folder inside it matches a `.diskyignore` pattern or an `--exclude`
+    /// flag. (Deleting a folder that holds an excluded one would delete that
+    /// one too.)
+    Excluded,
     /// A running process has a file open, its working directory, its
     /// executable or a mapped file inside the path. Deleting it would break
     /// that process. The detail names up to three of them.
@@ -57,11 +67,13 @@ pub enum KeepReason {
 
 impl KeepReason {
     /// Every reason, in the order `disky schema` lists them.
-    pub const ALL: [KeepReason; 8] = [
+    pub const ALL: [KeepReason; 10] = [
         KeepReason::LinkToOtherVolume,
         KeepReason::PathIsLink,
         KeepReason::Unresolvable,
         KeepReason::ChangedSinceListing,
+        KeepReason::RelativePath,
+        KeepReason::Excluded,
         KeepReason::InUse,
         KeepReason::InUseUnknown,
         KeepReason::GitTracked,
@@ -74,6 +86,8 @@ impl KeepReason {
             KeepReason::PathIsLink => "path_is_link",
             KeepReason::Unresolvable => "unresolvable",
             KeepReason::ChangedSinceListing => "changed_since_listing",
+            KeepReason::RelativePath => "relative_path",
+            KeepReason::Excluded => "excluded",
             KeepReason::InUse => "in_use",
             KeepReason::InUseUnknown => "in_use_unknown",
             KeepReason::GitTracked => "git_tracked",
@@ -99,9 +113,20 @@ pub struct Kept {
     /// topmost folder on the same device), or `real_path` itself if unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+    /// For `excluded`: the pattern as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// For `excluded`: the `.diskyignore` file, or `--exclude`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Kept {
+    /// A path left alone because nothing reliable can be said about it.
+    pub fn unresolvable(path: &str, detail: String) -> Self {
+        Kept::new(path, KeepReason::Unresolvable, detail)
+    }
+
     fn new(path: &str, reason: KeepReason, detail: String) -> Self {
         Kept {
             path: path.to_string(),
@@ -110,6 +135,8 @@ impl Kept {
             link: None,
             real_path: None,
             volume: None,
+            pattern: None,
+            source: None,
         }
     }
 }
@@ -150,6 +177,15 @@ pub fn check(path: &str) -> Checked {
 /// [`check`] with the device lookup supplied, so tests can pretend a folder
 /// is another volume.
 pub fn check_with(path: &str, device_of: &DeviceOf<'_>) -> Checked {
+    if !Path::new(path).is_absolute() {
+        return Checked::Keep(Kept::new(
+            path,
+            KeepReason::RelativePath,
+            format!(
+                "{path} is a relative path from an old snapshot; cleanup cannot tell which folder it names (it depends on where disky runs). Scan again to get absolute paths"
+            ),
+        ));
+    }
     match check_links(path, device_of) {
         Ok(via) => Checked::Clear { via },
         Err(kept) => Checked::Keep(kept),
@@ -237,12 +273,8 @@ pub fn from_git(path: &str, finding: Finding) -> Option<Kept> {
 fn check_links(path: &str, device_of: &DeviceOf<'_>) -> Result<Option<Via>, Kept> {
     let unresolvable = |detail: String| Kept::new(path, KeepReason::Unresolvable, detail);
 
-    let mut walked = if Path::new(path).is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| unresolvable(format!("cannot read the working directory: {e}")))?
-    };
+    // `check_with` has already kept every relative path.
+    let mut walked = PathBuf::new();
     let mut outermost_link: Option<PathBuf> = None;
 
     for component in Path::new(path).components() {
@@ -416,6 +448,149 @@ pub fn recheck_with(
             Some(kept)
         }
     }
+}
+
+/// Every name a candidate goes by, so a rule written with any of them holds:
+/// the path as listed, the real path reported for a same-volume link, and the
+/// canonical path (links resolved) ALWAYS, not only when a link was reported:
+/// macOS `/tmp` is `/private/tmp` and `/var` is `/private/var`, and
+/// `/System/Volumes/Data/Users/x` is another name of `/Users/x`
+/// (see `in_use::data_volume_twin`). A path that cannot be resolved keeps only
+/// the names it was given; the link and in-use checks around this one keep
+/// unresolvable paths.
+fn spellings(path: &str, real_path: Option<&str>, canonical: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![PathBuf::from(path)];
+    out.extend(real_path.map(PathBuf::from));
+    out.extend(canonical.map(Path::to_path_buf));
+    let twins: Vec<PathBuf> = out
+        .iter()
+        .filter_map(|p| crate::in_use::data_volume_twin(p))
+        .collect();
+    out.extend(twins);
+    let mut seen: Vec<PathBuf> = Vec::new();
+    out.retain(|p| {
+        let new = !seen.contains(p);
+        seen.push(p.clone());
+        new
+    });
+    out
+}
+
+/// Looks for an excluded folder inside `candidate` in the snapshot, with the
+/// rules from the folders between the scan root and the candidate (the ones
+/// the precomputed list of [`Below::Listed`] does not know). `Err` keeps the
+/// candidate.
+pub type ExtraQuery<'a> = dyn Fn(&Exclusions, &Path) -> Result<Option<ExcludeHit>, String> + 'a;
+
+/// Where to look for an excluded folder *inside* a candidate.
+pub enum Below<'a> {
+    /// At listing: the snapshot's folders that a rule of the run already
+    /// matched, and a query for the rules only this candidate has.
+    Listed(&'a [ExcludeHit], &'a ExtraQuery<'a>),
+    /// Before a delete: walk the folders on disk, as they are now.
+    OnDisk,
+}
+
+/// Is the candidate, a folder above it, or a folder inside it excluded?
+/// `real_path` is where the path really is when it goes through a same-volume
+/// link; every name of the candidate is checked (see [`spellings`]). Folders
+/// inside the candidate count because deleting the candidate deletes them.
+/// Reads the `.diskyignore` of the folders above the candidate afresh.
+pub fn check_excluded(
+    path: &str,
+    real_path: Option<&str>,
+    rules: &Exclusions,
+    below: Below<'_>,
+) -> Option<Kept> {
+    check_excluded_cached(path, real_path, rules, &mut FolderCache::default(), below)
+}
+
+/// [`check_excluded`] reading each folder's `.diskyignore` once per `cache`:
+/// the listing shares one between all its candidates.
+pub fn check_excluded_cached(
+    path: &str,
+    real_path: Option<&str>,
+    rules: &Exclusions,
+    cache: &mut FolderCache,
+    below: Below<'_>,
+) -> Option<Kept> {
+    let canonical = std::fs::canonicalize(path).ok();
+    let spellings = spellings(path, real_path, canonical.as_deref());
+    let applicable = match rules.applicable(&spellings, cache) {
+        Ok(applicable) => applicable,
+        Err(why) => {
+            return Some(Kept::unresolvable(
+                path,
+                format!("kept because an ignore file that applies to it cannot be used: {why}"),
+            ))
+        }
+    };
+    let rules = &applicable.all;
+    if rules.is_empty() {
+        return None;
+    }
+
+    for p in &spellings {
+        if let Some(hit) = rules.covering(p).or_else(|| rules.path_rule_inside(p)) {
+            return Some(excluded(path, p, hit));
+        }
+    }
+    let inside = match below {
+        Below::Listed(dirs, extra_query) => {
+            let listed = dirs
+                .iter()
+                .find(|d| d.matched.starts_with(path) && d.matched != Path::new(path))
+                .cloned();
+            if listed.is_some() || applicable.extra.is_empty() {
+                listed
+            } else {
+                match extra_query(&applicable.extra, Path::new(path)) {
+                    Ok(hit) => hit,
+                    Err(why) => {
+                        return Some(Kept::unresolvable(
+                            path,
+                            format!("cannot look inside {path} for excluded folders: {why}"),
+                        ))
+                    }
+                }
+            }
+        }
+        // The real folder, so a rule's folder is found whatever the spelling.
+        Below::OnDisk => {
+            let walked = canonical.as_deref().unwrap_or(Path::new(path));
+            match rules.name_rule_inside_on_disk(walked) {
+                Ok(hit) => hit,
+                Err(e) => {
+                    return Some(Kept::unresolvable(
+                        path,
+                        format!("cannot look inside {path} for excluded folders: {e}"),
+                    ))
+                }
+            }
+        }
+    };
+    inside.map(|hit| excluded(path, Path::new(path), hit))
+}
+
+fn excluded(path: &str, spelled: &Path, hit: ExcludeHit) -> Kept {
+    let matched = hit.matched.display();
+    let rule = format!("the pattern {:?} from {}", hit.pattern, hit.source);
+    let via = if spelled == Path::new(path) {
+        String::new()
+    } else {
+        format!(" (real path {})", spelled.display())
+    };
+    let detail = match hit.relation {
+        Relation::Itself => format!("{path}{via} matches {rule}"),
+        Relation::Inside => format!("{path}{via} is inside {matched}, which matches {rule}"),
+        Relation::Contains => format!(
+            "{path}{via} contains {matched}, which matches {rule}; deleting it would delete the excluded folder"
+        ),
+    };
+    let mut kept = Kept::new(path, KeepReason::Excluded, detail);
+    kept.pattern = Some(hit.pattern);
+    kept.source = Some(hit.source);
+    kept
 }
 
 #[cfg(all(test, unix))]
@@ -693,6 +868,8 @@ mod tests {
                 "path_is_link",
                 "unresolvable",
                 "changed_since_listing",
+                "relative_path",
+                "excluded",
                 "in_use",
                 "in_use_unknown",
                 "git_tracked",
@@ -702,6 +879,239 @@ mod tests {
         for r in KeepReason::ALL {
             assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
         }
+    }
+
+    #[test]
+    fn relative_path_is_kept_whatever_exists_at_that_name_from_here() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        for rel in [
+            "./proj/node_modules",
+            "proj/node_modules",
+            "../proj/node_modules",
+            ".",
+        ] {
+            let Checked::Keep(kept) = check_with(rel, &dev) else {
+                panic!("{rel}: expected keep");
+            };
+            assert_eq!(kept.reason, KeepReason::RelativePath, "{rel}");
+            assert!(kept.detail.contains("Scan again"), "{}", kept.detail);
+            assert_eq!(kept.path, rel);
+        }
+    }
+
+    #[test]
+    fn recheck_keeps_a_relative_path_too() {
+        let t = Tree::new();
+        let dev = t.device_of();
+        let kept = recheck_with("./proj/node_modules", None, None, &dev).unwrap();
+        assert_eq!(kept.reason, KeepReason::RelativePath);
+    }
+
+    // --- excluded -----------------------------------------------------------
+
+    fn rules(t: &Tree, flags: &[&str]) -> Exclusions {
+        let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        Exclusions::load_from(Some(&t.p("home")), Some(&t.p("home")), &flags).unwrap()
+    }
+
+    #[test]
+    fn candidate_that_matches_a_pattern_is_kept_with_pattern_and_source() {
+        let t = Tree::new();
+        let r = rules(&t, &["node_mod"]);
+        let path = t.s("home/proj/node_modules");
+        let kept = check_excluded(&path, None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert_eq!(kept.pattern.as_deref(), Some("node_mod"));
+        assert_eq!(kept.source.as_deref(), Some("--exclude"));
+        assert!(kept.detail.contains("node_mod") && kept.detail.contains("--exclude"));
+    }
+
+    #[test]
+    fn candidate_inside_an_excluded_folder_is_kept() {
+        let t = Tree::new();
+        let r = rules(&t, &["Keep"]);
+        let path = t.s("home/KeepStuff/proj/node_modules");
+        let kept = check_excluded(&path, None, &r, Below::OnDisk).unwrap();
+        assert!(kept.detail.contains("is inside"), "{}", kept.detail);
+    }
+
+    #[test]
+    fn candidate_that_holds_an_excluded_folder_is_kept_on_disk_and_from_the_listing() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules/pkg/Precious")).unwrap();
+        let r = rules(&t, &["Precious"]);
+        let path = t.s("home/proj/node_modules");
+        let kept = check_excluded(&path, None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(
+            kept.detail.contains("deleting it would delete"),
+            "{}",
+            kept.detail
+        );
+
+        let no_query = |_: &Exclusions, _: &Path| Ok(None);
+        let listed = vec![r
+            .name_rule_matches_dir(&t.p("home/proj/node_modules/pkg/Precious"))
+            .unwrap()];
+        assert!(check_excluded(&path, None, &r, Below::Listed(&listed, &no_query)).is_some());
+        // A listed excluded folder elsewhere does not matter.
+        let elsewhere = vec![r
+            .name_rule_matches_dir(&t.p("home/other/Precious"))
+            .unwrap()];
+        assert!(check_excluded(&path, None, &r, Below::Listed(&elsewhere, &no_query)).is_none());
+    }
+
+    #[test]
+    fn excluded_folder_under_a_candidate_is_found_through_a_same_volume_link() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/proj/node_modules/Precious")).unwrap();
+        symlink(t.p("home/real"), t.p("home/alias")).unwrap();
+        let r = rules(&t, &["Precious"]);
+        let given = t.s("home/alias/proj/node_modules");
+        let kept = check_excluded(&given, None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+    }
+
+    #[test]
+    fn a_pattern_that_matches_only_the_real_path_keeps_the_candidate() {
+        // `~/archive` is how the user reaches the folder; the rule names the
+        // folder where it really is.
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/Vault/proj/node_modules")).unwrap();
+        symlink(t.p("home/real/Vault"), t.p("home/alias")).unwrap();
+        let r = rules(&t, &["Vault"]);
+        let given = t.s("home/alias/proj/node_modules");
+        let real = t.s("home/real/Vault/proj/node_modules");
+        let kept = check_excluded(&given, Some(&real), &r, Below::OnDisk).unwrap();
+        assert!(kept.detail.contains("real path"), "{}", kept.detail);
+    }
+
+    #[test]
+    fn the_canonical_path_is_always_compared_even_when_no_link_was_reported() {
+        // Same layout, but the caller reports no real path (macOS `/tmp` and
+        // `/var` pass the link check without a `via`).
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/real/Vault/proj/node_modules")).unwrap();
+        symlink(t.p("home/real/Vault"), t.p("home/alias")).unwrap();
+        let by_name = rules(&t, &["Vault"]);
+        let given = t.s("home/alias/proj/node_modules");
+        let kept = check_excluded(&given, None, &by_name, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(kept.detail.contains("real path"), "{}", kept.detail);
+        // A path rule written with the real folder holds too.
+        let by_path = rules(&t, &[&t.s("home/real/Vault")]);
+        assert!(check_excluded(&given, None, &by_path, Below::OnDisk).is_some());
+        // And one written with the link spelling holds for the real path.
+        let by_link = rules(&t, &[&t.s("home/alias")]);
+        let real = t.s("home/real/Vault/proj/node_modules");
+        assert!(check_excluded(&real, None, &by_link, Below::OnDisk).is_some());
+    }
+
+    #[test]
+    fn a_file_between_the_scan_root_and_the_candidate_keeps_it_and_names_the_file() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules")).unwrap();
+        std::fs::create_dir_all(t.p("home/work/other/node_modules")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "node_modules\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let kept =
+            check_excluded(&t.s("home/work/proj/node_modules"), None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert_eq!(kept.pattern.as_deref(), Some("node_modules"));
+        assert!(kept
+            .source
+            .as_deref()
+            .unwrap()
+            .ends_with("proj/.diskyignore"));
+        let other = t.s("home/work/other/node_modules");
+        assert!(check_excluded(&other, None, &r, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn a_broken_file_between_keeps_the_candidates_under_it_only() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules")).unwrap();
+        std::fs::create_dir_all(t.p("home/work/other/node_modules")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "*.log\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let kept =
+            check_excluded(&t.s("home/work/proj/node_modules"), None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+        assert!(kept.detail.contains("proj/.diskyignore"), "{}", kept.detail);
+        let other = t.s("home/work/other/node_modules");
+        assert!(check_excluded(&other, None, &r, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn a_rule_from_a_file_between_finds_an_excluded_folder_inside_in_the_listing() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/work/proj/node_modules/pkg/Precious")).unwrap();
+        std::fs::write(t.p("home/work/proj/.diskyignore"), "Precious\n").unwrap();
+        let r = Exclusions::load_from(Some(&t.p("home/work")), Some(&t.p("home")), &[]).unwrap();
+        let path = t.s("home/work/proj/node_modules");
+        let found = t.p("home/work/proj/node_modules/pkg/Precious");
+        // The query answers with the folder the rule matches.
+        let query = |extra: &Exclusions, under: &Path| {
+            assert!(under.ends_with("proj/node_modules"));
+            Ok(extra.name_rule_matches_dir(&found))
+        };
+        let kept = check_excluded(&path, None, &r, Below::Listed(&[], &query)).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(
+            kept.detail.contains("deleting it would delete"),
+            "{}",
+            kept.detail
+        );
+        // A query that fails keeps the candidate.
+        let failing = |_: &Exclusions, _: &Path| Err("snapshot unreadable".to_string());
+        let kept = check_excluded(&path, None, &r, Below::Listed(&[], &failing)).unwrap();
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
+    }
+
+    /// `/System/Volumes/Data/Users/x` is another name of `/Users/x` on macOS.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rule_spelled_on_the_data_volume_holds_for_the_usual_spelling() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules")).unwrap();
+        let home = std::fs::canonicalize(t.p("home")).unwrap();
+        let rule = format!("/System/Volumes/Data{}", home.display());
+        let r = rules(&t, &[&rule]);
+        let kept = check_excluded(&t.s("home/proj/node_modules"), None, &r, Below::OnDisk);
+        assert!(kept.is_some(), "{kept:?}");
+    }
+
+    #[test]
+    fn a_path_rule_naming_a_file_inside_the_candidate_keeps_it_but_a_name_rule_does_not() {
+        let t = Tree::new();
+        std::fs::create_dir_all(t.p("home/proj/node_modules/pkg")).unwrap();
+        std::fs::write(t.p("home/proj/node_modules/pkg/secrets.env"), "k=v").unwrap();
+        let path = t.s("home/proj/node_modules");
+        let file = t.s("home/proj/node_modules/pkg/secrets.env");
+        let by_path = rules(&t, &[&file]);
+        let kept = check_excluded(&path, None, &by_path, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Excluded);
+        assert!(kept.detail.contains("secrets.env"), "{}", kept.detail);
+        // Name rules look at folders only: a file called `secrets.env` is not
+        // a folder the pattern names.
+        let by_name = rules(&t, &["secrets.env"]);
+        assert!(check_excluded(&path, None, &by_name, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn no_rules_means_nothing_is_excluded() {
+        let t = Tree::new();
+        let none = Exclusions::default();
+        assert!(check_excluded(&t.s("home/x"), None, &none, Below::OnDisk).is_none());
+    }
+
+    #[test]
+    fn unreadable_candidate_is_kept_as_unresolvable_when_looking_inside() {
+        let t = Tree::new();
+        let r = rules(&t, &["Precious"]);
+        let kept = check_excluded(&t.s("home/missing"), None, &r, Below::OnDisk).unwrap();
+        assert_eq!(kept.reason, KeepReason::Unresolvable);
     }
 
     mod usage {

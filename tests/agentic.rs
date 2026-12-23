@@ -1982,6 +1982,943 @@ mod cleanup_links {
     }
 }
 
+// --- cleanup and exclusions (.diskyignore, --exclude) ------------------------
+//
+// Same rule as above: every file operation, Trash included, happens in new
+// temporary folders. The child gets its own HOME inside the sandbox, and that
+// HOME is where `~/.diskyignore` lives.
+
+#[cfg(unix)]
+mod cleanup_exclude {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Output;
+
+    /// The three ways `disky cleanup` can run.
+    const MODES: [(&str, &[&str]); 3] = [
+        ("dry-run", &[]),
+        ("apply", &["--apply"]),
+        ("apply --reversible", &["--apply", "--reversible"]),
+    ];
+
+    struct Sandbox {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            Sandbox { _tmp: tmp, root }
+        }
+        /// The child's HOME.
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn filled(&self, rel: &str) -> PathBuf {
+            let p = self.root.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("big.js"), vec![0u8; 4096]).unwrap();
+            p
+        }
+        fn write(&self, rel: &str, body: &str) {
+            let p = self.root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan(&self, rel: &str) {
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(self.root.join(rel))
+                .arg("--db")
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        /// Run without judging the exit code.
+        fn run(&self, mode: &[&str], extra: &[&str]) -> Output {
+            Command::new(disky_bin())
+                .env("HOME", self.home())
+                .args(["cleanup", "--format", "json", "--snapshot"])
+                .arg(self.db())
+                .args(mode)
+                .args(extra)
+                .output()
+                .unwrap()
+        }
+        fn json(&self, mode: &[&str], extra: &[&str]) -> Value {
+            let out = self.run(mode, extra);
+            assert!(out.status.success(), "cleanup {mode:?} {extra:?}: {out:?}");
+            serde_json::from_slice(&out.stdout).expect("valid JSON")
+        }
+        fn exists(&self, rel: &str) -> bool {
+            self.root.join(rel).exists()
+        }
+    }
+
+    fn kept_paths(v: &Value) -> Vec<String> {
+        v["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn record_paths(v: &Value) -> Vec<String> {
+        v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Every apply mode must leave `kept` on disk and remove `gone`.
+    fn assert_effect(sb: &Sandbox, label: &str, mode: &[&str], kept: &[&str], gone: &[&str]) {
+        let applied = mode.contains(&"--apply");
+        for rel in kept {
+            assert!(sb.exists(rel), "{label}: {rel} must survive");
+        }
+        for rel in gone {
+            assert_eq!(sb.exists(rel), !applied, "{label}: {rel} presence");
+        }
+    }
+
+    /// `disky scan .` from inside the project, then `--exclude ~/work/proj`:
+    /// the snapshot used to hold `./node_modules`, which never matched.
+    #[test]
+    fn scan_dot_and_a_tilde_path_flag_keep_the_folder() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.filled("home/work/other/node_modules");
+            let out = Command::new(disky_bin())
+                .current_dir(sb.root.join("home/work"))
+                .args(["scan", ".", "--db"])
+                .arg(sb.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label}: {out:?}");
+            let v = sb.json(mode, &["--exclude", "~/work/proj"]);
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    /// A rule written with the real folder holds for a candidate reached
+    /// through a link, with no link-specific flag involved.
+    #[test]
+    fn a_path_flag_naming_the_real_folder_keeps_a_candidate_reached_through_a_link() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/real/proj/node_modules");
+            symlink(sb.root.join("home/real"), sb.root.join("home/alias")).unwrap();
+            sb.scan("home/alias");
+            let real = sb.root.join("home/real/proj");
+            let v = sb.json(mode, &["--exclude", real.to_str().unwrap()]);
+            assert!(record_paths(&v).is_empty(), "{label}: {v}");
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert_effect(&sb, label, mode, &["home/real/proj/node_modules"], &[]);
+        }
+    }
+
+    /// `.diskyignore` in a folder BETWEEN the scan root and the candidate.
+    #[test]
+    fn a_file_in_a_folder_between_the_scan_root_and_the_candidate_holds() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.filled("home/work/other/node_modules");
+            sb.write("home/work/proj/.diskyignore", "node_modules\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "excluded", "{label}: {v}");
+            assert!(
+                k["source"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("work/proj/.diskyignore"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_between_holds_for_a_folder_inside_a_candidate_too() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules/pkg/Precious");
+            sb.filled("home/work/other/node_modules");
+            sb.write("home/work/proj/.diskyignore", "Precious\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deleting it would delete"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules/pkg/Precious/big.js"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    /// A broken file in the middle is only found while checking the
+    /// candidates under it: they are kept; the rest of the run goes on.
+    #[test]
+    fn a_broken_file_between_keeps_the_candidates_under_it_and_the_run_goes_on() {
+        for body in ["*.log\n", "!keep\n"] {
+            for (label, mode) in MODES {
+                let sb = Sandbox::new();
+                sb.filled("home/work/proj/node_modules");
+                sb.filled("home/work/other/node_modules");
+                sb.write("home/work/proj/.diskyignore", body);
+                sb.scan("home/work");
+                let v = sb.json(mode, &[]);
+                assert_eq!(v["kept"][0]["reason"], "unresolvable", "{label}: {v}");
+                assert!(
+                    v["kept"][0]["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("proj/.diskyignore"),
+                    "{label}: {v}"
+                );
+                assert_effect(
+                    &sb,
+                    label,
+                    mode,
+                    &["home/work/proj/node_modules"],
+                    &["home/work/other/node_modules"],
+                );
+            }
+        }
+    }
+
+    /// A rule in a file looks below that file's folder, not at the folder's
+    /// own name or the ones above it.
+    #[test]
+    fn a_rule_never_matches_the_name_of_its_own_folder_or_the_ones_above() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/.diskyignore", "work\nhome\n");
+            sb.write("home/work/proj/.diskyignore", "proj\n");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            // `proj/.diskyignore` says `proj`: a rule for what is BELOW proj.
+            assert!(kept_paths(&v).is_empty(), "{label}: {v}");
+            assert_effect(&sb, label, mode, &[], &["home/work/proj/node_modules"]);
+        }
+    }
+
+    /// Names and paths match without case. A macOS volume is case-insensitive,
+    /// and keeping too much is the safe side.
+    #[test]
+    fn patterns_match_without_case_in_the_listing_and_on_disk() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules/pkg/PRECIOUS");
+            sb.filled("home/work/Other/node_modules");
+            sb.filled("home/work/third/node_modules");
+            sb.scan("home/work");
+            // A name (the snapshot says `PRECIOUS`, the pattern `Precious`) and
+            // a path spelled with other capitals than the folder on disk.
+            let v = sb.json(
+                mode,
+                &["--exclude", "Precious", "--exclude", "~/WORK/other"],
+            );
+            assert_eq!(kept_paths(&v).len(), 2, "{label}: {v}");
+            assert!(
+                record_paths(&v)
+                    == vec![sb
+                        .root
+                        .join("home/work/third/node_modules")
+                        .display()
+                        .to_string()],
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &[
+                    "home/work/proj/node_modules/pkg/PRECIOUS/big.js",
+                    "home/work/Other/node_modules",
+                ],
+                &["home/work/third/node_modules"],
+            );
+        }
+    }
+
+    /// A path pattern may name a FILE. Deleting the folder would delete it, so
+    /// the folder is kept. A plain name looks at folders only.
+    #[test]
+    fn a_path_pattern_naming_a_file_inside_a_candidate_keeps_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/proj/node_modules/pkg/secrets.env", "k=v");
+            sb.filled("home/work/other/node_modules");
+            sb.scan("home/work");
+            let v = sb.json(
+                mode,
+                &["--exclude", "~/work/proj/node_modules/pkg/secrets.env"],
+            );
+            assert_eq!(
+                kept_paths(&v),
+                vec![sb
+                    .root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()],
+                "{label}: {v}"
+            );
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("secrets.env"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/node_modules/pkg/secrets.env"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_pattern_that_matches_only_a_file_inside_a_candidate_does_not_keep_it() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.write("home/work/proj/node_modules/pkg/secrets.env", "k=v");
+            sb.scan("home/work");
+            let v = sb.json(mode, &["--exclude", "secrets.env"]);
+            assert!(kept_paths(&v).is_empty(), "{label}: {v}");
+            assert_effect(&sb, label, mode, &[], &["home/work/proj/node_modules"]);
+        }
+    }
+
+    #[test]
+    fn flag_keeps_a_candidate_that_matches_and_cleans_the_rest() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/.pytest_cache");
+            sb.filled("home/work/proj/node_modules");
+            sb.scan("home");
+            let v = sb.json(mode, &["--exclude", "pytest_cache"]);
+
+            let cache = sb.root.join("home/work/proj/.pytest_cache");
+            assert_eq!(
+                kept_paths(&v),
+                [cache.display().to_string()],
+                "{label}: {v}"
+            );
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "excluded");
+            assert_eq!(k["pattern"], "pytest_cache");
+            assert_eq!(k["source"], "--exclude");
+            let detail = k["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("pytest_cache") && detail.contains("--exclude"),
+                "{detail}"
+            );
+            // Kept paths are not in records, summary or total_bytes.
+            assert_eq!(record_paths(&v).len(), 1, "{label}: {v}");
+            assert_eq!(v["summary"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/proj/.pytest_cache/big.js"],
+                &["home/work/proj/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_inside_an_excluded_folder_is_kept() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/keepme-proj/node_modules");
+            sb.filled("home/work/other/node_modules");
+            sb.scan("home");
+            let v = sb.json(mode, &["--exclude", "keepme-proj"]);
+            assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("is inside"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/keepme-proj/node_modules/big.js"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_that_holds_an_excluded_folder_is_kept_whole() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules/pkg/Precious");
+            sb.filled("home/work/other/node_modules");
+            sb.scan("home");
+            let v = sb.json(mode, &["--exclude", "Precious"]);
+            assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{label}: {v}");
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "excluded");
+            assert!(
+                k["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("deleting it would delete"),
+                "{label}: {v}"
+            );
+            assert_eq!(
+                k["path"],
+                sb.root
+                    .join("home/work/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &[
+                    "home/work/proj/node_modules/pkg/Precious/big.js",
+                    "home/work/proj/node_modules",
+                ],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_folder_made_after_the_scan_is_still_protected_when_deleting() {
+        for (label, mode) in MODES.into_iter().skip(1) {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.scan("home");
+            // Not in the snapshot: created after the scan.
+            sb.filled("home/work/proj/node_modules/pkg/Precious");
+            let v = sb.json(mode, &["--exclude", "Precious"]);
+            assert_eq!(kept_paths(&v).len(), 1, "{label}: {v}");
+            assert!(v["removed"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert!(sb.exists("home/work/proj/node_modules/pkg/Precious/big.js"));
+        }
+    }
+
+    #[test]
+    fn diskyignore_in_home_applies_to_a_scan_outside_home() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.write("home/.diskyignore", "# browser\nBrowserCache\n");
+            sb.filled("work/BrowserCache/node_modules");
+            sb.filled("work/other/node_modules");
+            sb.scan("work");
+            let v = sb.json(mode, &[]);
+            assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{label}: {v}");
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "excluded");
+            assert_eq!(k["pattern"], "BrowserCache");
+            assert_eq!(
+                k["source"],
+                sb.root
+                    .join("home/.diskyignore")
+                    .display()
+                    .to_string()
+                    .as_str()
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["work/BrowserCache/node_modules/big.js"],
+                &["work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn diskyignore_in_the_scan_root_and_in_home_are_both_read() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.write("home/.diskyignore", "from-home\n");
+            sb.write("home/work/.diskyignore", "from-root\n");
+            sb.filled("home/work/from-home/node_modules");
+            sb.filled("home/work/from-root/node_modules");
+            sb.filled("home/work/plain/node_modules");
+            sb.scan("home/work");
+            let v = sb.json(mode, &[]);
+            let mut sources: Vec<String> = v["kept"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k["source"].as_str().unwrap().to_string())
+                .collect();
+            sources.sort();
+            let mut want = vec![
+                sb.root.join("home/.diskyignore").display().to_string(),
+                sb.root.join("home/work/.diskyignore").display().to_string(),
+            ];
+            want.sort();
+            assert_eq!(sources, want, "{label}: {v}");
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &[
+                    "home/work/from-home/node_modules",
+                    "home/work/from-root/node_modules",
+                ],
+                &["home/work/plain/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_pattern_in_a_file_and_in_the_flag_names_a_folder_under_home() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.write("home/.diskyignore", "~/work/vault/\n");
+            sb.filled("home/work/vault/node_modules");
+            sb.filled("home/work/keepme-too/node_modules");
+            sb.filled("home/work/other/vault/node_modules");
+            sb.filled("home/work/plain/node_modules");
+            sb.scan("home");
+            let v = sb.json(mode, &["--exclude", "~/work/keepme-too"]);
+            let mut kept = kept_paths(&v);
+            kept.sort();
+            assert_eq!(
+                kept,
+                [
+                    sb.root
+                        .join("home/work/keepme-too/node_modules")
+                        .display()
+                        .to_string(),
+                    sb.root
+                        .join("home/work/vault/node_modules")
+                        .display()
+                        .to_string(),
+                ],
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &[
+                    "home/work/vault/node_modules",
+                    "home/work/keepme-too/node_modules",
+                ],
+                // `vault` somewhere else is another folder: not excluded.
+                &[
+                    "home/work/other/vault/node_modules",
+                    "home/work/plain/node_modules",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn tilde_pattern_keeps_a_parent_that_holds_the_named_folder() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/node_modules/Library/Caches/Browser");
+            sb.filled("home/work/other/node_modules");
+            sb.scan("home");
+            let v = sb.json(
+                mode,
+                &["--exclude", "~/work/node_modules/Library/Caches/Browser"],
+            );
+            assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert!(
+                v["kept"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contains"),
+                "{label}: {v}"
+            );
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/work/node_modules/Library/Caches/Browser/big.js"],
+                &["home/work/other/node_modules"],
+            );
+        }
+    }
+
+    #[test]
+    fn broken_diskyignore_stops_cleanup_and_deletes_nothing() {
+        // (file body, expected exit code, word the error must contain)
+        let cases: [(&[u8], i32, &str); 3] = [
+            (b"fine\n*.log\n", 2, "line 2"),
+            (b"!negated\n", 2, "negation"),
+            (&[0xff, 0xfe, 0x00], 3, ".diskyignore"),
+        ];
+        for (body, code, word) in cases {
+            for (label, mode) in MODES {
+                let sb = Sandbox::new();
+                fs::write(sb.home().join(".diskyignore"), body).unwrap();
+                sb.filled("home/work/proj/node_modules");
+                sb.scan("home/work");
+                let out = sb.run(mode, &[]);
+                assert_eq!(out.status.code(), Some(code), "{label} {body:?}: {out:?}");
+                assert!(out.stdout.is_empty(), "{label}: nothing is listed: {out:?}");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.contains(".diskyignore"), "{label}: {err}");
+                assert!(err.contains(word), "{label}: {err}");
+                assert!(sb.exists("home/work/proj/node_modules/big.js"), "{label}");
+                assert!(!sb.exists("home/.Trash"), "{label}: nothing was moved");
+            }
+        }
+    }
+
+    #[test]
+    fn broken_diskyignore_in_the_scan_root_stops_cleanup_too() {
+        let sb = Sandbox::new();
+        sb.write("home/work/.diskyignore", "*\n");
+        sb.filled("home/work/proj/node_modules");
+        sb.scan("home/work");
+        let out = sb.run(&["--apply"], &[]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(sb.exists("home/work/proj/node_modules/big.js"));
+    }
+
+    #[test]
+    fn unsupported_flag_is_a_usage_error_and_deletes_nothing() {
+        for flag in ["*cache*", "relative/path", "!x"] {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.scan("home/work");
+            let out = sb.run(&["--apply"], &["--exclude", flag]);
+            assert_eq!(out.status.code(), Some(2), "{flag}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--exclude"));
+            assert!(sb.exists("home/work/proj/node_modules/big.js"), "{flag}");
+        }
+    }
+
+    #[test]
+    fn excluded_paths_do_not_use_up_the_limit() {
+        let sb = Sandbox::new();
+        fs::create_dir_all(sb.root.join("home/work/Vault/node_modules")).unwrap();
+        fs::write(
+            sb.root.join("home/work/Vault/node_modules/big.js"),
+            vec![0u8; 65536],
+        )
+        .unwrap();
+        sb.filled("home/work/small/node_modules");
+        sb.scan("home");
+        let v = sb.json(&[], &["--exclude", "Vault", "--limit", "1"]);
+        assert_eq!(
+            record_paths(&v),
+            [sb.root
+                .join("home/work/small/node_modules")
+                .display()
+                .to_string()],
+            "{v}"
+        );
+        assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{v}");
+    }
+
+    #[test]
+    fn pattern_that_matches_only_the_real_path_of_a_same_volume_link_keeps_the_path() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/real/Vault/proj/node_modules");
+            symlink(sb.root.join("home/real/Vault"), sb.root.join("home/alias")).unwrap();
+            // Scanned through the link: the snapshot never says "Vault".
+            let out = Command::new(disky_bin())
+                .args(["scan"])
+                .arg(sb.root.join("home/alias/proj"))
+                .arg("--db")
+                .arg(sb.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let v = sb.json(mode, &["--exclude", "Vault"]);
+            assert_eq!(v["kept"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert_eq!(v["kept"][0]["reason"], "excluded", "{label}: {v}");
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_effect(
+                &sb,
+                label,
+                mode,
+                &["home/real/Vault/proj/node_modules/big.js"],
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn human_table_says_which_pattern_and_where_it_came_from() {
+        let sb = Sandbox::new();
+        sb.write("home/.diskyignore", "Precious\n");
+        sb.filled("home/work/Precious/node_modules");
+        sb.scan("home");
+        let out = Command::new(disky_bin())
+            .env("HOME", sb.home())
+            .args(["cleanup", "--format", "text", "--snapshot"])
+            .arg(sb.db())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("excluded"), "{text}");
+        assert!(text.contains("\"Precious\""), "{text}");
+        assert!(text.contains(".diskyignore"), "{text}");
+        assert!(!text.contains("TOTAL"), "{text}");
+    }
+
+    #[test]
+    fn without_any_ignore_file_or_flag_nothing_changes() {
+        for (label, mode) in MODES {
+            let sb = Sandbox::new();
+            sb.filled("home/work/proj/node_modules");
+            sb.scan("home");
+            let v = sb.json(mode, &[]);
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["records"].as_array().unwrap().len(), 1, "{label}: {v}");
+            assert_effect(&sb, label, mode, &[], &["home/work/proj/node_modules"]);
+        }
+    }
+
+    #[test]
+    fn schema_documents_the_exclude_flag_and_reason() {
+        let v = run_json(&["schema"]);
+        let cleanup = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "cleanup")
+            .unwrap();
+        assert!(cleanup["args"]["exclude"].is_string());
+        let reasons = cleanup["kept_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "excluded"));
+        assert!(v["records"]["Kept"]["pattern"].is_string());
+        assert!(v["records"]["Kept"]["source"].is_string());
+    }
+}
+
+// --- relative paths in snapshots ----------------------------------------------
+//
+// Before this, `disky scan .` stored `./proj/node_modules`. `cleanup --apply`
+// run later from ANOTHER folder then deleted `other/proj/node_modules`, which
+// was never scanned.
+
+#[cfg(unix)]
+mod relative_paths {
+    use super::*;
+    use std::process::Output;
+
+    struct Two {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Two {
+        /// `scanned/proj/node_modules` and `other/proj/node_modules`.
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            for d in ["scanned", "other", "home"] {
+                let nm = root.join(d).join("proj/node_modules");
+                fs::create_dir_all(&nm).unwrap();
+                fs::write(nm.join("big.js"), vec![0u8; 4096]).unwrap();
+            }
+            Two { _tmp: tmp, root }
+        }
+        fn db(&self) -> PathBuf {
+            self.root.join("snap.db")
+        }
+        fn scan_from(&self, cwd: &str, arg: &str) {
+            let out = Command::new(disky_bin())
+                .current_dir(self.root.join(cwd))
+                .args(["scan", arg, "--db"])
+                .arg(self.db())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "scan: {out:?}");
+        }
+        fn cleanup_from(&self, cwd: &str, extra: &[&str]) -> Output {
+            Command::new(disky_bin())
+                .current_dir(self.root.join(cwd))
+                .env("HOME", self.root.join("home"))
+                .args(["cleanup", "--format", "json", "--snapshot"])
+                .arg(self.db())
+                .args(extra)
+                .output()
+                .unwrap()
+        }
+        fn exists(&self, rel: &str) -> bool {
+            self.root.join(rel).exists()
+        }
+    }
+
+    #[test]
+    fn scan_dot_stores_absolute_paths_so_cleanup_from_another_folder_hits_the_scanned_one() {
+        for apply in [&["--apply"][..], &["--apply", "--reversible"][..]] {
+            let t = Two::new();
+            t.scan_from("scanned", ".");
+            let out = t.cleanup_from("other", apply);
+            assert!(out.status.success(), "{out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                v["records"][0]["path"],
+                t.root
+                    .join("scanned/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str(),
+                "{v}"
+            );
+            assert!(v["kept"].as_array().unwrap().is_empty(), "{v}");
+            assert!(
+                !t.exists("scanned/proj/node_modules"),
+                "the scanned one goes"
+            );
+            assert!(t.exists("other/proj/node_modules/big.js"), "never scanned");
+            assert!(t.exists("home/proj/node_modules/big.js"));
+        }
+    }
+
+    #[test]
+    fn scan_with_a_relative_folder_and_dot_dot_stores_the_real_absolute_path() {
+        let t = Two::new();
+        // From `other`, `../scanned/proj` and `proj/../../scanned/proj` both mean
+        // the same folder; neither may be stored relative or with `..`.
+        for arg in ["../scanned/proj", "proj/../../scanned/proj"] {
+            t.scan_from("other", arg);
+            let out = t.cleanup_from("home", &[]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                v["records"][0]["path"],
+                t.root
+                    .join("scanned/proj/node_modules")
+                    .display()
+                    .to_string()
+                    .as_str(),
+                "{arg}: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_stores_the_absolute_root_in_the_snapshot() {
+        let t = Two::new();
+        t.scan_from("scanned", ".");
+        let out = Command::new(disky_bin())
+            .args(["stats", "--format", "json", "--snapshot"])
+            .arg(t.db())
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["record"]["scan_root"],
+            t.root.join("scanned").display().to_string().as_str(),
+            "{v}"
+        );
+    }
+
+    /// An old snapshot, as `disky scan .` 0.12 wrote it: every path relative.
+    #[test]
+    fn a_relative_path_in_an_old_snapshot_is_kept_never_deleted_or_moved() {
+        for (label, mode) in [
+            ("dry-run", &[][..]),
+            ("apply", &["--apply"][..]),
+            ("apply --reversible", &["--apply", "--reversible"][..]),
+        ] {
+            let t = Two::new();
+            t.scan_from("scanned", ".");
+            let conn = duckdb::Connection::open(t.db()).unwrap();
+            let prefix = format!("{}/scanned", t.root.display());
+            conn.execute(
+                "UPDATE files SET path = '.' || substr(path, ?) WHERE starts_with(path, ?)",
+                duckdb::params![prefix.len() as i64 + 1, prefix],
+            )
+            .unwrap();
+            conn.execute("UPDATE scan_meta SET root = '.'", []).unwrap();
+            drop(conn);
+
+            let out = t.cleanup_from("other", mode);
+            assert!(out.status.success(), "{label}: {out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(v["records"].as_array().unwrap().is_empty(), "{label}: {v}");
+            assert_eq!(v["total_bytes"], 0, "{label}: {v}");
+            let k = &v["kept"][0];
+            assert_eq!(k["reason"], "relative_path", "{label}: {v}");
+            assert_eq!(k["path"], "./proj/node_modules", "{label}: {v}");
+            assert!(
+                k["detail"].as_str().unwrap().contains("Scan again"),
+                "{label}"
+            );
+            assert!(t.exists("other/proj/node_modules/big.js"), "{label}");
+            assert!(t.exists("scanned/proj/node_modules/big.js"), "{label}");
+            assert!(!t.exists("home/.Trash"), "{label}: nothing moved");
+        }
+    }
+}
+
 // --- cleanup and git ---------------------------------------------------------
 //
 // Every repository below lives in a new temporary folder and every git command

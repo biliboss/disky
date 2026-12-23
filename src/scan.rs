@@ -5,6 +5,7 @@ use jwalk::{Parallelism, WalkDir};
 use memchr::memrchr;
 use serde_json::json;
 use std::io::IsTerminal;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -109,11 +110,46 @@ pub struct ScanOutcome {
     pub bytes: u64,
 }
 
+/// The scan root as an absolute path, the way the snapshot stores it.
+///
+/// Why: a snapshot that stores `./proj/node_modules` is only meaningful from
+/// the folder it was made in. `cleanup` runs later, from anywhere, and a
+/// relative path would then name a different folder.
+///
+/// Lexical, like `std::path::absolute`: a relative root is joined to the
+/// working directory and `.` is dropped, but links are NOT resolved, because
+/// the cleanup link checks need the path as the user gave it. The one
+/// exception is `..`: the operating system resolves it on the real folder
+/// (`link/..` is the parent of where `link` leads), so the part before it is
+/// resolved the same way and the result never contains `..`. A root that
+/// cannot be resolved that way (`missing/..`) is an error.
+pub fn absolute_root(root: &str) -> std::io::Result<String> {
+    let given = Path::new(root);
+    let mut out = if given.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir()?
+    };
+    for component in given.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let real = std::fs::canonicalize(&out)?;
+                out = real.parent().map(Path::to_path_buf).unwrap_or(real);
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out.to_string_lossy().into_owned())
+}
+
 pub fn run(root: &str, db_path: &str) -> Result<ScanOutcome> {
     run_cancellable(root, db_path, Arc::new(AtomicBool::new(false)))
 }
 
 pub fn run_cancellable(root: &str, db_path: &str, cancel: Arc<AtomicBool>) -> Result<ScanOutcome> {
+    let root = absolute_root(root).map_err(|e| anyhow::anyhow!("cannot resolve {root}: {e}"))?;
+    let root = root.as_str();
     let conn = db::open(db_path)?;
     db::create_schema(&conn)?;
 
@@ -253,4 +289,75 @@ pub fn run_cancellable(root: &str, db_path: &str, cancel: Arc<AtomicBool>) -> Re
         entries: total,
         bytes,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn absolute_root_keeps_an_absolute_path_and_drops_dots_and_slashes() {
+        let (_tmp, root) = temp();
+        let given = format!("{}/./a//b/", root.display());
+        assert_eq!(
+            absolute_root(&given).unwrap(),
+            format!("{}/a/b", root.display())
+        );
+        assert_eq!(absolute_root("/").unwrap(), "/");
+    }
+
+    #[test]
+    fn absolute_root_joins_a_relative_root_to_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(absolute_root(".").unwrap(), cwd.display().to_string());
+        assert_eq!(
+            absolute_root("./proj/x").unwrap(),
+            cwd.join("proj/x").display().to_string()
+        );
+        assert!(Path::new(&absolute_root("proj").unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn absolute_root_does_not_resolve_a_link_in_the_root() {
+        let (_tmp, root) = temp();
+        std::fs::create_dir_all(root.join("real/proj")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        let given = format!("{}/alias/proj", root.display());
+        assert_eq!(absolute_root(&given).unwrap(), given);
+    }
+
+    #[test]
+    fn dot_dot_is_resolved_on_the_real_folder_like_the_os_does() {
+        let (_tmp, root) = temp();
+        std::fs::create_dir_all(root.join("real/deep")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/deep"), root.join("elsewhere/link")).unwrap();
+        // `link/..` is the parent of where `link` leads: `real`, not `elsewhere`.
+        let given = format!("{}/elsewhere/link/..", root.display());
+        assert_eq!(
+            absolute_root(&given).unwrap(),
+            root.join("real").display().to_string()
+        );
+        // The same, spelled with a plain folder.
+        let plain = format!("{}/real/deep/../deep", root.display());
+        assert_eq!(
+            absolute_root(&plain).unwrap(),
+            root.join("real/deep").display().to_string()
+        );
+        // No `..` is ever stored.
+        assert!(!absolute_root(&given).unwrap().contains(".."));
+    }
+
+    #[test]
+    fn dot_dot_after_a_missing_folder_is_an_error() {
+        let (_tmp, root) = temp();
+        let given = format!("{}/missing/..", root.display());
+        assert!(absolute_root(&given).is_err());
+    }
 }

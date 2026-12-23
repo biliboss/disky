@@ -205,8 +205,17 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             limit,
             apply,
             reversible,
+            exclude,
         } => {
             let conn = open_snapshot(&snapshot)?;
+            // Read the ignore files first: if one cannot be read, nothing is
+            // listed and nothing is deleted.
+            // A relative root (an old snapshot) means nothing from here: the
+            // candidates are all kept as `relative_path`, so read only HOME's file.
+            let scan_root = db::read_scan_meta(&conn)
+                .map(|m| std::path::PathBuf::from(m.root))
+                .filter(|root| root.is_absolute());
+            let rules = disky::ignore::Exclusions::load(scan_root.as_deref(), &exclude)?;
             let targets: Vec<String> = if target.is_empty() {
                 cleanup::default_target_names()
                     .into_iter()
@@ -215,7 +224,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             } else {
                 target
             };
-            let listing = cleanup::list(&conn, &targets, limit)?;
+            let listing = cleanup::list(&conn, &targets, limit, &rules)?;
             let mut hits = listing.hits;
             let mut kept = listing.kept;
             let not_inspected = listing.not_inspected;
@@ -225,7 +234,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 } else {
                     cleanup::ApplyMode::Delete
                 };
-                let applied = cleanup::apply(&hits, mode)?;
+                let applied = cleanup::apply(&hits, mode, &rules)?;
                 // A path skipped at delete time is reported as kept, not as a
                 // candidate: it must not count in the totals.
                 hits.retain(|h| !applied.kept.iter().any(|k| k.path == h.path));

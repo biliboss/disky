@@ -326,12 +326,18 @@ fn resolve(dir: &Path) -> Result<Vec<PathBuf>, Usage> {
 /// The other direction needs no code here: every path a process holds under
 /// the prefix is also stored without it (see `PathSet`).
 #[cfg(target_os = "macos")]
-fn data_volume_twin(real: &Path) -> Option<PathBuf> {
+pub(crate) fn data_volume_twin(real: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let twin = without_data_volume(real)?;
     let a = std::fs::metadata(real).ok()?;
     let b = std::fs::metadata(&twin).ok()?;
     (a.dev() == b.dev() && a.ino() == b.ino()).then_some(twin)
+}
+
+/// Nothing to add off macOS: no path has a second spelling like that.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn data_volume_twin(_real: &Path) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(target_os = "macos")]

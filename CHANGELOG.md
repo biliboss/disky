@@ -150,8 +150,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   the dry run and for both `--apply` modes: git is asked when listing (once per
   repository for all the candidates in it) and again, fresh, right before each
   delete or move. A candidate that goes through a same-volume link is checked
-  at its real path. The checks run in this order: links, git, then the
-  process table, because git is much cheaper; `--limit` still counts
+  at its real path. The checks run in this order: links, exclusions,
+  git, then the process table, because git is much cheaper; `--limit` still counts
   candidates only. The folder name is matched by the disk, not by text: git's
   pathspec is case sensitive, so on a case-insensitive volume (the macOS
   default) a folder tracked as `Build/a.js` but called `build` on the disk
@@ -164,6 +164,20 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   same way. Git is run with its own safety options and without the
   `GIT_*` variables of the environment, so a hostile repository's `.git/config`
   (for example `core.fsmonitor`) cannot run a program during the check.
+- **Security:** `disky cleanup --apply` could delete a folder that was never
+  scanned. `disky scan .` stored paths such as `./proj/node_modules`, and a
+  later `disky cleanup --apply` run from ANOTHER folder removed
+  `other/proj/node_modules` instead. Now `disky scan` turns its folder into an
+  absolute path before it walks and stores that, so a snapshot means the same
+  thing wherever you use it. Links in the folder you give are not resolved
+  (the cleanup link checks need the path as you typed it); `.` is dropped, and
+  `..` is resolved the way the operating system does, on the real folder, so
+  no `..` is ever stored. And `cleanup` never deletes or moves a relative path
+  that an old snapshot still holds: it keeps it as `relative_path`, with a
+  detail that says to scan again. Snapshots made by older versions with a
+  relative folder need one new scan. `disky diff` of an old relative snapshot
+  against a new one lists everything as added and removed, because the paths
+  no longer match.
 - `disky cleanup` no longer deletes or moves a folder that a running program
   is using. A `node_modules` with a process working inside it, or a cache
   folder (such as uv's `archive-v0`) with a program running from an
@@ -209,6 +223,53 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 - TUI name truncation keeps a name that fits its column exactly.
 
 ### Added
+- `disky cleanup` now respects `.diskyignore` (it never called the loader
+  before, so a folder you listed there could still be deleted). Patterns are
+  read from the scan root and every folder up to `$HOME`, plus
+  `$HOME/.diskyignore` even for a scan outside HOME. A pattern is a part of a
+  folder name, as before; a line with a `/` (`~/Library/Caches/Foo`, or an
+  absolute path) names one folder, with `~` meaning HOME. A candidate that
+  matches, is inside a match, or holds a match is kept, because deleting the
+  parent would delete the excluded child. Dry run, `--apply` and
+  `--apply --reversible` all honour it, at listing and again right before each
+  delete (the ignore files are read again then, so one added in between holds).
+- `disky cleanup` also reads the `.diskyignore` of every folder BETWEEN the
+  scan root and a candidate. With `work/proj/.diskyignore` saying
+  `node_modules`, a scan of `work` keeps the `node_modules` under `work/proj`
+  and still lists the ones elsewhere. The file is read from the candidate's own
+  folder up (the path as listed and its real path), when listing and again
+  right before each delete. If such a file cannot be read, or has a line that
+  cannot be honoured, the candidates under it are kept (with a detail naming
+  the file) and the run goes on; a broken file at the scan root or in HOME
+  still stops the run. A file's rules look at the folders BELOW the folder that
+  holds it, never at that folder's own name or the ones above it. That is the
+  same for the scan root and the folders above it up to HOME. Two exceptions:
+  `$HOME/.diskyignore` looks at the whole path of a scan outside HOME, and
+  `--exclude` has no folder, so it looks at the whole path. A `.diskyignore`
+  inside a candidate is not read (it goes with the candidate).
+- Patterns match without case, on every platform: `Cache` keeps `cache`, and
+  `~/Work/Proj` keeps `~/work/proj`. A macOS volume is case-insensitive by
+  default, and keeping too much is the safe side. Not done: Unicode
+  normalisation (an `é` typed as one character does not match `e` plus a
+  combining accent), because it needs a new dependency; use a plain ASCII part
+  of the name.
+- Every candidate is compared with its canonical path (links resolved), always,
+  not only when a link was reported, and on macOS with its other name on the
+  data volume (`/System/Volumes/Data/Users/x` is `/Users/x`). So an
+  `--exclude` written with the real folder holds for a path reached through
+  `/tmp`, `/var` or a link.
+- Name patterns look at folders only: a name that happens to match a FILE
+  inside a candidate does not keep it. A path pattern may name a file
+  (`~/work/proj/node_modules/pkg/secrets.env`) and then keeps the folder that
+  holds it.
+- `disky cleanup --exclude <pattern>` (repeatable) adds patterns for one run.
+- New kept reason `excluded`, with `pattern` and `source` (the file, or
+  `--exclude`) fields and a `detail` sentence saying which pattern matched.
+- An ignore file that exists but cannot be read, or a line that cannot be
+  honoured (a glob `*`/`?`, a `!` negation, a relative path with `/`), stops
+  `cleanup` with an error before anything is listed or deleted: exit 3 for an
+  unreadable file, exit 2 for an unsupported line. The old loader dropped such
+  lines silently, which here would have deleted what you meant to keep.
 - `disky cleanup` JSON has a new field `not_inspected: {own, other}`: how many
   processes refused to be inspected (permission) when the process table was
   read. A folder used only by such a process is not seen as in use. When `own`
