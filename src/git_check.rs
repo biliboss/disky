@@ -756,6 +756,9 @@ pub struct Lookahead<'a> {
     paths: Vec<PathBuf>,
     answered: HashMap<usize, Finding>,
     timeout: Duration,
+    /// Ask what git neither tracks nor ignores ([`GitCheck::check_unignored_many`])
+    /// instead of what it tracks.
+    unignored: bool,
 }
 
 impl<'a> Lookahead<'a> {
@@ -766,6 +769,16 @@ impl<'a> Lookahead<'a> {
             paths,
             answered: HashMap::new(),
             timeout,
+            unignored: false,
+        }
+    }
+
+    /// Like [`Lookahead::new`], but each answer is what git neither tracks nor
+    /// ignores under the folder ([`GitCheck::check_unignored_many`]).
+    pub fn new_unignored(git: &'a GitCheck, paths: Vec<PathBuf>, timeout: Duration) -> Self {
+        Lookahead {
+            unignored: true,
+            ..Lookahead::new(git, paths, timeout)
         }
     }
 
@@ -779,10 +792,12 @@ impl<'a> Lookahead<'a> {
                 .filter(|i| !self.answered.contains_key(i))
                 .collect();
             let paths: Vec<PathBuf> = batch.iter().map(|i| self.paths[*i].clone()).collect();
-            for (i, finding) in batch
-                .into_iter()
-                .zip(self.git.check_many(&paths, self.timeout))
-            {
+            let findings = if self.unignored {
+                self.git.check_unignored_many(&paths, self.timeout)
+            } else {
+                self.git.check_many(&paths, self.timeout)
+            };
+            for (i, finding) in batch.into_iter().zip(findings) {
                 self.answered.insert(i, finding);
             }
         }

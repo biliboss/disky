@@ -1332,6 +1332,20 @@ pub fn list_with_git(
         all.iter().map(|h| h.path.clone().into()).collect(),
         git_check::DEFAULT_TIMEOUT,
     );
+    // `build` and `dist` are also asked what git neither tracks nor ignores
+    // (see `rebuild`), in batches like the tracked-files question; the other
+    // names are not asked, so their paths are not in this list.
+    let generic: Vec<usize> = (0..all.len())
+        .filter(|i| rebuild::is_generic_name(Path::new(&all[*i].path)))
+        .collect();
+    let mut unignored_answers = Lookahead::new_unignored(
+        git,
+        generic
+            .iter()
+            .map(|i| all[*i].path.clone().into())
+            .collect(),
+        git_check::DEFAULT_TIMEOUT,
+    );
     for (index, mut hit) in all.into_iter().enumerate() {
         if listing.hits.len() >= limit {
             break;
@@ -1382,9 +1396,12 @@ pub fn list_with_git(
             listing.kept.push(kept);
             continue;
         }
-        if let Some(kept) = unfinished_work(&hit, git) {
-            listing.kept.push(kept);
-            continue;
+        if let Ok(slot) = generic.binary_search(&index) {
+            let finding = unignored_answers.finding(slot, limit - listing.hits.len());
+            if let Some(kept) = keep::from_git(&hit.path, finding) {
+                listing.kept.push(kept);
+                continue;
+            }
         }
         let taken = snapshot.get_or_insert_with(|| {
             let taken = take_snapshot();

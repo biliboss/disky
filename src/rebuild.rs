@@ -106,8 +106,11 @@
 //!   so the check reads every `*.dist-info` in `site-packages` and requires
 //!   each one to be named in the files beside (the project itself, `pip`,
 //!   `setuptools` and `wheel` are allowed): a package nobody listed makes the
-//!   folder unknown, and the detail names it. Not seen: a package copied into
-//!   `site-packages` with no metadata.
+//!   folder unknown, and the detail names it. Then every other file or folder
+//!   in `site-packages` must be named by some installed package's own file list
+//!   (`RECORD`, or `top_level.txt`): a package copied in by hand, which `pip`
+//!   never saw, makes the folder unknown. A `.dist-info` with neither file does
+//!   too, because what it installed cannot be told from what was put there.
 //! * **`__pycache__`**: every file must be a `.pyc` whose `<module>.py` is
 //!   beside the folder. A `.pyc` whose source is gone cannot be recreated (it
 //!   is the only compiled copy of deleted code): `gone_for_ever`. An empty
@@ -953,6 +956,8 @@ fn check_python_packages(
             Err(e) => return Err(Doubt(format!("cannot read {}: {e}", site.display()))),
         };
         site_packages_seen = true;
+        let mut top_level: Vec<String> = Vec::new();
+        let mut claimed: BTreeSet<String> = BTreeSet::new();
         for entry in entries {
             let entry = entry.map_err(|e| Doubt(format!("cannot read {}: {e}", site.display())))?;
             let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -963,7 +968,38 @@ fn check_python_packages(
                 installed.insert(normalise_python_name(
                     stem.split('-').next().unwrap_or(stem),
                 ));
+                claimed.insert(file_name.clone());
+                match names_an_installed_package_owns(&entry.path()) {
+                    Ok(Some(owned)) => claimed.extend(owned),
+                    Ok(None) => {
+                        return Ok(Checked::Fail(format!(
+                            "{file_name} has no RECORD or top_level.txt, so what it installed cannot be told from files put there by hand"
+                        )))
+                    }
+                    Err(why) => return Err(Doubt(why)),
+                }
+            } else {
+                top_level.push(file_name);
             }
+        }
+        // Something in site-packages that no installed package's own file
+        // list names was put there by hand (copied in, `pip` never saw it).
+        let stray: Vec<&String> = top_level
+            .iter()
+            .filter(|n| !claimed.contains(*n) && !VENV_OWN_FILES.contains(&n.as_str()))
+            .collect();
+        if !stray.is_empty() {
+            let shown: Vec<&str> = stray.iter().take(5).map(|s| s.as_str()).collect();
+            return Ok(Checked::Fail(format!(
+                "{}{} in {} but no installed package lists it (copied in by hand?)",
+                shown.join(", "),
+                if stray.len() > shown.len() {
+                    format!(" and {} more", stray.len() - shown.len())
+                } else {
+                    String::new()
+                },
+                site.display()
+            )));
         }
     }
     if !site_packages_seen {
@@ -991,6 +1027,53 @@ fn check_python_packages(
         installed.len(),
         lists.join(", ")
     )))
+}
+
+/// Files a virtual environment makes for itself in `site-packages`, listed in
+/// no package's `RECORD`.
+const VENV_OWN_FILES: [&str; 4] = [
+    "__pycache__",
+    "_virtualenv.py",
+    "_virtualenv.pth",
+    "distutils-precedence.pth",
+];
+
+/// The top-level names (files and folders of `site-packages`) one installed
+/// package says it owns: the first part of each path in its `RECORD`, and the
+/// lines of `top_level.txt`. `None` when it has neither.
+fn names_an_installed_package_owns(info: &Path) -> Result<Option<Vec<String>>, String> {
+    let mut owned: Vec<String> = Vec::new();
+    let mut found = false;
+    for (file, is_record) in [("RECORD", true), ("top_level.txt", false)] {
+        let path = info.join(file);
+        let text = match fs::read(&path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        found = true;
+        for line in text.lines() {
+            // RECORD is CSV: `path,hash,size`; a path with a comma is quoted.
+            let entry = if is_record {
+                match line.strip_prefix('"') {
+                    Some(quoted) => quoted.split("\",").next().unwrap_or(quoted),
+                    None => line.split(',').next().unwrap_or(line),
+                }
+            } else {
+                line.trim()
+            };
+            let first = entry.split('/').next().unwrap_or(entry);
+            if first.is_empty() || first == ".." {
+                continue;
+            }
+            owned.push(first.to_string());
+            // A `top_level.txt` name is a module: its file may be `name.py`.
+            if !is_record {
+                owned.push(format!("{first}.py"));
+            }
+        }
+    }
+    Ok(found.then_some(owned))
 }
 
 /// The project's own name from `pyproject.toml` (an editable install puts it
@@ -1411,21 +1494,27 @@ mod tests {
                 t.file(&format!("{inside}/mod.cpython-311.pyc"), "x");
             }
             Some(Check::PythonPackagesListed) => {
-                t.dir(&format!(
-                    "{inside}/lib/python3.11/site-packages/requests-2.0.dist-info"
-                ));
-                t.dir(&format!(
-                    "{inside}/lib/python3.11/site-packages/pip-24.0.dist-info"
-                ));
+                let site = format!("{inside}/lib/python3.11/site-packages");
+                installed_package(t, &site, "requests-2.0");
+                installed_package(t, &site, "pip-24.0");
                 if skip == "<hand-installed>" {
-                    t.dir(&format!(
-                        "{inside}/lib/python3.11/site-packages/numpy-1.0.dist-info"
-                    ));
+                    installed_package(t, &site, "numpy-1.0");
                 }
             }
             None => {}
         }
         t.path(&inside)
+    }
+
+    /// What `pip` leaves: `<name>-<version>.dist-info` with a `RECORD` that
+    /// names the package's own folder and the `RECORD` itself.
+    fn installed_package(t: &Tree, site: &str, name_version: &str) {
+        let module = name_version.split('-').next().unwrap();
+        t.file(&format!("{site}/{module}/__init__.py"), "x");
+        t.file(
+            &format!("{site}/{name_version}.dist-info/RECORD"),
+            &format!("{module}/__init__.py,sha256=x,1\n{name_version}.dist-info/RECORD,,\n"),
+        );
     }
 
     fn judge_path(p: &Path) -> Verdict {
@@ -1727,8 +1816,65 @@ mod tests {
         t.file(&format!("{rel}/pyvenv.cfg"), "home = /usr/bin\n");
         t.dir(&format!("{rel}/lib/python3.12/site-packages"));
         for p in packages {
-            t.dir(&format!("{rel}/lib/python3.12/site-packages/{p}.dist-info"));
+            installed_package(t, &format!("{rel}/lib/python3.12/site-packages"), p);
         }
+    }
+
+    fn locked_project(t: &Tree) {
+        t.file("p/pyproject.toml", "[project]\nname = \"proj\"\n")
+            .file(
+                "p/uv.lock",
+                "version = 1\n[[package]]\nname = \"requests\"\n",
+            );
+    }
+
+    #[test]
+    fn a_package_copied_into_site_packages_by_hand_makes_the_venv_unknown() {
+        let t = Tree::new();
+        locked_project(&t);
+        venv(&t, "p/.venv", &["requests-2.0"]);
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+        // A folder and a lone module nobody installed.
+        t.file(
+            "p/.venv/lib/python3.12/site-packages/mything/__init__.py",
+            "x",
+        );
+        assert_unknown(t.judge("p/.venv"), "mything");
+        assert_unknown(t.judge("p/.venv"), "copied in by hand");
+        fs::remove_dir_all(t.path("p/.venv/lib/python3.12/site-packages/mything")).unwrap();
+        t.file("p/.venv/lib/python3.12/site-packages/helper.py", "x");
+        assert_unknown(t.judge("p/.venv"), "helper.py");
+    }
+
+    #[test]
+    fn what_a_venv_makes_for_itself_and_pycache_are_not_stray() {
+        let t = Tree::new();
+        locked_project(&t);
+        venv(&t, "p/.venv", &["requests-2.0"]);
+        let site = "p/.venv/lib/python3.12/site-packages";
+        t.file(&format!("{site}/_virtualenv.py"), "x")
+            .file(&format!("{site}/_virtualenv.pth"), "x")
+            .file(&format!("{site}/distutils-precedence.pth"), "x")
+            .file(&format!("{site}/__pycache__/a.pyc"), "x");
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
+    }
+
+    #[test]
+    fn a_dist_info_with_no_file_list_makes_the_venv_unknown() {
+        let t = Tree::new();
+        locked_project(&t);
+        venv(&t, "p/.venv", &["requests-2.0"]);
+        fs::remove_file(
+            t.path("p/.venv/lib/python3.12/site-packages/requests-2.0.dist-info/RECORD"),
+        )
+        .unwrap();
+        assert_unknown(t.judge("p/.venv"), "no RECORD or top_level.txt");
+        // A top_level.txt names what it owns instead.
+        t.file(
+            "p/.venv/lib/python3.12/site-packages/requests-2.0.dist-info/top_level.txt",
+            "requests\n",
+        );
+        assert!(matches!(t.judge("p/.venv"), Verdict::Rebuilt(_)));
     }
 
     #[test]

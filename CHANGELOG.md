@@ -156,7 +156,9 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   `yarn.lock`) and that manager's own file inside, and no `patches/` folder;
   `target` needs `Cargo.toml` beside it and cargo's marker inside (or a Maven
   `pom.xml`); a virtual environment needs `pyvenv.cfg`, a lock or a pinned
-  requirements file beside it, and every installed package listed there;
+  requirements file beside it, every installed package listed there, and
+  nothing in `site-packages` that no package's own file list (`RECORD`) names
+  (a package copied in by hand);
   `__pycache__` needs a `.py` for each `.pyc`; `.next` needs `package.json`
   and Next's own files; `.pytest_cache` needs its own marker; `build` and
   `dist` (generic names) need a tool's own file (Gradle, CMake, Meson, a

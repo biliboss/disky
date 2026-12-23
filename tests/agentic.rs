@@ -3821,9 +3821,14 @@ mod cleanup_labels {
             .unwrap();
         fs::create_dir_all(sb.path("py/.venv/lib/python3.12/site-packages/numpy-1.0.dist-info"))
             .unwrap();
+        // A venv where everything pip installed is listed, plus a module
+        // somebody copied into site-packages.
+        venv_with_requests(sb, "py2");
+        sb.big("py2/.venv/lib/python3.12/site-packages/mything/__init__.py");
         // Bytecode whose source is gone.
         sb.file("lost/__pycache__/gone.cpython-311.pyc", "only copy");
         vec![
+            ("py2/.venv", "unknown_origin"),
             ("nolock/node_modules", "unknown_origin"),
             ("wrongmgr/node_modules", "unknown_origin"),
             ("patched/node_modules", "unknown_origin"),
@@ -3842,13 +3847,35 @@ mod cleanup_labels {
         ]
     }
 
+    /// A uv project whose `.venv` holds exactly what `uv.lock` lists, with the
+    /// file list pip/uv leave behind.
+    fn venv_with_requests(sb: &Sandbox, rel: &str) {
+        let site = format!("{rel}/.venv/lib/python3.12/site-packages");
+        sb.file(
+            &format!("{rel}/pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .file(
+            &format!("{rel}/uv.lock"),
+            "version = 1\n[[package]]\nname = \"requests\"\n",
+        )
+        .file(&format!("{rel}/.venv/pyvenv.cfg"), "home = /usr/bin\n")
+        .big(&format!("{site}/requests/__init__.py"))
+        .file(
+            &format!("{site}/requests-2.0.dist-info/RECORD"),
+            "requests/__init__.py,,\nrequests-2.0.dist-info/RECORD,,\n",
+        );
+    }
+
     fn good(sb: &Sandbox) -> Vec<&'static str> {
+        venv_with_requests(sb, "py3");
         npm_project(sb, "app");
         cargo_project(sb, "rust");
         python_package(sb, "py_ok/pkg");
         next_app(sb, "site");
         vec![
             "app/node_modules",
+            "py3/.venv",
             "rust/target",
             "py_ok/pkg/__pycache__",
             "site/.next",
