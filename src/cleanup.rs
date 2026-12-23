@@ -9,7 +9,7 @@ use crate::keep::{self, Below, Checked, Kept};
 use crate::rebuild::{self, Rebuild, UserData, Verdict};
 use anyhow::Result;
 use duckdb::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Built-in target categories. Each maps to one or more directory basenames.
@@ -66,7 +66,7 @@ pub fn default_target_names() -> Vec<&'static str> {
     TARGETS.iter().map(|(name, _)| *name).collect()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupHit {
     pub category: String,
     pub path: String,
@@ -1238,7 +1238,7 @@ pub struct Listing {
 /// use, so the caller says so when `own` is not zero: those are processes of
 /// the user running cleanup. The other users' ones are expected without root
 /// and are only counted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotInspectedCount {
     pub own: usize,
     pub other: usize,

@@ -253,7 +253,7 @@ use std::time::{Duration, SystemTime};
 const RULES_TOML: &str = include_str!("rebuild_rules.toml");
 
 /// What cleanup knows about how a folder came to be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Label {
     Rebuilt,
@@ -274,7 +274,7 @@ impl Label {
 /// The answer for a candidate that may be deleted: how it comes back.
 /// Serialised flat into the cleanup record (`label`, `rebuild_command`,
 /// `evidence`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rebuild {
     /// Always [`Label::Rebuilt`].
     pub label: Label,
