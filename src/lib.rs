@@ -15,6 +15,7 @@ pub mod filter;
 pub mod guard;
 pub mod ignore;
 pub mod in_use;
+pub mod keep;
 pub mod pattern;
 pub mod policy;
 pub mod predict;
