@@ -100,10 +100,25 @@ exists above, broken or refused repository, timeout 30 s, path inside a `.git`
 directory or bare repository, unreadable folder): kept, never free. No `.git`
 above and none inside: git is not even run. The detail carries count, one
 example and the repo. Git is run (no crate: `git2` needs a C build, `gix` is
-huge) as `git --no-pager --no-optional-locks --literal-pathspecs -c
-core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.allow=never
-ls-files -z --cached -- <paths>` in the repo folder, stdin null, own process
-group killed on timeout, all `GIT_*` variables removed. **Security: the
+huge) as `git --no-pager --no-optional-locks -c core.fsmonitor=false -c
+core.hooksPath=/dev/null -c protocol.allow=never ls-files -z --cached --
+:(literal,icase)<path>…` in the repo folder, stdin null, own process group
+killed on timeout, all `GIT_*` variables removed. **Names are matched by the
+disk, not by text:** a git pathspec is case SENSITIVE even with
+`core.ignorecase=true` (index `Build/a.js`, disk `build` → plain
+`-- build` prints nothing → the folder looked free and was deleted; after a
+case-only rename, or with any parent folder whose case differs, on the macOS
+default volume). So the pathspec is `:(literal,icase)` (`literal` keeps `*`,
+`[`, `?`, leading `:` plain; the global `--literal-pathspecs` would turn all
+magic off, so it is NOT used), and each returned entry is assigned to an asked
+folder by following its folders on the disk and comparing device + inode
+(`Ownership`), so a case-sensitive disk with a tracked `Build` and an
+untracked `build` keeps both answers. `icase` folds ASCII only and Unicode has
+NFC/NFD: when any asked folder has a non-ASCII relative path the whole index
+of that repo is read (no pathspec) and decided the same way by the disk
+(about +30 ms per call on a 60 000-file repo). Residual: an ASCII folder
+name that the volume equates with a non-ASCII index spelling (Kelvin sign for
+`k`) is not found. **Security: the
 scanned repo is untrusted.** Plain `git ls-files` runs `core.fsmonitor` from
 `.git/config` (verified on git 2.53; `git status` also runs `filter.*.clean`),
 so never add `status`/`diff` here. Tests prove it with a hostile config and

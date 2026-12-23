@@ -45,10 +45,39 @@
 //! By running the `git` program, not through a crate: `git2` needs libgit2
 //! (a C build on every platform) and `gix` is a very large dependency tree,
 //! for one question git answers in a few milliseconds. The question is
-//! `git ls-files -z --cached -- <path>…`, run in the folder holding the `.git`
-//! that was found, and all candidates in one repository are asked in one call.
-//! The output is read as a stream (bytes up to NUL, so no file name is odd
-//! enough to break it) and each entry is checked on the disk.
+//! `git ls-files -z --cached -- :(literal,icase)<path>…`, run in the folder
+//! holding the `.git` that was found, and all candidates in one repository are
+//! asked in one call. The output is read as a stream (bytes up to NUL, so no
+//! file name is odd enough to break it).
+//!
+//! **Names are matched by the disk, not by their text.** A git pathspec is
+//! case SENSITIVE (even with `core.ignorecase=true`), so on a case-insensitive
+//! volume (the macOS default) a plain `-- build` finds nothing when the index
+//! says `Build/a.js`, and the same for a parent folder whose case differs
+//! (after a case-only rename, git keeps the old spelling in the index). So:
+//!
+//! 1. The pathspec carries the `icase` magic (and `literal`, so `*`, `[`, `?`
+//!    and a leading `:` in a name stay plain characters; `--literal-pathspecs`
+//!    cannot be used, it turns all magic off). It finds every entry whose name
+//!    equals the folder's ignoring ASCII case. That is a superset.
+//! 2. Whether an entry is inside an asked folder is decided on the disk: its
+//!    folders are followed on the disk and compared with the asked folders by
+//!    device and inode. `Build/a.js` is inside `build` when the volume makes
+//!    them one folder; on a case-sensitive disk with both a tracked `Build`
+//!    and an untracked `build`, each keeps its own answer. An entry whose file
+//!    is not on the disk is not counted, and if the disk cannot say (for
+//!    example a permission error) the entry is counted for every folder asked.
+//! 3. `icase` folds ASCII only, and the same name can be written two ways in
+//!    Unicode (NFC and NFD; git's `core.precomposeunicode` stores NFC while
+//!    the disk may hold NFD). When any asked folder has a name that is not
+//!    plain ASCII, git is not trusted to say "nothing": the whole index of
+//!    that repository is read (`ls-files -z --cached`, no pathspec) and every
+//!    entry is decided by the disk as in 2. Cost: one pass over the index
+//!    (git needs about 20 ms for 60 000 entries; 50 candidates in such a repo
+//!    took 0.33 s instead of 0.25 s to list and 9.3 s instead of 7.8 s to
+//!    `--apply`, dev build) plus one `stat` per distinct
+//!    folder of the index, and one per entry only for entries under an asked
+//!    folder. Plain ASCII names never pay it.
 //!
 //! # Security
 //!
@@ -59,7 +88,7 @@
 //!
 //! * `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.allow=never`
 //!   on the command line, which beats any repository config;
-//! * `--no-pager --no-optional-locks --literal-pathspecs`;
+//! * `--no-pager --no-optional-locks`;
 //! * every `GIT_*` variable of the environment removed (`GIT_DIR`,
 //!   `GIT_INDEX_FILE`, `GIT_WORK_TREE`, `GIT_EXTERNAL_DIFF`, `GIT_CONFIG_*`…
 //!   would send the question to another repository or run something), then
@@ -75,9 +104,11 @@
 //!
 //! # Limits
 //!
-//! * Case-insensitive file systems: git matches the folder name against the
-//!   index ignoring case; an entry that cannot be matched back to a folder is
-//!   counted for every folder asked in that call (more cautious, never less).
+//! * `icase` folds ASCII only. A folder whose own name is ASCII but which a
+//!   volume treats as equal to a differently spelled, non-ASCII name in the
+//!   index (the Kelvin sign `K` for `k`, the long `ſ` for `s`) is not found:
+//!   exotic, and it would need a whole-index read for every candidate on a
+//!   case-insensitive volume.
 //! * A file tracked in a *parent* repository but inside a nested repository
 //!   (not a submodule) is not seen: the nearest repository is the one asked.
 //! * Reading the whole nested tree costs a directory walk per candidate (the
@@ -88,6 +119,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -243,7 +275,6 @@ impl GitCheck {
             .args([
                 "--no-pager",
                 "--no-optional-locks",
-                "--literal-pathspecs",
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -275,13 +306,30 @@ impl GitCheck {
                 }
             }
         }
-        let index_of: HashMap<&Path, usize> =
-            relatives.iter().enumerate().map(|(i, r)| (*r, i)).collect();
+        // Which asked folder is which, by what is on the disk (device + inode).
+        let mut asked: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+        for (i, real) in reals.iter().enumerate() {
+            match std::fs::metadata(real) {
+                Ok(meta) => asked.entry((meta.dev(), meta.ino())).or_default().push(i),
+                Err(e) => return unknown_all(format!("cannot read {}: {e}", real.display())),
+            }
+        }
 
+        // Plain ASCII names: ask git about those folders only, ignoring case
+        // (the volume may). Any other name: git's own folding (ASCII only) and
+        // the normalization of Unicode cannot be trusted to say "nothing", so
+        // read the whole index and decide each entry by the disk.
+        let whole_index = relatives
+            .iter()
+            .any(|r| !r.as_os_str().as_bytes().is_ascii());
         let mut command = self.command(repo, std::env::vars_os().map(|(name, _)| name));
         command.args(["ls-files", "-z", "--cached", "--"]);
-        for rel in &relatives {
-            command.arg(rel);
+        if !whole_index {
+            for rel in &relatives {
+                let mut spec = OsString::from(":(literal,icase)");
+                spec.push(rel);
+                command.arg(spec);
+            }
         }
 
         #[derive(Default, Clone)]
@@ -290,29 +338,20 @@ impl GitCheck {
             example: Option<PathBuf>,
         }
         let mut tallies = vec![Tally::default(); reals.len()];
+        let mut ownership = Ownership::new(repo, asked);
         let ran = run_streaming(command, &self.program, deadline, &mut |entry| {
             let entry = Path::new(OsStr::from_bytes(entry));
-            // Which of the asked folders is this entry under?
-            let mut owners: Vec<usize> = entry
-                .ancestors()
-                .filter_map(|a| index_of.get(a).copied())
-                .collect();
-            if owners.is_empty() {
-                // Cannot be matched back (case-insensitive file system):
-                // count it for every folder asked, never for fewer.
-                owners = (0..reals.len()).collect();
-            }
-            let on_disk = match std::fs::symlink_metadata(repo.join(entry)) {
-                Ok(_) => true,
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            let owners = match ownership.owners(entry) {
+                Owners::Gone => return,
+                Owners::Of(owners) => owners,
+                // Cannot be told: count it for every folder asked, never for fewer.
+                Owners::Unknown => (0..reals.len()).collect(),
             };
-            if on_disk {
-                for i in owners {
-                    tallies[i].count += 1;
-                    tallies[i]
-                        .example
-                        .get_or_insert_with(|| entry.to_path_buf());
-                }
+            for i in owners {
+                tallies[i].count += 1;
+                tallies[i]
+                    .example
+                    .get_or_insert_with(|| entry.to_path_buf());
             }
         });
         if let Err(why) = ran {
@@ -332,13 +371,113 @@ impl GitCheck {
     }
 }
 
+/// Which asked folder holds an index entry.
+enum Owners {
+    /// The file is not on the disk (or a folder on its way is not): nothing
+    /// to lose.
+    Gone,
+    /// The asked folders (indexes into the call) that the entry is inside.
+    /// Empty: it is on the disk, but in none of them.
+    Of(Vec<usize>),
+    /// The disk would not say (permission, ...).
+    Unknown,
+}
+
+/// Decides, for each entry of a repository's index, which of the asked folders
+/// it is in. By the disk, not by the text of the name: the entry's folders are
+/// followed on the disk and compared with the asked folders by device and
+/// inode. So `Build/a.js` in the index is in the asked `build` exactly when
+/// the volume makes them one folder (case-insensitive, or a link), and on a
+/// case-sensitive disk with both `Build` and `build`, each keeps its own.
+struct Ownership<'a> {
+    repo: &'a Path,
+    asked: HashMap<(u64, u64), Vec<usize>>,
+    /// Folder (relative to the repository) -> what is known about it. Entries
+    /// of one folder come together, so most lookups hit.
+    folders: HashMap<PathBuf, Folder>,
+}
+
+#[derive(Clone)]
+enum Folder {
+    Gone,
+    Within(Vec<usize>),
+    Unknown,
+}
+
+impl<'a> Ownership<'a> {
+    fn new(repo: &'a Path, asked: HashMap<(u64, u64), Vec<usize>>) -> Self {
+        Ownership {
+            repo,
+            asked,
+            folders: HashMap::new(),
+        }
+    }
+
+    fn owners(&mut self, entry: &Path) -> Owners {
+        let within = match entry.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => self.folder(parent),
+            _ => Folder::Within(Vec::new()),
+        };
+        let owners = match within {
+            Folder::Gone => return Owners::Gone,
+            Folder::Unknown => return Owners::Unknown,
+            Folder::Within(owners) => owners,
+        };
+        // Not in any asked folder by its folders: the file itself is not
+        // looked at (the whole-index mode passes thousands of these). A
+        // submodule entry that is itself an asked folder is an empty,
+        // uninitialised folder, or holds a `.git` that the nested-repository
+        // check has already caught.
+        if owners.is_empty() {
+            return Owners::Of(owners);
+        }
+        match std::fs::symlink_metadata(self.repo.join(entry)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Owners::Gone,
+            Err(_) => Owners::Unknown,
+            Ok(_) => Owners::Of(owners),
+        }
+    }
+
+    fn folder(&mut self, rel: &Path) -> Folder {
+        if let Some(known) = self.folders.get(rel) {
+            return known.clone();
+        }
+        let above = match rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => self.folder(parent),
+            _ => Folder::Within(Vec::new()),
+        };
+        let found = match above {
+            Folder::Within(mut owners) => match std::fs::metadata(self.repo.join(rel)) {
+                Ok(meta) => {
+                    self.add_asked(&meta, &mut owners);
+                    Folder::Within(owners)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Folder::Gone,
+                Err(_) => Folder::Unknown,
+            },
+            other => other,
+        };
+        self.folders.insert(rel.to_path_buf(), found.clone());
+        found
+    }
+
+    fn add_asked(&self, meta: &std::fs::Metadata, owners: &mut Vec<usize>) {
+        if let Some(found) = self.asked.get(&(meta.dev(), meta.ino())) {
+            owners.extend(found);
+        }
+    }
+}
+
 /// Walks up from `real` to the nearest folder holding a `.git`. Anything that
 /// makes the answer "not a normal work tree" is an error here, which the
 /// caller turns into `Unknown`: a `.git` folder in the path, or a bare
 /// repository above.
 fn find_repo_above(real: &Path) -> Result<Above, String> {
     for ancestor in real.ancestors().skip(1) {
-        if ancestor.file_name() == Some(OsStr::new(".git")) {
+        let is_git_dir = ancestor
+            .file_name()
+            .is_some_and(|n| n.as_bytes().eq_ignore_ascii_case(b".git"));
+        if is_git_dir {
             return Err(format!(
                 "inside the git directory {}: that is the repository's own data",
                 ancestor.display()
@@ -1090,6 +1229,333 @@ mod tests {
         assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
     }
 
+    // --- case and Unicode: names are matched by the disk -------------------
+
+    /// True when the volume under `dir` treats `Probe` and `probe` as one name.
+    fn volume_ignores_case(dir: &Path) -> bool {
+        let probe = dir.join("case-probe");
+        fs::write(&probe, "").unwrap();
+        let same = dir.join("CASE-PROBE").exists();
+        fs::remove_file(&probe).unwrap();
+        same
+    }
+
+    /// Writes `rel` under `repo`, adds the file to the index, then makes the
+    /// folder `from` (first component of `rel`) be called `to` on the disk,
+    /// leaving the index with the old spelling, as a case-only rename does.
+    fn track_then_rename(lab: &Lab, repo: &Path, rel: &str, from: &str, to: &str) {
+        lab.file(&repo.join(rel), "1");
+        lab.git(repo, &["add", rel]);
+        fs::rename(repo.join(from), repo.join(to)).unwrap();
+    }
+
+    /// A folder tracked as `Build` and found on the disk as `build`, and one
+    /// whose PARENT differs in case, must be tracked on a volume that ignores
+    /// case. Runs for real on the macOS CI volume; the volume is asserted to
+    /// ignore case so the test cannot pass by silently doing nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_index_spelling_differs_in_case_from_the_disk() {
+        let lab = Lab::new();
+        assert!(
+            volume_ignores_case(&lab.root),
+            "this test needs a case-insensitive volume"
+        );
+        let git = GitCheck::new();
+
+        let repo = lab.repo("same-name");
+        track_then_rename(&lab, &repo, "Build/a.js", "Build", "build");
+        assert_eq!(
+            tracked(&git.check(&repo.join("build"), T)),
+            (1, "Build/a.js")
+        );
+
+        let repo = lab.repo("parent");
+        track_then_rename(&lab, &repo, "Proj/node_modules/a.js", "Proj", "proj");
+        assert_eq!(
+            tracked(&git.check(&repo.join("proj/node_modules"), T)),
+            (1, "Proj/node_modules/a.js")
+        );
+
+        // Asked in one call with a free one: each gets its own answer.
+        lab.file(&repo.join("other/node_modules/x"), "1");
+        let found = git.check_many(
+            &[
+                repo.join("other/node_modules"),
+                repo.join("proj/node_modules"),
+            ],
+            T,
+        );
+        assert_eq!(found[0], Finding::Clear);
+        assert_eq!(tracked(&found[1]).0, 1);
+
+        // A non-ASCII spelling goes through the whole-index mode.
+        let repo = lab.repo("unicode");
+        track_then_rename(&lab, &repo, "Ünï/build/a.js", "Ünï", "ünï");
+        assert_eq!(tracked(&git.check(&repo.join("ünï/build"), T)).0, 1);
+    }
+
+    /// The same two situations on a case-sensitive volume: `Build` tracked and
+    /// `build` untracked side by side are two folders with two answers, in one
+    /// call and asked alone, for the folder itself and for a parent.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn tracked_and_untracked_folders_that_differ_only_in_case_keep_their_own_answers() {
+        let lab = Lab::new();
+        assert!(
+            !volume_ignores_case(&lab.root),
+            "this test needs a case-sensitive volume"
+        );
+        let git = GitCheck::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("Build/a.js"), "1");
+        lab.file(&repo.join("build/b.js"), "1");
+        lab.file(&repo.join("Proj/node_modules/c.js"), "1");
+        lab.file(&repo.join("proj/node_modules/d.js"), "1");
+        lab.git(&repo, &["add", "Build", "Proj"]);
+
+        assert_eq!(
+            tracked(&git.check(&repo.join("Build"), T)),
+            (1, "Build/a.js")
+        );
+        assert_eq!(git.check(&repo.join("build"), T), Finding::Clear);
+        assert_eq!(tracked(&git.check(&repo.join("Proj/node_modules"), T)).0, 1);
+        assert_eq!(
+            git.check(&repo.join("proj/node_modules"), T),
+            Finding::Clear
+        );
+
+        let found = git.check_many(
+            &[
+                repo.join("build"),
+                repo.join("Build"),
+                repo.join("proj/node_modules"),
+                repo.join("Proj/node_modules"),
+            ],
+            T,
+        );
+        let kinds: Vec<bool> = found
+            .iter()
+            .map(|f| matches!(f, Finding::Tracked { .. }))
+            .collect();
+        assert_eq!(kinds, [false, true, false, true]);
+    }
+
+    /// Stands in for a volume that ignores case: `Build` in the index, the
+    /// real folder is `build`, and `Build` on the disk is a second name for it
+    /// (a link). The disk says they are one folder, so the files in
+    /// `Build/a.js` are lost with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_name_for_the_same_folder_on_the_disk_is_the_same_folder() {
+        let lab = Lab::new();
+        let git = GitCheck::new();
+
+        let repo = lab.repo("same-name");
+        track_then_rename(&lab, &repo, "Build/a.js", "Build", "build");
+        symlink("build", repo.join("Build")).unwrap();
+        assert_eq!(
+            tracked(&git.check(&repo.join("build"), T)),
+            (1, "Build/a.js")
+        );
+
+        let repo = lab.repo("parent");
+        track_then_rename(&lab, &repo, "Proj/node_modules/a.js", "Proj", "proj");
+        symlink("proj", repo.join("Proj")).unwrap();
+        assert_eq!(
+            tracked(&git.check(&repo.join("proj/node_modules"), T)),
+            (1, "Proj/node_modules/a.js")
+        );
+
+        // The folder it is NOT a name for stays clear, even in the same call.
+        lab.file(&repo.join("other/node_modules/x"), "1");
+        let found = git.check_many(
+            &[
+                repo.join("other/node_modules"),
+                repo.join("proj/node_modules"),
+            ],
+            T,
+        );
+        assert_eq!(found[0], Finding::Clear);
+        assert_eq!(tracked(&found[1]).0, 1);
+
+        // A name that is not a second name of the folder does not count, and
+        // neither does an index spelling with nothing on the disk.
+        let repo = lab.repo("elsewhere");
+        lab.file(&repo.join("Build/a.js"), "1");
+        lab.git(&repo, &["add", "Build"]);
+        fs::rename(repo.join("Build"), repo.join("Build-moved")).unwrap();
+        lab.file(&repo.join("build/b.js"), "1");
+        assert_eq!(git.check(&repo.join("build"), T), Finding::Clear);
+    }
+
+    /// Non-ASCII names: `icase` cannot fold them, so the whole index is read
+    /// and each entry is decided by the disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_name_for_a_folder_with_a_non_ascii_name_is_the_same_folder() {
+        let lab = Lab::new();
+        let git = GitCheck::new();
+        let repo = lab.repo("r");
+        track_then_rename(&lab, &repo, "Ünï/build/a.js", "Ünï", "ünï");
+        symlink("ünï", repo.join("Ünï")).unwrap();
+        assert_eq!(
+            tracked(&git.check(&repo.join("ünï/build"), T)),
+            (1, "Ünï/build/a.js")
+        );
+        // The other candidate in the same call stays clear.
+        lab.file(&repo.join("plain/build/x"), "1");
+        lab.file(&repo.join("öther/build/x"), "1");
+        let found = git.check_many(
+            &[
+                repo.join("plain/build"),
+                repo.join("öther/build"),
+                repo.join("ünï/build"),
+            ],
+            T,
+        );
+        assert_eq!(found[0], Finding::Clear);
+        assert_eq!(found[1], Finding::Clear);
+        assert_eq!(tracked(&found[2]).0, 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_ascii_folders_that_differ_in_case_or_in_unicode_form_are_different_folders() {
+        let lab = Lab::new();
+        let git = GitCheck::new();
+        let repo = lab.repo("r");
+        let nfc = "caf\u{e9}"; // é, one code point
+        let nfd = "cafe\u{301}"; // e + combining acute
+        assert!(
+            !repo.join(nfc).exists() && fs::create_dir(repo.join(nfc)).is_ok(),
+            "setup"
+        );
+        assert!(
+            fs::create_dir(repo.join(nfd)).is_ok(),
+            "this test needs a volume that tells NFC from NFD"
+        );
+        lab.file(&repo.join(nfc).join("build/a.js"), "1");
+        lab.file(&repo.join(nfd).join("build/b.js"), "1");
+        lab.file(&repo.join("\u{c9}t\u{e9}/build/c.js"), "1"); // Été
+        lab.file(&repo.join("\u{e9}t\u{e9}/build/d.js"), "1"); // été
+        lab.git(&repo, &["add", &format!("{nfc}/build"), "\u{c9}t\u{e9}"]);
+
+        let found = git.check_many(
+            &[
+                repo.join(nfc).join("build"),
+                repo.join(nfd).join("build"),
+                repo.join("\u{c9}t\u{e9}/build"),
+                repo.join("\u{e9}t\u{e9}/build"),
+            ],
+            T,
+        );
+        let kinds: Vec<bool> = found
+            .iter()
+            .map(|f| matches!(f, Finding::Tracked { .. }))
+            .collect();
+        assert_eq!(kinds, [true, false, true, false], "{found:?}");
+    }
+
+    /// A folder added from its NFD spelling is tracked whatever the platform
+    /// stores in the index (NFD bytes on Linux, NFC on macOS with
+    /// `core.precomposeunicode`): on macOS this is the NFC-index/NFD-disk
+    /// case.
+    #[test]
+    fn a_folder_with_a_decomposed_name_is_found_in_the_index() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        let nfd = "cafe\u{301}";
+        lab.file(&repo.join(nfd).join("build/a.js"), "1");
+        lab.git(&repo, &["add", &format!("{nfd}/build")]);
+        assert_eq!(
+            tracked(&GitCheck::new().check(&repo.join(nfd).join("build"), T)).0,
+            1
+        );
+    }
+
+    #[test]
+    fn folder_names_that_look_like_patterns_or_magic_stay_literal() {
+        let lab = Lab::new();
+        let git = GitCheck::new();
+        let repo = lab.repo("r");
+        // Tracked folders with odd names, each with a look-alike that is not.
+        let odd = ["a*b", "c?d", "[ef]", ":(top)x", ":x", "(y)", "sp ace\nline"];
+        let alike = ["axb", "cxd", "e", "x", "x2", "y", "sp ace line"];
+        for (tracked_name, alike_name) in odd.iter().zip(alike) {
+            lab.file(&repo.join(tracked_name).join("build/t.js"), "1");
+            lab.file(&repo.join(alike_name).join("build/u.js"), "1");
+            lab.git(
+                &repo,
+                &["add", "-f", "--", &format!(":(literal){tracked_name}")],
+            );
+        }
+        for (tracked_name, alike_name) in odd.iter().zip(alike) {
+            assert_eq!(
+                tracked(&git.check(&repo.join(tracked_name).join("build"), T)).0,
+                1,
+                "{tracked_name}"
+            );
+            assert_eq!(
+                git.check(&repo.join(alike_name).join("build"), T),
+                Finding::Clear,
+                "{alike_name}"
+            );
+        }
+        // All in one call.
+        let paths: Vec<PathBuf> = odd
+            .iter()
+            .chain(alike.iter())
+            .map(|n| repo.join(n).join("build"))
+            .collect();
+        let kinds: Vec<bool> = git
+            .check_many(&paths, T)
+            .iter()
+            .map(|f| matches!(f, Finding::Tracked { .. }))
+            .collect();
+        assert_eq!(
+            kinds,
+            [true; 7]
+                .iter()
+                .chain([false; 7].iter())
+                .copied()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ascii_names_are_asked_by_pathspec_and_other_names_by_the_whole_index() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("plain/build/a.js"), "1");
+        lab.file(&repo.join("ünï/build/a.js"), "1");
+        let log = lab.root.join("args.log");
+        let wrapper = script(
+            &lab,
+            "logging-git",
+            &format!(
+                "for a in \"$@\"; do echo \"$a\"; done >> {}\necho --- >> {}\nexec git \"$@\"",
+                log.display(),
+                log.display()
+            ),
+        );
+        let git = GitCheck::with_program(wrapper);
+        git.check(&repo.join("plain/build"), T);
+        git.check(&repo.join("ünï/build"), T);
+        let log = fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = log.split("---\n").filter(|c| !c.is_empty()).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].contains(":(literal,icase)plain/build"),
+            "{}",
+            calls[0]
+        );
+        assert!(!calls[0].contains("--literal-pathspecs"), "{}", calls[0]);
+        // The whole index: nothing after `--`.
+        assert!(calls[1].trim_end().ends_with("--"), "{}", calls[1]);
+        assert!(!calls[1].contains("build"), "{}", calls[1]);
+    }
+
     // --- security -------------------------------------------------------
 
     #[test]
@@ -1140,7 +1606,6 @@ mod tests {
         for needed in [
             "--no-pager",
             "--no-optional-locks",
-            "--literal-pathspecs",
             "core.fsmonitor=false",
             "core.hooksPath=/dev/null",
             "protocol.allow=never",

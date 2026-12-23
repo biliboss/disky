@@ -2357,6 +2357,127 @@ mod cleanup_git {
         }
     }
 
+    /// True when the volume under `dir` treats `Probe` and `probe` as one name.
+    fn volume_ignores_case(dir: &Path) -> bool {
+        let probe = dir.join("case-probe");
+        fs::write(&probe, "").unwrap();
+        let same = dir.join("CASE-PROBE").exists();
+        fs::remove_file(&probe).unwrap();
+        same
+    }
+
+    /// The index spells a folder (or its parent) with other letter case than
+    /// the disk does, as after a case-only rename: `Node_modules/a.js` or
+    /// `Proj/node_modules/a.js` tracked, `node_modules` / `proj` on the disk.
+    /// git's pathspec is case sensitive, so asking for the disk spelling finds
+    /// nothing: the folder looked free and `--apply` deleted tracked files.
+    /// Runs for real on the macOS CI volume, which ignores case; the volume is
+    /// asserted to, so the test cannot pass by doing nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_index_spelling_that_differs_in_case_keeps_the_folder_in_every_mode() {
+        for (label, mode) in MODES {
+            for (indexed, from, to) in [
+                ("Node_modules/a.js", "Node_modules", "node_modules"),
+                ("Proj/node_modules/a.js", "Proj", "proj"),
+            ] {
+                let lab = Lab::new();
+                assert!(
+                    volume_ignores_case(&lab.root),
+                    "this test needs a case-insensitive volume"
+                );
+                let repo = lab.repo("repo");
+                lab.file(&repo.join(indexed), "1");
+                lab.git(&repo, &["add", indexed]);
+                fs::rename(repo.join(from), repo.join(to)).unwrap();
+                let on_disk = repo.join(indexed.replacen(from, to, 1));
+                assert!(on_disk.exists(), "{label}/{indexed}");
+                lab.scan(&repo);
+
+                let v = lab.cleanup(mode);
+                let kept = only_kept(&v, &format!("{label}/{indexed}"), "git_tracked");
+                assert!(
+                    kept["detail"].as_str().unwrap().contains(indexed),
+                    "{label}/{indexed}: {kept}"
+                );
+                assert!(on_disk.exists(), "{label}/{indexed}: the file was deleted");
+            }
+        }
+    }
+
+    /// The same, on a volume that does not ignore case: the disk says whether
+    /// two spellings are one folder. Here `Proj` is a second name (a link) for
+    /// the real `proj`, which is what a case-insensitive volume does for
+    /// every folder.
+    #[test]
+    fn a_second_name_for_the_folder_keeps_it_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            lab.file(&repo.join("Proj/node_modules/a.js"), "1");
+            lab.git(&repo, &["add", "Proj/node_modules/a.js"]);
+            fs::rename(repo.join("Proj"), repo.join("proj")).unwrap();
+            symlink("proj", repo.join("Proj")).unwrap();
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(
+                repo.join("proj/node_modules/a.js").exists(),
+                "{label}: the file was deleted"
+            );
+        }
+    }
+
+    /// `Proj/node_modules` tracked and `proj/node_modules` untracked side by
+    /// side are two folders: the tracked one is kept, the other cleaned.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn folders_that_differ_only_in_case_are_told_apart_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            assert!(
+                !volume_ignores_case(&lab.root),
+                "this test needs a case-sensitive volume"
+            );
+            let repo = lab.repo("repo");
+            let tracked = repo.join("Proj/node_modules");
+            let free = repo.join("proj/node_modules");
+            lab.file(&tracked.join("a.js"), "1");
+            lab.file(&free.join("b.js"), "1");
+            lab.git(&repo, &["add", "Proj"]);
+            lab.scan(&repo);
+
+            let v = lab.cleanup(mode);
+            let kept = v["kept"].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{label}: {v}");
+            assert_eq!(kept[0]["reason"], "git_tracked", "{label}");
+            assert_eq!(kept[0]["path"], tracked.display().to_string().as_str());
+            let records = v["records"].as_array().unwrap();
+            assert_eq!(records.len(), 1, "{label}: {v}");
+            assert_eq!(records[0]["path"], free.display().to_string().as_str());
+            assert!(tracked.join("a.js").exists(), "{label}");
+            assert_eq!(free.exists(), mode.is_empty(), "{label}");
+        }
+    }
+
+    /// A folder with a decomposed (NFD) Unicode name that git tracks is kept.
+    /// On macOS git stores the NFC form while the disk keeps the NFD one.
+    #[test]
+    fn a_tracked_folder_with_a_decomposed_unicode_name_keeps_it_in_every_mode() {
+        for (label, mode) in MODES {
+            let lab = Lab::new();
+            let repo = lab.repo("repo");
+            let nm = repo.join("cafe\u{301}/node_modules");
+            lab.file(&nm.join("a.js"), "1");
+            lab.git(&repo, &["add", "cafe\u{301}"]);
+            lab.scan(&repo);
+            let v = lab.cleanup(mode);
+            only_kept(&v, label, "git_tracked");
+            assert!(nm.join("a.js").exists(), "{label}");
+        }
+    }
+
     #[test]
     fn a_tracked_candidate_does_not_use_up_the_limit() {
         let lab = Lab::new();

@@ -152,7 +152,16 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   delete or move. A candidate that goes through a same-volume link is checked
   at its real path. The checks run in this order: links, git, then the
   process table, because git is much cheaper; `--limit` still counts
-  candidates only. Git is run with its own safety options and without the
+  candidates only. The folder name is matched by the disk, not by text: git's
+  pathspec is case sensitive, so on a case-insensitive volume (the macOS
+  default) a folder tracked as `Build/a.js` but called `build` on the disk
+  (after a case-only rename, or with a parent folder whose case differs) would
+  look free. Git is asked ignoring case, and each entry is assigned to a
+  candidate by the folder it really is on the disk (device and inode); a
+  case-sensitive disk with a tracked `Build` and an untracked `build` keeps
+  both answers. When a candidate's path is not plain ASCII (Unicode forms NFC
+  and NFD differ) the whole index of that repository is read and decided the
+  same way. Git is run with its own safety options and without the
   `GIT_*` variables of the environment, so a hostile repository's `.git/config`
   (for example `core.fsmonitor`) cannot run a program during the check.
 - `disky cleanup` no longer deletes or moves a folder that a running program
