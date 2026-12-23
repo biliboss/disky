@@ -226,6 +226,7 @@ fn a_node_modules_made_by_pnpm_is_unknown_by_design() {
     let (rebuilt, kept) = w.cleanup();
     assert!(rebuilt.is_empty(), "{rebuilt:?}");
     assert!(kept.contains(&"app/node_modules".to_string()), "{kept:?}");
+    common::ran("real pnpm: a node_modules made by pnpm is unknown by design");
 }
 
 #[test]
