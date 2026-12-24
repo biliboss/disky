@@ -129,6 +129,49 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Added (carry out a plan: `disky apply`)
+- **`disky apply PLAN`** carries out a plan written by `disky plan --free` or
+  `disky cleanup --plan`, and writes a receipt. Without `--apply` it is a dry
+  run: every check runs, nothing is removed, no file is written. With `--apply`
+  it removes the folders, in the plan's order, or moves them to `~/.Trash` with
+  `--reversible` (not for a plan with a goal: the Trash frees no space). It never
+  asks anything.
+- **The plan is untrusted data, never permission.** The plan is read once (a
+  regular file, at most 32 MiB; a named pipe cannot hang it) and refused whole,
+  exit 2 and nothing touched, when any step is something disky would not list
+  itself: a name that is not a cleanup target, a protected place, `$HOME`, `/`, a
+  folder holding the plan or the folder it was made from, a step inside another
+  step, a relative path or `..`, an unknown field, a plan made on another host
+  or for another `$HOME` (plans now say so in `made_on`; a plan without it is
+  refused), a plan older than `--max-age` (default 7 days) or dated in the future.
+  Then every step goes through the same checks as `cleanup --path --apply`
+  (links, `.diskyignore` and `--exclude`, labels, git, running processes) right
+  before its own removal, through the same code, and is skipped with a reason
+  when one fails or when the folder changed since the plan (gone, another rebuild
+  command, many more files). A skipped, failed or half-removed step does not stop
+  the others. `rebuild_command` is shown and never run.
+- **A plan with a goal** reads the free space before each step and stops once the
+  goal is reached (the rest are `not_needed`). A goal that is missed is said with
+  the numbers and exits 8, a state: the receipt is on stdout and stderr is empty.
+- **The receipt** is a JSON Lines file written as the run goes (`begin`,
+  `step_started` flushed to disk before each removal, `step_finished`, `end`), so
+  a run killed at any moment leaves a file that says which folder was being
+  removed. It has the plan's path and SHA-256, times, versions, free space before
+  and after each step and in total, what was expected against what was measured,
+  how long the run waited for the space to show, every outcome and each rebuild
+  command. `--format json` prints it as one document. The file is never replaced,
+  is not allowed inside a folder the plan removes, and its room is reserved
+  before the first removal: if it cannot be written, nothing is removed (exit 3);
+  if a line cannot be written later the run stops and stderr says where.
+  `--receipt FILE` chooses it; default `receipts/` next to the snapshots.
+- **One run at a time** per `$HOME` (a second exits 6); a repeated run finds the
+  folders gone and does nothing.
+- `disky schema --receipt` prints the JSON Schema of the receipt
+  (`schema/receipt.schema.json`); plain `disky schema` has it under
+  `receipt_schema` and describes the command.
+- `cleanup --path --apply` removes each folder through one function with a last
+  gate before the removal; the output of cleanup did not change.
+
 ### Added (a plan to reach a free-space goal)
 - **`disky plan --free 30G`**: "I want about 30 GiB free on this volume". An
   ordered plan that deletes nothing and has no `--apply`. `--free` is the free
@@ -205,8 +248,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   usual report is printed as before and `cleanup --format json` does not
   change; the file must not exist yet. It conflicts with `--apply` and
   `--reversible`, and `--tool-cache uv|pnpm` has nothing to plan. **A plan is
-  data, never permission:** nothing applies a plan, and whatever reads one back
-  must check everything again on the disk. `bytes_basis` says what the sizes
+  data, never permission:** whatever reads one back (`disky apply` does, see
+  above) must check everything again on the disk. `bytes_basis` says what the sizes
   are: `snapshot_logical` (what the snapshot recorded) or `measured_on_disk`
   (blocks measured when the plan was made); the space that comes back is
   `expected_freed_bytes` (see below).
