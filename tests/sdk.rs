@@ -482,6 +482,23 @@ fn naming_a_home_does_not_get_around_the_home_checks() {
     .unwrap_err();
     assert!(matches!(error, Error::PlanRefused(_)), "{error:?}");
     assert_eq!(sb.listing(), before);
+    // The process's own `$HOME` stays protected when another home is named: a
+    // plan for the named home that names it as a step is refused for that.
+    let own = disky::home::process_home().expect("the test process has a HOME");
+    assert_ne!(Path::new(&own), sb.home);
+    let mut doc = json_of(&sdk::read_plan(sb.plan_file()).unwrap());
+    doc["steps"][0]["path"] = Value::String(own);
+    fs::write(sb.plan_file(), serde_json::to_string(&doc).unwrap()).unwrap();
+    let error = sdk::apply(&sb.options().mode(Mode::Delete)).unwrap_err();
+    assert!(matches!(error, Error::PlanRefused(_)), "{error:?}");
+    assert!(
+        error
+            .problem()
+            .detail()
+            .contains("$HOME or a folder that holds it"),
+        "{error:?}"
+    );
+    sb.plan_with_library(std::slice::from_ref(&modules));
     // A home must be a plain absolute folder that exists, and not `/`.
     for bad in ["relative/home", "/", "/does/not/exist", "/tmp/../tmp"] {
         let error = sdk::apply(&ApplyOptions::new(sb.plan_file()).home(bad)).unwrap_err();
