@@ -115,6 +115,20 @@ fn run_json(args: &[&str]) -> Value {
     serde_json::from_str(body.trim()).expect("valid JSON")
 }
 
+/// [`run_json`] with `home` as the program's `$HOME`. `cleanup` reads
+/// `$HOME/.diskyignore` and the Trash is `$HOME/.Trash`, so a test that runs
+/// `cleanup` must not use the home of whoever runs the tests.
+fn run_json_in_home(home: &std::path::Path, args: &[&str]) -> Value {
+    let out = Command::new(disky_bin())
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?} failed: {:?}", args, out);
+    let body = String::from_utf8(out.stdout).unwrap();
+    serde_json::from_str(body.trim()).expect("valid JSON")
+}
+
 #[test]
 fn top_emits_versioned_envelope() {
     let (_dir, db) = scan_tiny_tree();
@@ -277,6 +291,9 @@ fn scan_emit_bundle_includes_top_and_stats() {
 #[test]
 fn cleanup_reversible_moves_to_trash() {
     let dir = temp_dir();
+    // The Trash is `$HOME/.Trash`: the program gets a home of its own, so the
+    // test never touches (or empties) the Trash of whoever runs it.
+    let home = temp_dir();
     fs::create_dir_all(dir.join("proj/node_modules")).unwrap();
     fs::write(dir.join("proj/node_modules/big.js"), vec![0u8; 1024]).unwrap();
     add_evidence(&dir.join("proj/node_modules"));
@@ -290,48 +307,55 @@ fn cleanup_reversible_moves_to_trash() {
         .unwrap();
     assert!(out.status.success(), "scan: {:?}", out);
 
-    let v = run_json(&[
-        "cleanup",
-        "--snapshot",
-        db.to_str().unwrap(),
-        "--apply",
-        "--reversible",
-        "--target",
-        "node_modules",
-        "--format",
-        "json",
-    ]);
+    let v = run_json_in_home(
+        &home,
+        &[
+            "cleanup",
+            "--snapshot",
+            db.to_str().unwrap(),
+            "--apply",
+            "--reversible",
+            "--target",
+            "node_modules",
+            "--format",
+            "json",
+        ],
+    );
     assert_eq!(v["applied"], true);
     let removed = v["removed"].as_array().unwrap();
     assert!(!removed.is_empty(), "removed empty: {}", v);
     let nm = dir.join("proj/node_modules");
     assert!(!nm.exists(), "node_modules should have been moved to trash");
 
-    // Best-effort cleanup of the trash entry we just created so we don't
-    // leak across test runs. Match prefix on basename + unix ts suffix.
-    if let Some(home) = dirs::home_dir() {
-        let trash = home.join(".Trash");
-        if let Ok(entries) = fs::read_dir(&trash) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with("node_modules-") {
-                    let _ = fs::remove_dir_all(e.path());
-                }
-            }
-        }
-    }
+    let trashed: Vec<_> = fs::read_dir(home.join(".Trash"))
+        .expect("the Trash of the test's own home")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(trashed.len(), 1, "{trashed:?}");
+    assert!(
+        trashed[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("node_modules-"),
+        "{trashed:?}"
+    );
+    assert!(trashed[0].join("big.js").exists(), "{trashed:?}");
 }
 
 #[test]
 fn cleanup_dry_run_finds_nothing_in_clean_tree() {
     let (_dir, db) = scan_tiny_tree();
-    let v = run_json(&[
-        "cleanup",
-        "--snapshot",
-        db.to_str().unwrap(),
-        "--format",
-        "json",
-    ]);
+    let v = run_json_in_home(
+        &temp_dir(),
+        &[
+            "cleanup",
+            "--snapshot",
+            db.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
     assert_eq!(v["kind"], "cleanup");
     assert_eq!(v["applied"], false);
     assert!(v["records"].as_array().unwrap().is_empty());
@@ -362,13 +386,16 @@ fn cleanup_summarises_by_category() {
         .unwrap();
     assert!(out.status.success(), "{:?}", out);
 
-    let v = run_json(&[
-        "cleanup",
-        "--snapshot",
-        db.to_str().unwrap(),
-        "--format",
-        "json",
-    ]);
+    let v = run_json_in_home(
+        &temp_dir(),
+        &[
+            "cleanup",
+            "--snapshot",
+            db.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
     let summary = v["summary"].as_array().unwrap();
     let by_cat: std::collections::HashMap<&str, &Value> = summary
         .iter()
@@ -405,13 +432,16 @@ fn cleanup_preview_works_on_a_read_only_snapshot() {
     assert!(out.status.success(), "{:?}", out);
     fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
 
-    let v = run_json(&[
-        "cleanup",
-        "--snapshot",
-        db.to_str().unwrap(),
-        "--format",
-        "json",
-    ]);
+    let v = run_json_in_home(
+        &temp_dir(),
+        &[
+            "cleanup",
+            "--snapshot",
+            db.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
     assert_eq!(v["summary"][0]["category"], "node_modules");
     assert_eq!(v["applied"], false);
 }
