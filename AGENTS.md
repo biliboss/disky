@@ -632,6 +632,67 @@ disky apply plan.json --apply --receipt /mnt/other/r.jsonl --reversible   # Tras
   against the schema with `boon` and folded again by `Receipt::from_journal`);
   unit tests and drift tests in `src/receipt.rs` and `src/apply_plan.rs`.
 
+## Verify a copy (`disky verify ORIGINAL COPY`)
+
+Answers "may I trust this copy?". It exists because a copy made by a tool that
+skipped folders by NAME (`build`, `dist`, `target`) silently lost files git
+tracks. Code is `src/verify.rs` (library: `verify::run(&Options) -> Report`, the
+CLI is thin; the module docs are the full contract), schema
+`schema/verify.schema.json` (`disky schema --verify`, also `verify_schema` in
+plain `disky schema`), tests `tests/verify.rs`.
+
+```
+disky verify ~/project /Volumes/EXT/project
+disky verify A B --format json | jq .verdict     # equal | different | unverified
+```
+
+- **Read only.** Nothing is written, deleted or repaired in either tree. Git
+  runs through `GitCheck::index_entries` (`ls-files -z --stage`, same hardened
+  command as the rest of `git_check`; never `status`).
+- **Compared:** names, type, size, content byte for byte (stream, 128 KiB
+  buffers, stops at the first difference; size and mtime are never proof),
+  symlink target (text), the executable bit. **Not compared** (in text and in the
+  JSON `not_compared`): mtime, ownership, xattrs, ACLs, folder permissions, file
+  permission bits other than executable. There is no fast no-content mode and no
+  `--exclude` (a deliberate omission: both would let a copy look complete).
+  Ignore files and folder names never matter. Extras in the copy are `info`.
+- **Verdict and exit code:** `equal` (exit 0, only when complete) · `different`
+  · `unverified` (something could not be checked: unreadable entry, a file that
+  changed while read, git unable to answer while a `.git` exists, a name matched
+  ambiguously) → **exit 9 `not-verified`**, a state like 7 and 8: report on
+  stdout, stderr empty. A difference outranks an unverified entry. Usage errors
+  (same folder, one inside the other also through links/case/bind mounts, a root
+  that is not a folder) exit 2; a missing root exits 4.
+- **Never follows links, never opens special files** (fifo, socket, device: type
+  compared, listed as `special_file`). Opens use `O_NOFOLLOW|O_NONBLOCK`; the
+  metadata is read again after a file was read, and a move of size, mtime or ctime
+  is `changed_while_reading`. A copy link pointing back into the original, and a
+  copy entry with the same dev+inode as the original's (hard link, bind mount),
+  are `different`.
+- **Names:** matched by bytes, then (only for a name missing from the copy's
+  listing) one `lstat` on the copy's volume: a volume that folds case or
+  normalises Unicode finds it → `name_differs`, still compared;
+  two original names for one copy entry → `name_collision_in_copy`. Non-UTF-8 names
+  keep `path_hex` and `path_lossy: true`.
+- **Git:** tracked files of the original are `tracked: true`, counted in `git`
+  and listed first in text and JSON. Repositories asked: the one above the root
+  and every `.git` (folder or file) inside, so nested clones, submodules and
+  linked worktrees count. Index entries are matched to disk entries by dev+inode.
+  An index entry whose file is already gone from the original is
+  `git.tracked_absent_in_original`, not a loss of the copy.
+- **Output:** text starts with the one-line answer, then the tracked losses,
+  then the rest; each group shows 20 lines and the true count; JSON is never
+  capped. The text never advises what to do with the original.
+- **Cost:** one rayon pool (`--threads`, default CPUs clamped 2..8), 32 file
+  pairs per task; memory is constant per file.
+- **Limits:** the answer is for the moment of the walk; reading may update
+  atime (Linux tries `O_NOATIME`); names a volume equates in ways neither
+  listing nor `lstat` shows are not seen; the git directory itself is not
+  compared.
+- **Debug-only test hook:** `DISKY_TEST_VERIFY_PAUSE=<file>` creates `<file>` after a
+  file was read to its end and waits (up to 30 s) for `<file>.go`; the test
+  that changes a file at exactly that moment uses it. Release builds ignore it.
+
 ## Guard (v0.12.0)
 
 `disky guard` keeps free space above a threshold. The guard only decides
@@ -1109,8 +1170,8 @@ Errors in machine mode are emitted to **stderr** as RFC 9457 problem details:
 (`https://disky.dev/errors/<slug>`) is the stable dispatch key — agents should
 match on `type`, not the localized `detail` string.
 
-**Exception: exit 7 (`low-space`) and exit 8 (`out-of-reach`) are states, not
-errors.** `disky guard` prints its normal output on stdout (the `guard` record
+**Exception: exit 7 (`low-space`), exit 8 (`out-of-reach`) and exit 9
+(`not-verified`) are states, not errors.** `disky guard` prints its normal output on stdout (the `guard` record
 says `low: true`) and leaves stderr empty; `disky plan --free` prints the plan
 on stdout (`goal.reached` is `false`, `goal.shortfall_bytes` says by how much)
 and leaves stderr empty. There is no problem-details payload to match on.
@@ -1132,6 +1193,7 @@ means the goal is reached or was already met; a script tells the two apart by
 | 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
 | 7 | `low-space` | `disky guard`: free space is below the threshold. A state, not an error: nothing on stderr |
 | 8 | `out-of-reach` | `disky plan --free`: the goal cannot be reached with what disky may remove. A state, not an error: the plan is on stdout, nothing on stderr |
+| 9 | `not-verified` | `disky verify`: the copy is not complete and equal, or could not be fully checked. A state, not an error: the report is on stdout, nothing on stderr |
 
 ## Snapshots
 

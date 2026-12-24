@@ -129,6 +129,36 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Added (check a copy: `disky verify`)
+- **`disky verify ORIGINAL COPY`** says whether COPY is complete and equal to
+  ORIGINAL. It exists for the copy made by a tool that skipped folders by name
+  (`build`, `dist`, `target`) and silently lost files git tracks. It reads only:
+  nothing in either folder is written, deleted or repaired, and git is asked
+  the way `git_check` asks it (no repository config runs a program, the index
+  is not refreshed).
+- Every entry is compared: names, type, size, content **byte for byte** (streamed,
+  constant memory, stops at the first difference), symlink target and the
+  executable bit. Ignore files and folder names have no effect. Extra files in
+  the copy are information only. Mtime, ownership, xattrs, ACLs, folder
+  permissions and other permission bits are not compared; every report says so.
+- Fail closed: an unreadable entry on either side, a file that changes while it
+  is read, git that cannot answer while a `.git` exists, or a name the volume
+  equates with another: never "equal". Links are never followed; a link in the
+  copy that points back into the original, and a copy entry that is the same
+  file as the original's (hard link, bind mount), are differences. Special
+  files are never opened. Same folder, or one inside the other (also through
+  links), is a usage error.
+- Files tracked by git in the original are counted and listed first: nested
+  repositories, submodules, linked worktrees, and a root that is a subfolder of
+  a repository are handled; a tracked file already absent from the original is
+  reported apart.
+- **Exit 9 `not-verified`**: a state like 7 and 8 (report on stdout, stderr
+  empty). Exit 0 only for a complete, equal copy. `--format json` has its own
+  `kind`, `format_version` and schema: `disky schema --verify`
+  (`schema/verify.schema.json`). Library API in `disky::verify`.
+- `GitCheck::index_entries` (git index listing, `ls-files -z --stage`) added to
+  `git_check`.
+
 ### Added (carry out a plan: `disky apply`)
 - **`disky apply PLAN`** carries out a plan written by `disky plan --free` or
   `disky cleanup --plan`, and writes a receipt. Without `--apply` it is a dry

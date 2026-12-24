@@ -90,8 +90,28 @@ disky plan --free 30G --out plan.json           # plan to get ~30 GiB FREE (dele
 disky apply plan.json                           # dry run of that plan: checks everything again, removes nothing
 disky apply plan.json --apply                   # carry it out, stop at the goal, write a receipt
 disky cleanup --snapshot @latest                # dry-run preview
+disky verify ~/project /Volumes/EXT/project     # is the copy complete and equal? (read only; exit 9 if not)
 disky cleanup --target node_modules --apply --reversible   # → ~/.Trash
 ```
+
+### Check a copy: `disky verify`
+
+```bash
+disky verify ~/project /Volumes/EXT/project          # text: the answer first
+disky verify ~/project /Volumes/EXT/project --format json   # schema: disky schema --verify
+```
+
+Copying tools that skip folders by name (`build`, `dist`, `target`) can leave
+out files git tracks. `verify` walks both folders and compares every entry:
+names, type, size, **content byte by byte**, link targets and the executable
+bit. It reads only: nothing in either folder is written, deleted or repaired.
+`.gitignore`, `.diskyignore` and folder names have no effect. Files git
+tracks in the original are counted and listed first. Anything it cannot read or
+that changes while it reads makes the answer "unverified", never "equal".
+Exit `0` only when the copy is complete and equal. It does not say what to do
+with the original. Not compared (and said in every report): modification
+times, ownership, extended attributes, ACLs, folder permissions and file
+permission bits other than executable.
 
 ### Snapshot diff & growth
 
@@ -119,7 +139,9 @@ Exit codes: `0` ok · `1` generic · `2` usage · `3` io · `4` not-found ·
 `5` partial-scan · `6` lock-held · `7` low-space (`disky guard`: a state,
 not an error: stdout has the report, stderr stays empty) · `8` out-of-reach
 (`disky plan --free`: the goal cannot be reached; the plan is on stdout, stderr
-stays empty).
+stays empty) · `9` not-verified (`disky verify`: the copy is not complete and
+equal, or could not be fully checked; the report is on stdout, stderr stays
+empty).
 
 ### Composing commands
 
