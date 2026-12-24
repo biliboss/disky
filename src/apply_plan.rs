@@ -316,6 +316,11 @@ fn load_plan(path: &Path) -> Result<LoadedPlan, DiskyError> {
     })
 }
 
+/// Read and parse a plan file the way [`run`] does, and nothing else.
+pub fn read_plan_file(path: &Path) -> Result<Plan, DiskyError> {
+    load_plan(path).map(|loaded| loaded.plan)
+}
+
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text)
         .ok()

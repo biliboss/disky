@@ -159,7 +159,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-const SCHEMA_JSON: &str = include_str!("../schema/verify.schema.json");
+/// The JSON Schema of a verify report (`disky schema --verify`).
+pub const SCHEMA_JSON: &str = include_str!("../schema/verify.schema.json");
 
 /// `MAJOR.MINOR` of the report. A minor version only adds fields whose names
 /// start with `x_`.
