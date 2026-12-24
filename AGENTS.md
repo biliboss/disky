@@ -680,6 +680,18 @@ disky verify A B --format json | jq .verdict     # equal | different | unverifie
   linked worktrees count. Index entries are matched to disk entries by dev+inode.
   An index entry whose file is already gone from the original is
   `git.tracked_absent_in_original`, not a loss of the copy.
+- **Git's own pointers in the COPY** (read by hand, never by running git with the
+  repo's config; resolved by dev+inode): a `.git` file (`gitdir:`),
+  `objects/info/alternates` (objects would be LOST), `commondir` and
+  `core.worktree` leading into the original are `git_pointer_into_original`
+  (`different`). A worktree record `worktrees/*/gitdir` leading into the original
+  is information (`git_pointer_outside_copy`): the copy's data survives, git only
+  lists the worktree as prunable. A pointer outside both trees is information
+  too; a relative one inside the copy says nothing. A pointer file that cannot be
+  read (link, fifo, over 1 MiB, odd format, quoted/commented `core.worktree`) is
+  `git_pointer_unchecked` → `unverified`. **A pointer written by any other tool
+  (venv, IDE or tool settings, config files with absolute paths) is NOT looked
+  for**; `not_compared` says so.
 - **Output:** text starts with the one-line answer, then the tracked losses,
   then the rest; each group shows 20 lines and the true count; JSON is never
   capped. The text never advises what to do with the original.

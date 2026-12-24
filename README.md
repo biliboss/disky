@@ -109,9 +109,13 @@ bit. It reads only: nothing in either folder is written, deleted or repaired.
 tracks in the original are counted and listed first. Anything it cannot read or
 that changes while it reads makes the answer "unverified", never "equal".
 Exit `0` only when the copy is complete and equal. It does not say what to do
-with the original. Not compared (and said in every report): modification
+with the original. A copy can be byte-equal and still lean on the original: git's
+own pointers in the copy (a `.git` file, `objects/info/alternates`, `commondir`,
+`core.worktree`) that lead into the original are reported. Pointers of any other
+tool (virtualenvs, IDE settings, config files with absolute paths) are not looked
+for. Not compared (and said in every report): modification
 times, ownership, extended attributes, ACLs, folder permissions and file
-permission bits other than executable.
+permission bits other than executable, and paths written inside other files.
 
 ### Snapshot diff & growth
 

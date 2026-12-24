@@ -156,6 +156,15 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   empty). Exit 0 only for a complete, equal copy. `--format json` has its own
   `kind`, `format_version` and schema: `disky schema --verify`
   (`schema/verify.schema.json`). Library API in `disky::verify`.
+- **Git's own pointers in the copy** are read by hand (never by running git with
+  the repository's config): a `.git` file, `objects/info/alternates`,
+  `commondir` and `core.worktree` that lead into the original are a difference
+  (`git_pointer_into_original`; with alternates the objects would be lost with
+  the original); a worktree record whose `gitdir` leads into the original, and
+  any pointer outside both folders, are information (`git_pointer_outside_copy`);
+  one that cannot be read or understood makes the answer `unverified`. Pointers
+  of any other tool (virtualenvs, IDE and tool settings, absolute paths in config
+  files) are **not** looked for, and every report says so.
 - `GitCheck::index_entries` (git index listing, `ls-files -z --stage`) added to
   `git_check`.
 
