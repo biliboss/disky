@@ -298,7 +298,7 @@ fn two_scans_in_one_minute_are_two_snapshots() {
     fs::write(tree.join("one.bin"), vec![0u8; 4096]).unwrap();
     let disky = |args: &[&str]| {
         let out = Command::new(disky_bin())
-            .env("HOME", &*home)
+            .env("HOME", &home)
             .env("XDG_DATA_HOME", home.join("data"))
             .env_remove("DISKY_CONFIG_PATH")
             .args(args)
@@ -532,7 +532,9 @@ struct GuardOut {
 }
 
 fn guard(conf: &std::path::Path, args: &[&str]) -> GuardOut {
+    let home = temp_dir();
     let out = Command::new(disky_bin())
+        .env("HOME", &home)
         .env("DISKY_CONFIG_PATH", conf.join("config.toml"))
         .env_remove("DISKY_FORMAT")
         .args(args)
@@ -936,6 +938,7 @@ fn guard_run_allows_only_one_at_a_time() {
         &format!("touch {}\nsleep 3\necho 0", started.display()),
     );
     let mut first = Command::new(disky_bin())
+        .env("HOME", &conf)
         .env("DISKY_CONFIG_PATH", conf.join("config.toml"))
         .args(["guard", "run", "--apply", "--threshold", IMPOSSIBLE])
         .stdout(std::process::Stdio::null())
