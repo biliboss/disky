@@ -1040,10 +1040,13 @@ mod tests {
             fs::create_dir_all(home).unwrap();
             fs::write(
                 home.join(".gitconfig"),
-                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n",
+                format!(
+                    "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n{}",
+                    crate::git_check::test_git::QUIET_CONFIG
+                ),
             )
             .unwrap();
-            let out = std::process::Command::new("git")
+            let out = crate::git_check::test_git::command()
                 .args(args)
                 .current_dir(cwd)
                 .env("HOME", home)

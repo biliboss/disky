@@ -754,8 +754,8 @@ fn a_folder_that_gained_a_git_tracked_file_is_skipped() {
             vec!["add", "-A", "-f"],
             vec!["commit", "-q", "-m", "first"],
         ] {
-            let out = Command::new("git")
-                .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+            common::quiet_gitconfig(&sb.home);
+            let out = common::git_command()
                 .args(&args)
                 .current_dir(&project)
                 .env("HOME", &sb.home)

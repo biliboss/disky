@@ -143,7 +143,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   check and no "already checked" value.
 - The library never prints, reads argv, exits, installs a signal handler or reads
   the working directory. Stop a run with `ApplyOptions::stop_flag`; follow it with
-  `ApplyOptions::on_progress`. A panicking callback is caught: nothing more is
+  `ApplyOptions::on_progress` (told BEFORE a step's checks, so no code of the caller sits
+  between a check and a removal; a stop flag set there keeps the step from starting). A panicking callback is caught: nothing more is
   removed and the receipt says `stopped: callback_panicked` (new value of the
   receipt's `StopReason`; the receipt schema lists it).
 - `.home(folder)` and `.receipt_dir(folder)` name the home and the receipt folder

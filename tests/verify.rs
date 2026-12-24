@@ -264,7 +264,8 @@ impl Lab {
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        common::quiet_gitconfig(&self.root.join("home"));
+        let out = common::git_command()
             .args(args)
             .current_dir(cwd)
             .env_clear()

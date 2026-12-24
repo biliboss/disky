@@ -762,6 +762,12 @@ This is NOT a new surface for agents: from other languages, use the CLI's JSON
 - **Stability:** stable = `disky::sdk` + the JSON formats (plan, receipt, verify
   schemas). Everything else in the crate is the engine: the modules published in 0.11.0
   stay `pub`, newer ones are `#[doc(hidden)]`; no promise either way.
+- **Git in tests:** `git commit` starts `git maintenance run --auto` detached, which writes
+  `.git/objects/maintenance.lock` while a test compares the tree before/after a run (the
+  cause of one red CI run). Every test git call goes through `tests/common::git_command()`
+  (or `git_check::test_git::command()` in unit tests): `-c gc.auto=0 -c maintenance.auto=false
+  -c gc.autoDetach=false -c maintenance.autoDetach=false`, plus the same in the test HOME's
+  `.gitconfig`. Never skip `.git` in a comparison.
 - **Tests:** `tests/sdk.rs` (library vs CLI JSON parity on a tree with every kind of
   keep, tampered plans, named home, stop flag, panicking callback, two threads, default
   dry run, signatures). The example `examples/plan_and_apply.rs` is compiled into that

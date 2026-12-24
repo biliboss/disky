@@ -6,6 +6,8 @@
 //! compared with the CLI's (the CLI calls the library, and this holds it to
 //! that: a check added to one cannot be missing from the other).
 
+mod common;
+
 use disky::sdk::data::{Outcome, StopReason};
 use disky::sdk::{
     self, ApplyOptions, Error, Mode, PathsOptions, ProgressPhase, Receipt, Status, VerifyOptions,
@@ -69,7 +71,8 @@ impl Sandbox {
         // a file git tracks
         let tracked = self.npm_project("tracked", 8);
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            common::quiet_gitconfig(&self.home);
+            let out = common::git_command()
                 .args(args)
                 .current_dir(self.home.join("tracked"))
                 .env("HOME", &self.home)

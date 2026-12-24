@@ -144,10 +144,13 @@ impl Sandbox {
     fn git(&self, cwd: &Path, args: &[&str]) {
         fs::write(
             self.home().join(".gitconfig"),
-            "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            format!(
+                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n{}",
+                common::GIT_QUIET_CONFIG
+            ),
         )
         .unwrap();
-        let out = Command::new("git")
+        let out = common::git_command()
             .args(args)
             .current_dir(cwd)
             .env("HOME", self.home())

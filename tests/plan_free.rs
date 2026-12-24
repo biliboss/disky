@@ -601,7 +601,8 @@ fn excluded_tracked_busy_and_unknown_origin_folders_are_kept_and_never_steps() {
             vec!["add", "-A"],
             vec!["commit", "-q", "-m", "first"],
         ] {
-            let out = Command::new("git")
+            common::quiet_gitconfig(&sb.home());
+            let out = common::git_command()
                 .args(&args)
                 .current_dir(sb.work().join("tracked"))
                 .env("HOME", sb.home())
@@ -1229,7 +1230,8 @@ fn the_walk_finds_what_a_snapshot_of_the_same_tree_finds() {
             vec!["add", "build/out.txt"],
             vec!["commit", "-q", "-m", "first"],
         ] {
-            let out = Command::new("git")
+            common::quiet_gitconfig(&sb.home());
+            let out = common::git_command()
                 .args(&args)
                 .current_dir(sb.work().join("repo"))
                 .env("HOME", sb.home())
@@ -1349,7 +1351,8 @@ fn a_kept_folder_with_hundreds_of_folders_inside_is_one_short_line_in_the_text_a
             vec!["add", "-A"],
             vec!["commit", "-q", "-m", "i"],
         ] {
-            let out = Command::new("git")
+            common::quiet_gitconfig(&sb.home());
+            let out = common::git_command()
                 .args(&args)
                 .current_dir(&project)
                 .env("HOME", sb.home())
