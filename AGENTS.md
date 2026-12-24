@@ -497,8 +497,8 @@ disky plan --free 30G --format json     # the plan itself on stdout
   tmpfs/loop mount needs root, `unshare -Urm` is refused here) and check that
   the plan still comes out, that `--out` leaves no file, and that the tree is
   unchanged. A real ENOSPC is not tested.
-- **The plan format** (`src/plan.rs`, `schema/plan.schema.json`, still 1.0, not
-  released): optional `goal` and `left_out` (both or neither), per-step
+- **The plan format** (`src/plan.rs`, `schema/plan.schema.json`, 1.0, first
+  released in 0.13.0): optional `goal` and `left_out` (both or neither), per-step
   `adds_expected_freed_bytes` and `running_expected_freed_bytes` (both present
   exactly when there is a goal), a `walk` source `{root, targets,
   entries_seen, unreadable_folders, unreadable_examples}`, `source.limit` optional. The reader checks: the running sums,
@@ -573,8 +573,7 @@ disky apply plan.json --apply --receipt /mnt/other/r.jsonl --reversible   # Tras
   says to look at it and remove it by hand (disky never guesses).
 - **Another machine does nothing.** Plans now carry `made_on` `{host, home}`
   (`plan::MadeOn`, schema updated; same folder names exist on every machine);
-  a plan without it, or for another host or `$HOME`, is refused. Format stays 1.0
-  (not released).
+  a plan without it, or for another host or `$HOME`, is refused. Format stays 1.0.
 - **Every step is re-checked on the disk right before its own removal**, by the
   same code as `cleanup --path --apply` (`cleanup::check_before_delete_measuring`:
   links, exclusions, `rebuild::judge`, git, process table) plus a last gate
@@ -775,7 +774,7 @@ This is NOT a new surface for agents: from other languages, use the CLI's JSON
   dry run, signatures). The example `examples/plan_and_apply.rs` is compiled into that
   test (`#[path]`) and also run by CI (`cargo run --example plan_and_apply`).
 
-## Guard (v0.12.0)
+## Guard (0.13.0; first written for the unreleased 0.12.0)
 
 `disky guard` keeps free space above a threshold. The guard only decides
 *when* to clean; the cleaning is done by **hooks**, plain executable scripts.

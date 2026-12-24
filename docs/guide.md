@@ -1,7 +1,7 @@
 # disky guide: real output
 
 Longer examples for the [README](../README.md). Every command here was run
-with disky 0.12.0 on Linux in a throwaway home folder made for this purpose.
+with disky 0.13.0 on Linux in a throwaway home folder made for this purpose.
 Paths are shown as `/home/me`, the machine name is replaced with `my-laptop`, the
 progress spinner of `scan` is left out, and long lines are cut where they end in `…`.
 Nothing else was edited. The numbers (sizes, times, free space) are from that run.
