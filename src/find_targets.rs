@@ -182,6 +182,8 @@ mod tests {
         assert_eq!(names(&found, &root), ["ok/target", "venv"]);
     }
 
+    // macOS file systems refuse a name that is not valid UTF-8.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_not_text_is_reported_lossily_not_as_a_folder() {
         use std::os::unix::ffi::OsStrExt;
