@@ -169,6 +169,8 @@ fn normalised(value: &Value, sandbox: &Sandbox) -> Value {
         "free_after_bytes",
         "measured_delta_bytes",
         "settle",
+        // how many processes of other users refuse inspection: the machine's, not the run's
+        "not_inspected",
     ];
     fn strip(value: &mut Value) {
         match value {
