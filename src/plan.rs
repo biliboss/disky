@@ -84,6 +84,7 @@
 //! itself is never a step.
 
 use crate::cleanup::{CleanupHit, NotInspectedCount};
+use crate::find_targets::MAX_UNREADABLE_EXAMPLES;
 use crate::keep::{KeepReason, Kept};
 use crate::rebuild::Label;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -170,6 +171,13 @@ pub enum PlanSource {
         targets: Vec<String>,
         /// Files and folders seen while searching.
         entries_seen: u64,
+        /// Folders the search could not read (permission denied, an I/O
+        /// error). What is inside them was not seen: a candidate there is
+        /// missing from the plan, and the space it would give is not counted.
+        unreadable_folders: u64,
+        /// Up to [`MAX_UNREADABLE_EXAMPLES`] of them, in path order, as text
+        /// (U+FFFD for a name that is not valid text). Provenance only.
+        unreadable_examples: Vec<String>,
     },
     /// `disky cleanup --path` / `--paths-stdin0`.
     Paths {
@@ -732,12 +740,28 @@ impl Plan {
                     check_time("/source/scanned_at", at)?;
                 }
             }
-            PlanSource::Walk { root, .. } => {
+            PlanSource::Walk {
+                root,
+                unreadable_folders,
+                unreadable_examples,
+                ..
+            } => {
                 check_plain_absolute("/source/root", root)?;
                 if has_replacement(root) {
                     return Err(invalid(
                         "/source/root",
                         "has U+FFFD in it: it may not be a real name",
+                    ));
+                }
+                if unreadable_examples.len() > MAX_UNREADABLE_EXAMPLES
+                    || unreadable_examples.len() as u64 > *unreadable_folders
+                {
+                    return Err(invalid(
+                        "/source/unreadable_examples",
+                        format!(
+                            "{} examples for {unreadable_folders} unreadable folders (at most {MAX_UNREADABLE_EXAMPLES}, and never more than the count)",
+                            unreadable_examples.len()
+                        ),
                     ));
                 }
             }
@@ -2009,6 +2033,8 @@ mod tests {
             root: "/home/me".to_string(),
             targets: vec!["node_modules".to_string()],
             entries_seen: 1234,
+            unreadable_folders: 7,
+            unreadable_examples: vec!["/home/me/locked".to_string()],
         }
     }
 

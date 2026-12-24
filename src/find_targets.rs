@@ -22,11 +22,47 @@ use crate::exit::DiskyError;
 use jwalk::{Parallelism, WalkDir};
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// What [`find`] found.
+/// How many unreadable folders are named in [`Unreadable::examples`].
+pub const MAX_UNREADABLE_EXAMPLES: usize = 5;
+
+/// Folders the walk could not read (permission denied, an I/O error): what is
+/// inside them was not seen, so a candidate there is missing from the plan and
+/// the space it would give is not counted. A folder that vanished while the
+/// walk ran is not here: it is not there to be freed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub count: u64,
+    /// Up to [`MAX_UNREADABLE_EXAMPLES`] of them, the first in path order, as
+    /// text (U+FFFD for a name that is not valid text).
+    pub examples: Vec<String>,
+}
+
+impl Unreadable {
+    fn note(&mut self, path: String) {
+        self.count += 1;
+        if let Err(at) = self.examples.binary_search(&path) {
+            self.examples.insert(at, path);
+            self.examples.truncate(MAX_UNREADABLE_EXAMPLES);
+        }
+    }
+
+    fn absorb(&mut self, other: Unreadable) {
+        self.count += other.count;
+        for path in other.examples {
+            if let Err(at) = self.examples.binary_search(&path) {
+                self.examples.insert(at, path);
+            }
+        }
+        self.examples.truncate(MAX_UNREADABLE_EXAMPLES);
+    }
+}
+
+/// What a search found.
 #[derive(Debug, Default)]
 pub struct Found {
     /// Candidate folders, as text, in no fixed order.
@@ -36,65 +72,140 @@ pub struct Found {
     pub not_text: Vec<String>,
     /// Files and folders seen.
     pub entries_seen: u64,
+    /// Folders that could not be read.
+    pub unreadable: Unreadable,
+}
+
+impl Found {
+    /// Add what another search found (its candidates are the caller's to queue).
+    pub fn absorb(&mut self, other: Found) {
+        self.folders.extend(other.folders);
+        self.not_text.extend(other.not_text);
+        self.entries_seen += other.entries_seen;
+        self.unreadable.absorb(other.unreadable);
+    }
+}
+
+/// Looks for folders named like a cleanup target.
+pub struct Searcher {
+    names: Arc<HashSet<OsString>>,
 }
 
 /// Folders named like a cleanup target of `targets` (category names, as for
 /// `--target`) under `root`, `root` itself excluded.
 pub fn find(root: &Path, targets: &[String]) -> Result<Found, DiskyError> {
-    let meta = std::fs::metadata(root).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            DiskyError::not_found(format!("{} does not exist", root.display()))
-        } else {
-            DiskyError::io(format!("cannot read {}: {e}", root.display()))
+    Searcher::new(targets).search(root)
+}
+
+impl Searcher {
+    pub fn new(targets: &[String]) -> Searcher {
+        Searcher {
+            names: Arc::new(
+                basenames_for(targets)
+                    .into_iter()
+                    .map(|(_, base)| OsString::from(base))
+                    .collect(),
+            ),
         }
-    })?;
-    if !meta.is_dir() {
-        return Err(DiskyError::io(format!(
-            "{} is not a folder",
-            root.display()
-        )));
     }
-    let names: Arc<HashSet<OsString>> = Arc::new(
-        basenames_for(targets)
-            .into_iter()
-            .map(|(_, base)| OsString::from(base))
-            .collect(),
-    );
-    let seen = Arc::new(AtomicU64::new(0));
-    let (prune_names, prune_seen) = (Arc::clone(&names), Arc::clone(&seen));
-    let walk = WalkDir::new(root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .parallelism(Parallelism::RayonNewPool(num_cpus::get()))
-        .process_read_dir(move |_, dir, _, children| {
-            for child in children.iter_mut().flatten() {
-                prune_seen.fetch_add(1, Ordering::Relaxed);
-                if !child.file_type().is_dir() {
+
+    /// The first look: `root` must be a readable folder.
+    pub fn search(&self, root: &Path) -> Result<Found, DiskyError> {
+        let meta = std::fs::metadata(root).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                DiskyError::not_found(format!("{} does not exist", root.display()))
+            } else {
+                DiskyError::io(format!("cannot read {}: {e}", root.display()))
+            }
+        })?;
+        if !meta.is_dir() {
+            return Err(DiskyError::io(format!(
+                "{} is not a folder",
+                root.display()
+            )));
+        }
+        Ok(self.walk(root))
+    }
+
+    /// Candidates strictly inside `folder`, a candidate that was kept: what
+    /// cannot be a step because of what it is (a person's `build` folder, a
+    /// `node_modules` nobody can rebuild) may still hold folders that can, and
+    /// the walk does not enter a candidate. Never an error: a folder that is
+    /// gone is skipped, one that cannot be read is counted in
+    /// [`Found::unreadable`].
+    pub fn search_inside(&self, folder: &Path) -> Found {
+        self.walk(folder)
+    }
+
+    fn walk(&self, root: &Path) -> Found {
+        let seen = Arc::new(AtomicU64::new(0));
+        let (prune_names, prune_seen) = (Arc::clone(&self.names), Arc::clone(&seen));
+        let walk = WalkDir::new(root)
+            .skip_hidden(false)
+            .follow_links(false)
+            .parallelism(Parallelism::RayonNewPool(num_cpus::get()))
+            .process_read_dir(move |depth, dir, _, children| {
+                // The root is handed over as the only child of a virtual parent
+                // (no depth): it is the folder asked about, never a candidate,
+                // and it is entered whatever its name (a person's `build`).
+                if depth.is_none() {
+                    return;
+                }
+                for child in children.iter_mut().flatten() {
+                    prune_seen.fetch_add(1, Ordering::Relaxed);
+                    if !child.file_type().is_dir() {
+                        continue;
+                    }
+                    let name = child.file_name();
+                    let enters = !(prune_names.contains(name)
+                        || name == ".git"
+                        || is_protected(&format!("{}/", dir.join(name).display())));
+                    if !enters {
+                        child.read_children_path = None;
+                    }
+                }
+            });
+        let mut found = Found::default();
+        let mut unreadable = |e: &jwalk::Error, path: &Path| {
+            let vanished = e
+                .io_error()
+                .is_some_and(|io| io.kind() == ErrorKind::NotFound);
+            if !vanished && !e.is_busy() {
+                found.unreadable.note(path.to_string_lossy().into_owned());
+            }
+        };
+        let mut folders: Vec<String> = Vec::new();
+        let mut not_text: Vec<String> = Vec::new();
+        for entry in walk {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    let path = e.path().unwrap_or(root).to_path_buf();
+                    unreadable(&e, &path);
                     continue;
                 }
-                let name = child.file_name();
-                let enters = !(prune_names.contains(name)
-                    || name == ".git"
-                    || is_protected(&format!("{}/", dir.join(name).display())));
-                if !enters {
-                    child.read_children_path = None;
-                }
+            };
+            if let Some(e) = &entry.read_children_error {
+                unreadable(e, &entry.path());
             }
-        });
-    let mut found = Found::default();
-    for entry in walk.into_iter().flatten() {
-        if entry.depth() == 0 || !entry.file_type().is_dir() || !names.contains(entry.file_name()) {
-            continue;
+            if entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !self.names.contains(entry.file_name())
+            {
+                continue;
+            }
+            let path = entry.path();
+            match path.to_str() {
+                Some(text) if !is_protected(text) => folders.push(text.to_string()),
+                Some(_) => {}
+                None => not_text.push(path.to_string_lossy().into_owned()),
+            }
         }
-        let path = entry.path();
-        match path.to_str() {
-            Some(text) if !is_protected(text) => found.folders.push(text.to_string()),
-            Some(_) => {}
-            None => found.not_text.push(path.to_string_lossy().into_owned()),
-        }
+        found.folders = folders;
+        found.not_text = not_text;
+        found.entries_seen = seen.load(Ordering::Relaxed);
+        found
     }
-    found.entries_seen = seen.load(Ordering::Relaxed);
-    Ok(found)
 }
 
 #[cfg(all(test, unix))]
@@ -207,5 +318,88 @@ mod tests {
         let file = tmp.path().join("f");
         fs::write(&file, b"x").unwrap();
         assert!(find(&file, &targets(&["target"])).is_err());
+    }
+
+    /// A folder the walk cannot read is counted and named, and the rest of the
+    /// tree is still searched.
+    #[test]
+    fn an_unreadable_folder_is_counted_and_named_and_the_rest_is_searched() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["a/locked/inside", "b/node_modules", "c/locked2"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for locked in ["a/locked", "c/locked2"] {
+            fs::set_permissions(root.join(locked), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let found = find(&root, &targets(&["node_modules"]));
+        for locked in ["a/locked", "c/locked2"] {
+            fs::set_permissions(root.join(locked), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = found.unwrap();
+        assert_eq!(names(&found, &root), ["b/node_modules"]);
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything: nothing to count
+        }
+        assert_eq!(found.unreadable.count, 2);
+        assert_eq!(
+            found.unreadable.examples,
+            [
+                root.join("a/locked").display().to_string(),
+                root.join("c/locked2").display().to_string()
+            ]
+        );
+    }
+
+    /// Only the first few unreadable folders are named, in path order, and all
+    /// are counted.
+    #[test]
+    fn the_examples_are_the_first_in_path_order_and_the_count_is_all() {
+        let mut unreadable = Unreadable::default();
+        for n in (0..9).rev() {
+            unreadable.note(format!("/x/{n}"));
+        }
+        assert_eq!(unreadable.count, 9);
+        assert_eq!(
+            unreadable.examples,
+            ["/x/0", "/x/1", "/x/2", "/x/3", "/x/4"]
+        );
+        let mut other = Unreadable::default();
+        other.note("/a".to_string());
+        unreadable.absorb(other);
+        assert_eq!(unreadable.count, 10);
+        assert_eq!(unreadable.examples.len(), MAX_UNREADABLE_EXAMPLES);
+        assert_eq!(unreadable.examples[0], "/a");
+    }
+
+    /// A folder that is gone, or never was, is no error and no count: it is not
+    /// there to be freed.
+    #[test]
+    fn a_folder_that_vanished_is_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let found =
+            Searcher::new(&targets(&["node_modules"])).search_inside(&tmp.path().join("gone"));
+        assert!(found.folders.is_empty());
+        assert_eq!(found.unreadable, Unreadable::default());
+    }
+
+    /// The folder asked about is searched whatever it is called: a person's
+    /// `build` holding a project.
+    #[test]
+    fn the_folder_searched_is_entered_even_when_named_like_a_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("build/app/node_modules/pk/node_modules")).unwrap();
+        let all = targets(&["node_modules", "build"]);
+        let searcher = Searcher::new(&all);
+        let inside = searcher.search_inside(&root.join("build"));
+        assert_eq!(
+            names(&inside, &root.join("build")),
+            ["app/node_modules"],
+            "not the one inside it"
+        );
+        let top = find(&root.join("build"), &all).unwrap();
+        assert_eq!(names(&top, &root.join("build")), ["app/node_modules"]);
     }
 }

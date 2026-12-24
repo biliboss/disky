@@ -39,10 +39,17 @@ struct Sandbox {
 fn listing(root: &Path, skip: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     fn walk(dir: &Path, skip: &Path, device: u64, out: &mut Vec<String>) {
-        let mut entries: Vec<_> = fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .map(|e| e.unwrap().path())
-            .collect();
+        let read = match fs::read_dir(dir) {
+            Ok(read) => read,
+            // A folder a test made unreadable: it is there, and that is all
+            // that can be said of it.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                out.push(format!("{} unreadable", dir.display()));
+                return;
+            }
+            Err(e) => panic!("{}: {e}", dir.display()),
+        };
+        let mut entries: Vec<_> = read.map(|e| e.unwrap().path()).collect();
         entries.sort();
         for path in entries {
             if path == skip {
@@ -1126,6 +1133,320 @@ fn a_diskyignore_in_the_searched_folder_and_exclude_apply_to_the_walk() {
     assert_eq!(code, 8);
     assert_eq!(step_paths(&plan), [ok.to_str().unwrap()]);
     assert_eq!(kept_reason(&value, &kept), Some("excluded"));
+}
+
+// --- the walk and a snapshot find the same candidates ----------------------------------
+
+/// The plan reduced to what has to be equal between a walk and a snapshot of
+/// the same tree: the steps in order with what each adds, what was left out and
+/// why, and what was kept and why.
+#[derive(Debug, PartialEq, Eq)]
+struct Judged {
+    steps: Vec<(String, u64)>,
+    left_out: std::collections::BTreeSet<(String, String)>,
+    kept: std::collections::BTreeSet<(String, String)>,
+}
+
+fn judged(value: &Value, plan: &Plan) -> Judged {
+    let pairs = |key: &str, reason_key: &str| -> std::collections::BTreeSet<(String, String)> {
+        value[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["path"].as_str().unwrap().to_string(),
+                    e[reason_key].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    Judged {
+        steps: plan
+            .steps
+            .iter()
+            .map(|s| (s.hit.path.clone(), s.adds_expected_freed_bytes.unwrap()))
+            .collect(),
+        left_out: pairs("left_out", "reason"),
+        kept: pairs("kept", "reason"),
+    }
+}
+
+/// What the snapshot lists that the walk, by design, does not: anything INSIDE a
+/// folder that passed every check (a step, or left out). Such a folder is
+/// removed whole and the walk does not enter it, so a `node_modules` inside an
+/// npm `node_modules`, a `build` inside a cargo `target`, are not looked at; a
+/// snapshot knows every folder and lists them (kept, or left out as inside).
+fn without_what_is_inside_a_candidate(mut judged: Judged, candidates: &[String]) -> Judged {
+    let inside = |path: &str| {
+        candidates
+            .iter()
+            .any(|candidate| path.starts_with(&format!("{candidate}/")))
+    };
+    judged.kept.retain(|(path, _)| !inside(path));
+    judged.left_out.retain(|(path, _)| !inside(path));
+    judged
+}
+
+#[test]
+fn the_walk_finds_what_a_snapshot_of_the_same_tree_finds() {
+    let sb = Sandbox::new();
+    // Folders a person made that happen to be called like a target (`build`,
+    // `dist`, `target`) and hold projects: kept as themselves, searched inside.
+    let under_build = sb.rebuilt("home/work/build/app/node_modules", 6 * MIB);
+    let under_dist = sb.rebuilt("home/work/dist/a/b/node_modules", 3 * MIB);
+    let under_target = sb.rebuilt("home/work/target/x/node_modules", 2 * MIB);
+    let nested_kept = sb.rebuilt("home/work/build/inner/build/deep/node_modules", MIB);
+    // A step with noise inside it: nested `node_modules` (npm's own).
+    let proj = sb.rebuilt("home/work/proj/node_modules", 4 * MIB);
+    sb.file("home/work/proj/node_modules/pk/node_modules/f.js", b"x");
+    // Kept as unknown origin, with a nested one inside it.
+    let mystery = sb.mystery("home/work/mystery/node_modules", 2 * MIB);
+    sb.file("home/work/mystery/node_modules/pk/node_modules/f.js", b"x");
+    // Excluded, by file; and a person's folder holding an excluded one.
+    let excluded = sb.rebuilt("home/work/keepme/node_modules", 2 * MIB);
+    sb.file("home/work/.diskyignore", b"keepme\n");
+    let holds_excluded = sb.rebuilt("home/work/dist/c/node_modules", MIB);
+    // Places cleanup never touches: not candidates in either.
+    sb.file(
+        "home/work/venv/lib/python3.12/site-packages/pkg/build/x.py",
+        b"x",
+    );
+    // A link named like a target is not a folder.
+    fs::create_dir_all(sb.work().join("links")).unwrap();
+    std::os::unix::fs::symlink(&proj, sb.work().join("links/node_modules")).unwrap();
+    // Tracked by git, with an untracked project inside.
+    let tracked = git_works().then(|| {
+        let ui = sb.rebuilt("home/work/repo/build/ui/node_modules", 2 * MIB);
+        sb.file("home/work/repo/build/out.txt", b"committed");
+        fs::write(
+            sb.home().join(".gitconfig"),
+            "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "build/out.txt"],
+            vec!["commit", "-q", "-m", "first"],
+        ] {
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(sb.work().join("repo"))
+                .env("HOME", sb.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+        ui
+    });
+    if tracked.is_none() {
+        common::tool_missing("git", &["git"], "is not installed: no tracked-files trap");
+    }
+    sb.scan("home/work");
+    let db = sb.db();
+    let root = sb.work();
+
+    let mut expected_steps = vec![
+        &under_build,
+        &under_dist,
+        &under_target,
+        &nested_kept,
+        &proj,
+        &holds_excluded,
+    ];
+    if let Some(ui) = &tracked {
+        expected_steps.push(ui);
+    }
+    for (free, goal) in [
+        (BASE_FREE, "1000G"),
+        (BASE_FREE, "206M"),
+        (BASE_FREE, "212M"),
+    ] {
+        let (walk_plan, walk_value, walk_code) =
+            sb.plan(free, &["--free", goal, "--root", root.to_str().unwrap()]);
+        let (snap_plan, snap_value, snap_code) =
+            sb.plan(free, &["--free", goal, "--snapshot", db.to_str().unwrap()]);
+        assert_eq!(walk_code, snap_code, "{goal}");
+        let walked = judged(&walk_value, &walk_plan);
+        let candidates: Vec<String> = walked
+            .steps
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(walked.left_out.iter().map(|(path, _)| path.clone()))
+            .collect();
+        let snapped =
+            without_what_is_inside_a_candidate(judged(&snap_value, &snap_plan), &candidates);
+        assert_eq!(walked, snapped, "goal {goal}");
+        if goal == "1000G" {
+            // Out of reach: every folder that can help is a step, wherever it is.
+            let mut got: Vec<&str> = step_paths(&walk_plan);
+            got.sort();
+            let mut want: Vec<&str> = expected_steps.iter().map(|p| p.to_str().unwrap()).collect();
+            want.sort();
+            assert_eq!(got, want);
+            for (path, reason) in [
+                (&mystery, "unknown_origin"),
+                (&excluded, "excluded"),
+                (&sb.work().join("build"), "unknown_origin"),
+                (&sb.work().join("dist"), "unknown_origin"),
+                (&sb.work().join("target"), "unknown_origin"),
+            ] {
+                assert_eq!(kept_reason(&walk_value, path), Some(reason), "{path:?}");
+            }
+            // Kept inside a kept folder: found by the walk too.
+            assert_eq!(
+                kept_reason(&walk_value, &mystery.join("pk/node_modules")),
+                Some("unknown_origin")
+            );
+            assert_eq!(
+                kept_reason(&walk_value, &sb.work().join("build/inner/build")),
+                Some("unknown_origin")
+            );
+            if tracked.is_some() {
+                assert!(kept_reason(&walk_value, &sb.work().join("repo/build")).is_some());
+            }
+            // The noise inside a step is not looked at by the walk, and is kept
+            // by the snapshot: the one difference (also for a folder left out).
+            let noise = proj.join("pk/node_modules");
+            assert_eq!(kept_reason(&walk_value, &noise), None);
+            assert!(kept_reason(&snap_value, &noise).is_some());
+        }
+    }
+}
+
+// --- folders that cannot be read --------------------------------------------------------
+
+/// Restores the permissions of a folder when dropped, so the sandbox can be removed.
+struct Locked(PathBuf);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn lock(folder: &Path) -> Locked {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    Locked(folder.to_path_buf())
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_counted_named_and_said_in_the_text() {
+    if fs::read_dir("/root").is_ok() || unsafe { libc::geteuid() } == 0 {
+        common::skip("this user can read every folder (root): nothing is unreadable");
+        return;
+    }
+    let sb = Sandbox::new();
+    let ok = sb.rebuilt("home/work/ok/node_modules", MIB);
+    sb.rebuilt("home/work/locked/node_modules", 5 * MIB);
+    sb.rebuilt("home/work/deep/also-locked/node_modules", 5 * MIB);
+    let _a = lock(&sb.work().join("locked"));
+    let _b = lock(&sb.work().join("deep/also-locked"));
+    let (plan, value, code) = sb.plan(BASE_FREE, &["--free", "1000G"]);
+    assert_eq!(code, 8);
+    assert_eq!(step_paths(&plan), [ok.to_str().unwrap()]);
+    assert_eq!(value["source"]["unreadable_folders"], 2, "{value}");
+    let examples: Vec<&str> = value["source"]["unreadable_examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        examples,
+        [
+            sb.work().join("deep/also-locked").to_str().unwrap(),
+            sb.work().join("locked").to_str().unwrap()
+        ],
+        "named, in path order"
+    );
+    let out = sb.plan_output(Some(BASE_FREE), &["--free", "1000G", "--format", "text"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("WARNING: 2 folder(s) could not be read")
+            && text.contains("more space may be there than this plan counts")
+            && text.contains(sb.work().join("locked").to_str().unwrap()),
+        "{text}"
+    );
+    // Nothing unreadable: the count is 0 and the text has no warning.
+    drop((_a, _b));
+    let (_, value, _) = sb.plan(BASE_FREE, &["--free", "1000G"]);
+    assert_eq!(value["source"]["unreadable_folders"], 0);
+    assert!(value["source"]["unreadable_examples"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let out = sb.plan_output(Some(BASE_FREE), &["--free", "1000G", "--format", "text"]);
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("WARNING"));
+}
+
+#[test]
+fn a_plan_from_a_snapshot_says_the_scan_does_not_record_what_it_could_not_read() {
+    let sb = Sandbox::new();
+    sb.rebuilt("home/work/ok/node_modules", MIB);
+    sb.scan("home/work");
+    let db = sb.db();
+    let out = sb.plan_output(
+        Some(BASE_FREE),
+        &[
+            "--free",
+            "1000G",
+            "--snapshot",
+            db.to_str().unwrap(),
+            "--format",
+            "text",
+        ],
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("a snapshot does not record the folders the scan could not read"),
+        "{text}"
+    );
+}
+
+// --- nothing in the plan is more than needed ----------------------------------------------
+
+#[test]
+fn a_hard_linked_pair_that_reaches_the_goal_alone_leaves_the_bigger_folder_out() {
+    let sb = Sandbox::new();
+    // p and q are both links of one 4 MiB file; `big` has 2 MiB of its own; `m`
+    // is small and shares a file with `big` and with `p`. Each of m, big alone
+    // is no use once p and q go.
+    let big = sb.rebuilt("home/work/big/node_modules", 2 * MIB);
+    let m = sb.rebuilt("home/work/m/node_modules", 1024);
+    let p = sb.rebuilt_empty("home/work/p/node_modules");
+    let q = sb.rebuilt_empty("home/work/q/node_modules");
+    fs::write(p.join("one.bin"), vec![9u8; (4 * MIB) as usize]).unwrap();
+    fs::hard_link(p.join("one.bin"), q.join("one.bin")).unwrap();
+    fs::write(big.join("link-bm"), vec![5u8; 8192]).unwrap();
+    fs::hard_link(big.join("link-bm"), m.join("link-bm")).unwrap();
+    fs::write(m.join("link-mp"), vec![6u8; 8192]).unwrap();
+    fs::hard_link(m.join("link-mp"), p.join("link-mp")).unwrap();
+    let (plan, value, code) = sb.plan(BASE_FREE - MIB, &["--free", "202M"]);
+    assert_eq!(code, 0, "{value}");
+    let mut steps: Vec<&str> = step_paths(&plan);
+    steps.sort();
+    assert_eq!(
+        steps,
+        [p.to_str().unwrap(), q.to_str().unwrap()],
+        "p and q reach 3 MiB alone: {value}"
+    );
+    let mut dropped = left_out_of(&value, "goal_reached");
+    dropped.sort();
+    assert_eq!(dropped, [big.to_str().unwrap(), m.to_str().unwrap()]);
+    // The first of the pair adds little (its own blocks: the file it shares with
+    // q counts at q), and no step that adds something carries the note "frees
+    // nothing alone".
+    assert!(adds_of(&plan)[0] < 64 * 1024, "{:?}", adds_of(&plan));
+    let out = sb.plan_output(
+        Some(BASE_FREE - MIB),
+        &["--free", "202M", "--format", "text"],
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("frees nothing alone"), "{text}");
 }
 
 // --- bad input --------------------------------------------------------------------------

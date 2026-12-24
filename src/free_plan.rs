@@ -43,8 +43,26 @@
 //!    out. A folder of a unit that adds 0 by itself but is needed for the
 //!    next ones (the first of two clones) is a step with `adds` 0.
 //!
+//! 4. **Nothing in the plan is more than needed.** The rule above can take a
+//!    folder that a later one made useless (a folder of 12 KiB that was part of
+//!    a unit whose big step came after it). So the steps are looked at once
+//!    more, in a fixed order: the folder that frees the LEAST alone first (ties
+//!    by path), and each is dropped when what the rest frees together, counted
+//!    again with the shared files in mind and not by subtracting, still reaches
+//!    the goal. A goal that cannot be reached keeps its total: only a step that
+//!    adds nothing to it goes. What is dropped is left out (`goal_reached`, or
+//!    `adds_nothing` when the goal is out of reach); what stays is a set where
+//!    taking any one folder away loses the goal (or, out of reach, space), so
+//!    only the last step reaches the goal and every step that adds 0 is needed
+//!    by a later one. One pass is enough: removing a folder never frees less, so
+//!    a folder that was needed in a bigger set is needed in a smaller one.
+//!
 //! This is a greedy rule, not an optimal one (it does not look for the cheapest
-//! subset). It is what a person can check by reading the plan.
+//! subset). It is what a person can check by reading the plan. It is linear in
+//! the files of the folders: a set of thousands of folders that share files
+//! (virtual environments hard-linked to one cache) is counted by adding and
+//! taking out one folder at a time ([`Removing`]), never by counting the set
+//! again.
 
 use crate::cleanup::{checked_path, Listing};
 use crate::disk_use::Measured;
@@ -67,6 +85,29 @@ pub trait Sharing {
     /// What is freed if all of `which` go; the sure part when the whole cannot
     /// be known.
     fn freed_together(&self, which: &[usize]) -> u64;
+    /// A set of folders to add to and take out of one at a time.
+    fn removal(&self) -> Box<dyn Removing + '_>;
+}
+
+/// A set of folders and what they free together, changed one folder at a time.
+pub trait Removing {
+    fn add(&mut self, id: usize);
+    fn remove(&mut self, id: usize);
+    fn freed(&self) -> u64;
+}
+
+impl Removing for crate::disk_use::Removal<'_> {
+    fn add(&mut self, id: usize) {
+        crate::disk_use::Removal::add(self, id)
+    }
+
+    fn remove(&mut self, id: usize) {
+        crate::disk_use::Removal::remove(self, id)
+    }
+
+    fn freed(&self) -> u64 {
+        crate::disk_use::Removal::freed(self)
+    }
 }
 
 impl Sharing for Measured {
@@ -75,7 +116,15 @@ impl Sharing for Measured {
     }
 
     fn freed_together(&self, which: &[usize]) -> u64 {
-        Measured::freed_together(self, which).unwrap_or_else(|| self.freed_at_least(which))
+        let mut removal = Measured::removal(self);
+        for &id in which {
+            removal.add(id);
+        }
+        removal.freed()
+    }
+
+    fn removal(&self) -> Box<dyn Removing + '_> {
+        Box::new(Measured::removal(self))
     }
 }
 
@@ -176,7 +225,61 @@ pub fn select(candidates: &[Candidate<'_>], need: u64, sharing: &dyn Sharing) ->
             .not_needed
             .extend(unit.members.iter().map(|m| m.id));
     }
+    prune(&mut selection, need, &by_id, sharing);
     selection
+}
+
+/// Drop the steps nothing needs (module docs, rule 4).
+fn prune(
+    selection: &mut Selection,
+    need: u64,
+    by_id: &HashMap<usize, Candidate<'_>>,
+    sharing: &dyn Sharing,
+) {
+    if selection.steps.is_empty() {
+        return;
+    }
+    let reached = selection.total >= need;
+    // What the rest must still free: the goal, or, out of reach, all it frees.
+    let target = if reached { need } else { selection.total };
+    let mut removal = sharing.removal();
+    for step in &selection.steps {
+        removal.add(step.id);
+    }
+    let mut order: Vec<usize> = selection.steps.iter().map(|s| s.id).collect();
+    order.sort_by(|a, b| {
+        by_id[a]
+            .alone
+            .cmp(&by_id[b].alone)
+            .then_with(|| by_id[a].path.cmp(by_id[b].path))
+    });
+    let mut dropped: Vec<usize> = Vec::new();
+    for id in order {
+        removal.remove(id);
+        if removal.freed() >= target {
+            dropped.push(id);
+        } else {
+            removal.add(id);
+        }
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let gone: std::collections::HashSet<usize> = dropped.iter().copied().collect();
+    selection.steps.retain(|s| !gone.contains(&s.id));
+    let mut removal = sharing.removal();
+    let mut before = 0;
+    for step in &mut selection.steps {
+        removal.add(step.id);
+        step.adds = removal.freed() - before;
+        before = removal.freed();
+    }
+    selection.total = before;
+    if reached {
+        selection.not_needed.extend(dropped);
+    } else {
+        selection.adds_nothing.extend(dropped);
+    }
 }
 
 /// Add the folders of `unit` as steps, in order, stopping when the goal is
@@ -194,8 +297,10 @@ fn take_unit(unit: &Unit<'_>, need: u64, sharing: &dyn Sharing, selection: &mut 
     let mut before = 0u64;
     let mut kept: Vec<(usize, u64)> = Vec::new();
     let mut last_that_adds = None;
+    let mut removal = sharing.removal();
     for (n, id) in ids.iter().enumerate() {
-        let together = sharing.freed_together(&ids[..=n]);
+        removal.add(*id);
+        let together = removal.freed();
         let adds = together.saturating_sub(before);
         kept.push((*id, adds));
         if adds > 0 {
@@ -547,6 +652,31 @@ pub fn text(plan: &Plan, now: DateTime<Utc>, written: Option<&str>) -> String {
         }
         PlanSource::Paths { .. } => "Candidates named by the caller.".to_string(),
     });
+    match &plan.source {
+        PlanSource::Walk {
+            unreadable_folders,
+            unreadable_examples,
+            ..
+        } if *unreadable_folders > 0 => {
+            line(format!(
+                "WARNING: {unreadable_folders} folder(s) could not be read (permission denied or an I/O error), so what is inside them was not seen: candidates there are missing, and more space may be there than this plan counts (on macOS, a terminal without Full Disk Access cannot read many folders)."
+            ));
+            for example in unreadable_examples {
+                line(format!("      {}", one_line(example)));
+            }
+            if *unreadable_folders > unreadable_examples.len() as u64 {
+                line(format!(
+                    "      and {} more (the first {} are in the JSON plan)",
+                    *unreadable_folders - unreadable_examples.len() as u64,
+                    unreadable_examples.len()
+                ));
+            }
+        }
+        PlanSource::Snapshot { .. } => line(
+            "Note: a snapshot does not record the folders the scan could not read, so candidates there are not in it and more space may be there than this plan counts.".to_string(),
+        ),
+        _ => {}
+    }
     line(String::new());
 
     if goal.needed_bytes == 0 {
@@ -563,8 +693,14 @@ pub fn text(plan: &Plan, now: DateTime<Utc>, written: Option<&str>) -> String {
                 .rebuild
                 .as_ref()
                 .map_or(String::new(), |r| format!("rebuild: {}", r.rebuild_command));
-            let shares = if adds == 0 {
-                "  (shares data with the next steps: frees nothing alone)"
+            // Said only when it is true: the folder frees nothing alone, adds
+            // nothing here, and a later step adds the data they share (the plan
+            // never keeps a step that nothing later needs).
+            let needed_later = plan.steps[i + 1..]
+                .iter()
+                .any(|later| later.adds_expected_freed_bytes.unwrap_or(0) > 0);
+            let shares = if adds == 0 && step.hit.expected_freed_bytes == Some(0) && needed_later {
+                "  (frees nothing alone: it shares data with the next steps)"
             } else {
                 ""
             };
@@ -590,7 +726,7 @@ pub fn text(plan: &Plan, now: DateTime<Utc>, written: Option<&str>) -> String {
         }
     } else {
         line(format!(
-            "GOAL OUT OF REACH: free would be about {} after every folder disky may remove, {} short of the {} wanted.",
+            "GOAL OUT OF REACH: free would be about {} after every folder it found that disky may remove, {} short of the {} wanted.",
             fmt_size(goal.expected_free_after_bytes),
             fmt_size(goal.shortfall_bytes),
             fmt_size(goal.free_wanted_bytes)
@@ -754,6 +890,34 @@ mod tests {
                 .map(|(_, size)| size)
                 .sum()
         }
+
+        fn removal(&self) -> Box<dyn Removing + '_> {
+            Box::new(ModelRemoval {
+                model: self,
+                set: BTreeSet::new(),
+            })
+        }
+    }
+
+    /// The slow way: count the whole set again after every change.
+    struct ModelRemoval<'a> {
+        model: &'a Model,
+        set: BTreeSet<usize>,
+    }
+
+    impl Removing for ModelRemoval<'_> {
+        fn add(&mut self, id: usize) {
+            self.set.insert(id);
+        }
+
+        fn remove(&mut self, id: usize) {
+            self.set.remove(&id);
+        }
+
+        fn freed(&self) -> u64 {
+            let which: Vec<usize> = self.set.iter().copied().collect();
+            self.model.freed_together(&which)
+        }
     }
 
     const PATHS: [&str; 6] = ["/a", "/b", "/c", "/d", "/e", "/f"];
@@ -890,6 +1054,21 @@ mod tests {
             fn freed_together(&self, which: &[usize]) -> u64 {
                 which.iter().filter(|&&i| i == 1).map(|_| 10).sum()
             }
+            fn removal(&self) -> Box<dyn Removing + '_> {
+                struct Sum(BTreeSet<usize>);
+                impl Removing for Sum {
+                    fn add(&mut self, id: usize) {
+                        self.0.insert(id);
+                    }
+                    fn remove(&mut self, id: usize) {
+                        self.0.remove(&id);
+                    }
+                    fn freed(&self) -> u64 {
+                        self.0.iter().filter(|&&i| i == 1).map(|_| 10).sum()
+                    }
+                }
+                Box::new(Sum(BTreeSet::new()))
+            }
         }
         candidates[0].alone = Some(0);
         let selection = select(&candidates, 50, &Outside(&model));
@@ -908,6 +1087,276 @@ mod tests {
         assert_eq!(picked(&a).len(), 2);
     }
 
+    /// The case that showed the rule took too much: folders `b` (2 MB of its
+    /// own), `m` (12 KiB of its own, one file shared with `b` and one with `p`),
+    /// and `p` and `q`, both links of one 4 MB file. The first rule took all four
+    /// (6 MB) to reach 3 MB; `p` and `q` alone give 4 MB.
+    #[test]
+    fn a_folder_that_a_later_one_made_useless_is_not_a_step() {
+        let model = Model {
+            folders: vec![
+                vec![(1, 2_000_000), (7, 50)],              // b
+                vec![(2, 12_288), (7, 50), (8, 10)],        // m
+                vec![(3, 12_288), (8, 10), (4, 4_000_000)], // p
+                vec![(4, 4_000_000), (5, 12_288)],          // q
+            ],
+        };
+        let paths = ["/b", "/m", "/p", "/q"];
+        let candidates = model.candidates(&paths);
+        let selection = select(&candidates, 3_000_000, &model);
+        let ids: Vec<usize> = selection.steps.iter().map(|s| s.id).collect();
+        assert_eq!(
+            ids,
+            [2, 3],
+            "p and q reach the goal; b and m are not needed"
+        );
+        assert_eq!(selection.total, 4_000_000 + 12_288 * 2);
+        let mut not_needed = selection.not_needed.clone();
+        not_needed.sort();
+        assert_eq!(not_needed, [0, 1]);
+        // Needing more takes b and the rest too.
+        let selection = select(&candidates, 6_000_000, &model);
+        assert_eq!(selection.steps.len(), 3, "{:?}", picked(&selection));
+    }
+
+    /// What no choice may break, on random folders with shared data.
+    #[test]
+    fn no_step_is_more_than_needed_on_random_folders_with_shared_data() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self, below: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 33) % below
+            }
+        }
+        let names: Vec<String> = (0..9).map(|i| format!("/f{i}")).collect();
+        let (mut reached_cases, mut out_of_reach_cases, mut pruned_cases) = (0, 0, 0);
+        for seed in 0..3000u64 {
+            let mut rng = Lcg(seed + 7);
+            let n = 1 + rng.next(8) as usize;
+            let blobs = 1 + rng.next(7) as u32;
+            let sizes: Vec<u64> = (0..blobs).map(|_| 1 + rng.next(100)).collect();
+            let folders: Vec<Vec<(u32, u64)>> = (0..n)
+                .map(|_| {
+                    let mut held: Vec<(u32, u64)> = Vec::new();
+                    for b in 0..blobs {
+                        if rng.next(3) == 0 {
+                            held.push((b, sizes[b as usize]));
+                        }
+                    }
+                    held
+                })
+                .collect();
+            let model = Model { folders };
+            let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+            let candidates = model.candidates(&paths[..n]);
+            let everything: Vec<usize> = (0..n).collect();
+            let possible = model.freed_together(&everything);
+            let need = rng.next(possible + 60);
+            let selection = select(&candidates, need, &model);
+            let step_ids: Vec<usize> = selection.steps.iter().map(|s| s.id).collect();
+            let context = format!("seed {seed} folders {:?} need {need}", model.folders);
+
+            // Everything is somewhere, once.
+            let mut all: Vec<usize> = step_ids.clone();
+            all.extend(&selection.not_needed);
+            all.extend(&selection.adds_nothing);
+            all.extend(&selection.unknown_space);
+            all.sort();
+            assert_eq!(all, everything, "{context}");
+
+            // The numbers add up in the order given.
+            let mut running = 0;
+            for (k, step) in selection.steps.iter().enumerate() {
+                let now = model.freed_together(&step_ids[..=k]);
+                assert_eq!(step.adds, now - running, "{context}");
+                running = now;
+            }
+            assert_eq!(selection.total, running, "{context}");
+
+            if need == 0 {
+                assert!(selection.steps.is_empty(), "{context}");
+                continue;
+            }
+            if selection.total >= need {
+                reached_cases += 1;
+                if !selection.not_needed.is_empty() {
+                    pruned_cases += 1;
+                }
+                // Taking away any one step, the goal is lost.
+                for (k, _) in step_ids.iter().enumerate() {
+                    let mut rest = step_ids.clone();
+                    rest.remove(k);
+                    assert!(
+                        model.freed_together(&rest) < need,
+                        "step {k} is not needed: {context} steps {step_ids:?}"
+                    );
+                }
+                // Only the last one reaches it, and it adds something.
+                for end in 1..step_ids.len() {
+                    assert!(model.freed_together(&step_ids[..end]) < need, "{context}");
+                }
+                assert!(selection.steps.last().unwrap().adds > 0, "{context}");
+            } else {
+                out_of_reach_cases += 1;
+                // It frees all that can be freed, and no step could go without
+                // lowering it.
+                assert_eq!(selection.total, possible, "{context}");
+                for (k, _) in step_ids.iter().enumerate() {
+                    let mut rest = step_ids.clone();
+                    rest.remove(k);
+                    assert!(
+                        model.freed_together(&rest) < selection.total,
+                        "step {k} adds nothing: {context} steps {step_ids:?}"
+                    );
+                }
+            }
+            // A step that adds 0 is needed by a later one.
+            for (k, step) in selection.steps.iter().enumerate() {
+                if step.adds == 0 {
+                    assert!(
+                        selection.steps[k + 1..].iter().any(|later| later.adds > 0),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        // The cases are not all one kind.
+        assert!(reached_cases > 500, "{reached_cases}");
+        assert!(out_of_reach_cases > 100, "{out_of_reach_cases}");
+        assert!(pruned_cases > 50, "{pruned_cases}");
+    }
+
+    /// Thousands of folders in one unit (virtual environments hard-linked to one
+    /// cache file): choosing must not count the whole unit again for every step.
+    #[cfg(unix)]
+    #[test]
+    fn two_thousand_folders_sharing_one_file_are_chosen_in_a_blink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let cache = root.join("cache-file");
+        std::fs::write(&cache, vec![1u8; 1 << 20]).unwrap();
+        let folders: Vec<PathBuf> = (0..2000)
+            .map(|i| {
+                let folder = root.join(format!("venv{i:04}"));
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join("own"), vec![2u8; 4096]).unwrap();
+                std::fs::hard_link(&cache, folder.join("shared")).unwrap();
+                folder
+            })
+            .collect();
+        // The cache file's own name goes: its 2000 links are all in the folders.
+        std::fs::remove_file(&cache).unwrap();
+        let measured =
+            crate::disk_use::measure(&folders.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let paths: Vec<String> = folders
+            .iter()
+            .map(|f| f.to_str().unwrap().to_string())
+            .collect();
+        let candidates: Vec<Candidate<'_>> = (0..folders.len())
+            .map(|id| Candidate {
+                id,
+                alone: measured.alone(id).unwrap().freed,
+                path: &paths[id],
+            })
+            .collect();
+        let everything: Vec<usize> = (0..folders.len()).collect();
+        let all = measured.freed_at_least(&everything);
+        assert!(
+            all >= 2000 * 8192 + (1 << 20),
+            "{all}: the cache file counts when all go"
+        );
+        for need in [100_000u64, 4096 * 1000, all - 1, all] {
+            let started = std::time::Instant::now();
+            let selection = select(&candidates, need, &measured);
+            let took = started.elapsed();
+            eprintln!(
+                "need {need}: {} steps, total {}, {took:?}",
+                selection.steps.len(),
+                selection.total
+            );
+            assert!(selection.total >= need, "{need}");
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{took:?} for {need}"
+            );
+            let ids: Vec<usize> = selection.steps.iter().map(|s| s.id).collect();
+            if need == all {
+                // Only everything frees the shared file: every folder is needed.
+                assert_eq!(ids.len(), 2000);
+            }
+            assert!(measured.freed_at_least(&ids) >= need);
+        }
+    }
+
+    fn rebuilt_hit(path: &str, alone: u64) -> crate::cleanup::CleanupHit {
+        crate::cleanup::CleanupHit {
+            category: "node_modules".to_string(),
+            path: path.to_string(),
+            bytes: 10_000,
+            files: 1,
+            expected_freed_bytes: Some(alone),
+            link: None,
+            real_path: None,
+            rebuild: Some(crate::rebuild::Rebuild {
+                label: crate::rebuild::Label::Rebuilt,
+                rebuild_command: "npm ci".to_string(),
+                evidence: "package-lock.json beside it".to_string(),
+            }),
+        }
+    }
+
+    /// The note "frees nothing alone: it shares data with the next steps" is
+    /// printed for a step that frees nothing alone, adds nothing here, and has
+    /// a later step that adds: never for any other.
+    #[test]
+    fn the_note_about_shared_data_is_printed_only_when_it_is_true() {
+        let plan = Plan::build_goal(GoalPlanParts {
+            created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
+            source: PlanSource::Walk {
+                root: "/home/me".to_string(),
+                targets: vec!["node_modules".to_string()],
+                entries_seen: 3,
+                unreadable_folders: 0,
+                unreadable_examples: vec![],
+            },
+            exclusions: vec![],
+            hits: &[
+                rebuilt_hit("/home/me/first/node_modules", 0),
+                rebuilt_hit("/home/me/second/node_modules", 40),
+                rebuilt_hit("/home/me/third/node_modules", 10),
+            ],
+            adds: &[0, 40, 160],
+            left_out: vec![],
+            kept: &[],
+            not_inspected: Default::default(),
+            free_wanted_bytes: 300,
+            volume: "/home/me".to_string(),
+            volume_total_bytes: 1000,
+            free_now_bytes: 100,
+            left_out_expected_freed_bytes: 0,
+        })
+        .unwrap();
+        let shown = text(&plan, "2026-12-23T12:00:00Z".parse().unwrap(), None);
+        let lines: Vec<&str> = shown.lines().collect();
+        let noted: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("frees nothing alone"))
+            .collect();
+        assert_eq!(noted.len(), 1, "{shown}");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("frees nothing alone"))
+            .unwrap();
+        assert!(
+            lines[at - 1].contains("first") && lines[at].contains("+0 B"),
+            "{shown}"
+        );
+    }
+
     fn empty_goal_plan() -> Plan {
         Plan::build_goal(GoalPlanParts {
             created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
@@ -915,6 +1364,8 @@ mod tests {
                 root: "/home/me".to_string(),
                 targets: vec!["node_modules".to_string()],
                 entries_seen: 3,
+                unreadable_folders: 0,
+                unreadable_examples: vec![],
             },
             exclusions: vec![],
             hits: &[],

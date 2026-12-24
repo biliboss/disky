@@ -208,6 +208,8 @@ pub struct Measured {
     /// A folder named twice (two spellings of one real folder) is covered by
     /// the first.
     duplicate_of: Vec<Option<usize>>,
+    /// The other way round: folder -> the later folders that are the same one.
+    duplicates_of: HashMap<usize, Vec<usize>>,
 }
 
 /// Measure `folders` on disk, links not followed. The folders are walked in
@@ -250,10 +252,7 @@ fn measure_at(folders: &[&Path], ceiling: Level) -> Measured {
             walk_folder(i, folder, meta, &ids, &probe).map_err(|e| (e.kind(), e.to_string()))
         })
         .collect();
-    Measured {
-        walks,
-        duplicate_of,
-    }
+    Measured::new(walks, duplicate_of)
 }
 
 /// [`measure`] for one folder: what is freed if it alone goes.
@@ -262,12 +261,26 @@ pub fn measure_folder(folder: &Path) -> io::Result<FolderUse> {
 }
 
 impl Measured {
+    fn new(
+        walks: Vec<Result<Acc, (io::ErrorKind, String)>>,
+        duplicate_of: Vec<Option<usize>>,
+    ) -> Measured {
+        let mut duplicates_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, first) in duplicate_of.iter().enumerate() {
+            if let Some(first) = first {
+                duplicates_of.entry(*first).or_default().push(i);
+            }
+        }
+        Measured {
+            walks,
+            duplicate_of,
+            duplicates_of,
+        }
+    }
+
     /// A measurement of no folders.
     pub fn empty() -> Measured {
-        Measured {
-            walks: Vec::new(),
-            duplicate_of: Vec::new(),
-        }
+        Measured::new(Vec::new(), Vec::new())
     }
 
     pub fn len(&self) -> usize {
@@ -408,6 +421,182 @@ impl Measured {
                         .as_ref()
                         .is_ok_and(|walk| walk.contains.contains(&i)))
         })
+    }
+}
+
+/// Folders added to a set and taken out of it one at a time, with what the set
+/// frees together kept up to date: the same number as
+/// [`Measured::freed_at_least`] over the folders in it, but each change costs
+/// the files of that one folder instead of a new count of the whole set. A
+/// choice that adds and takes out thousands of folders that share files (many
+/// virtual environments hard-linked to one cache) needs this: a new count per
+/// step is quadratic.
+///
+/// A folder that could not be measured in full counts nothing, as in
+/// [`Measured::freed_at_least`].
+pub struct Removal<'a> {
+    measured: &'a Measured,
+    members: std::collections::HashSet<usize>,
+    /// How many members cover a folder (it is inside them, or the same one):
+    /// a covered folder adds nothing, its files are counted by the cover.
+    covered: HashMap<usize, u32>,
+    /// Files with several links or clones, over the folders that count:
+    /// links seen so far, and the file.
+    inodes: HashMap<Id, (u64, Inode)>,
+    groups: HashMap<(u64, u64), CloneTally>,
+    freed: u64,
+}
+
+/// The files of one clone id that are fully removed.
+#[derive(Debug)]
+struct CloneTally {
+    members: u64,
+    removed: u64,
+    /// Size of each removed file, counted.
+    sizes: std::collections::BTreeMap<u64, u64>,
+}
+
+impl CloneTally {
+    /// The data is freed once, when the last of the clones goes.
+    fn bonus(&self) -> u64 {
+        if self.removed > 0 && self.removed == self.members {
+            self.sizes.keys().next().copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
+impl Measured {
+    /// An empty set of folders to add to and take out of; see [`Removal`].
+    pub fn removal(&self) -> Removal<'_> {
+        Removal {
+            measured: self,
+            members: std::collections::HashSet::new(),
+            covered: HashMap::new(),
+            inodes: HashMap::new(),
+            groups: HashMap::new(),
+            freed: 0,
+        }
+    }
+}
+
+impl Removal<'_> {
+    /// What the folders in the set free if all of them go.
+    pub fn freed(&self) -> u64 {
+        self.freed
+    }
+
+    /// Put folder `i` (an index into the folders given to [`measure`]) in the set.
+    pub fn add(&mut self, i: usize) {
+        if !self.members.insert(i) {
+            return;
+        }
+        for j in self.covers(i) {
+            let count = self.covered.entry(j).or_default();
+            *count += 1;
+            if *count == 1 && self.members.contains(&j) {
+                self.count_walk(j, false);
+            }
+        }
+        if !self.is_covered(i) {
+            self.count_walk(i, true);
+        }
+    }
+
+    /// Take folder `i` out of the set.
+    pub fn remove(&mut self, i: usize) {
+        if !self.members.remove(&i) {
+            return;
+        }
+        if !self.is_covered(i) {
+            self.count_walk(i, false);
+        }
+        for j in self.covers(i) {
+            let count = self.covered.entry(j).or_default();
+            *count -= 1;
+            if *count == 0 && self.members.contains(&j) {
+                self.count_walk(j, true);
+            }
+        }
+    }
+
+    fn is_covered(&self, i: usize) -> bool {
+        self.covered.get(&i).is_some_and(|n| *n > 0)
+    }
+
+    /// The other asked folders that folder `i` covers.
+    fn covers(&self, i: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .measured
+            .duplicates_of
+            .get(&i)
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(acc) = &self.measured.walks[i] {
+            out.extend(acc.contains.iter().copied().filter(|j| *j != i));
+        }
+        out
+    }
+
+    /// Count (or stop counting) what the walk of folder `i` saw.
+    fn count_walk(&mut self, i: usize, add: bool) {
+        let Ok(acc) = &self.measured.walks[i] else {
+            return;
+        };
+        if acc.clone_unknown {
+            return;
+        }
+        if add {
+            self.freed += acc.plain_freed;
+        } else {
+            self.freed -= acc.plain_freed;
+        }
+        for (id, inode) in &acc.inodes {
+            let entry = self.inodes.entry(*id).or_insert((0, *inode));
+            let was_whole = entry.0 >= inode.nlink;
+            if add {
+                entry.0 += inode.links_seen;
+            } else {
+                entry.0 -= inode.links_seen;
+            }
+            let is_whole = entry.0 >= inode.nlink;
+            if was_whole != is_whole {
+                self.count_file(*id, *inode, is_whole);
+            }
+        }
+    }
+
+    /// A file whose links are now all inside the set (or no longer are).
+    fn count_file(&mut self, id: Id, inode: Inode, whole: bool) {
+        if whole {
+            self.freed += inode.private;
+        } else {
+            self.freed -= inode.private;
+        }
+        let Some(clone) = inode.clone else { return };
+        let group = self
+            .groups
+            .entry((id.0, clone.id))
+            .or_insert_with(|| CloneTally {
+                members: clone.members,
+                removed: 0,
+                sizes: Default::default(),
+            });
+        let before = group.bonus();
+        if whole {
+            group.removed += 1;
+            *group.sizes.entry(inode.allocated).or_default() += 1;
+        } else {
+            group.removed -= 1;
+            if let Some(n) = group.sizes.get_mut(&inode.allocated) {
+                *n -= 1;
+                if *n == 0 {
+                    group.sizes.remove(&inode.allocated);
+                }
+            }
+        }
+        self.freed = self.freed - before + group.bonus();
     }
 }
 
@@ -1379,20 +1568,116 @@ mod tests {
     /// alone it is exact, together the number is only a floor.
     #[test]
     fn data_shared_with_uncounted_copies_makes_the_total_unknown_and_never_the_full_blocks() {
-        let measured = Measured {
-            walks: vec![Ok(Acc {
+        let measured = Measured::new(
+            vec![Ok(Acc {
                 files: 1,
                 plain_allocated: 1000,
                 plain_freed: 10,
                 plain_shares_unknown: true,
                 ..Acc::default()
             })],
-            duplicate_of: vec![None],
-        };
+            vec![None],
+        );
         let alone = measured.alone(0).unwrap();
         assert_eq!((alone.allocated, alone.freed), (1000, Some(10)));
         assert_eq!(measured.freed_together(&[0]), None);
         assert_eq!(measured.freed_at_least(&[0]), 10, "not the 1000 blocks");
+    }
+
+    /// A deterministic stream of numbers for the model tests below.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % below
+        }
+    }
+
+    /// Folders made of files with several links and clone families, some inside
+    /// others or the same twice.
+    fn random_measured(rng: &mut Lcg) -> Measured {
+        let folders = 3 + rng.next(8) as usize;
+        let files = 2 + rng.next(10);
+        let pool: Vec<Inode> = (0..files)
+            .map(|k| {
+                let clone_id = 1 + k % 3;
+                let size = 4096 * (1 + rng.next(4));
+                Inode {
+                    links_seen: 1,
+                    nlink: 1 + rng.next(3),
+                    allocated: size,
+                    private: if rng.next(2) == 0 {
+                        size
+                    } else {
+                        rng.next(2) * 512
+                    },
+                    clone: (rng.next(2) == 0).then_some(CloneGroup {
+                        id: clone_id,
+                        members: (0..files).filter(|f| 1 + f % 3 == clone_id).count() as u64,
+                    }),
+                    shares_unknown: false,
+                }
+            })
+            .collect();
+        let mut duplicate_of = vec![None; folders];
+        let mut walks = Vec::new();
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..folders {
+            let mut acc = Acc {
+                plain_freed: 512 * rng.next(5),
+                plain_allocated: 512 * rng.next(5),
+                ..Acc::default()
+            };
+            for (k, inode) in pool.iter().enumerate() {
+                if rng.next(3) == 0 {
+                    acc.inodes.insert((1, k as u64), *inode);
+                }
+            }
+            for j in 0..folders {
+                if j != i && rng.next(8) == 0 {
+                    acc.contains.push(j);
+                }
+            }
+            if i > 0 && rng.next(10) == 0 {
+                duplicate_of[i] = Some(rng.next(i as u64) as usize);
+            }
+            acc.clone_unknown = rng.next(12) == 0;
+            walks.push(if rng.next(15) == 0 {
+                Err((io::ErrorKind::PermissionDenied, "no".to_string()))
+            } else {
+                Ok(acc)
+            });
+        }
+        Measured::new(walks, duplicate_of)
+    }
+
+    #[test]
+    fn a_removal_adding_and_taking_out_folders_equals_counting_the_whole_set() {
+        for seed in 0..400u64 {
+            let mut rng = Lcg(seed + 1);
+            let measured = random_measured(&mut rng);
+            let mut removal = measured.removal();
+            let mut set: Vec<usize> = Vec::new();
+            for step in 0..60 {
+                let i = rng.next(measured.len() as u64) as usize;
+                if set.contains(&i) {
+                    removal.remove(i);
+                    set.retain(|x| *x != i);
+                } else {
+                    removal.add(i);
+                    set.push(i);
+                }
+                assert_eq!(
+                    removal.freed(),
+                    measured.freed_at_least(&set),
+                    "seed {seed} step {step} set {set:?}"
+                );
+            }
+        }
     }
 
     #[test]

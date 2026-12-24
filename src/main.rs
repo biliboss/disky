@@ -113,12 +113,16 @@ struct PlanFreeArgs {
     format: Format,
 }
 
-/// Free and total space of the volume holding `volume`. Tests set
-/// `DISKY_TEST_FREE_BYTES` to pretend the volume has that much free (a plan
-/// never acts on it: it only changes what the plan says is missing); it is
-/// not documented for users.
+/// Free and total space of the volume holding `volume`.
+///
+/// In a build with debug assertions only (`cargo build`, `cargo test`; never a
+/// release binary, so `cargo install disky` and the tarballs ignore it), the
+/// tests set `DISKY_TEST_FREE_BYTES` to pretend the volume has that much free:
+/// it only changes what the plan says is missing, and a plan never acts on it.
 fn free_space_of(volume: &std::path::Path) -> Result<disky::guard::Space, DiskyError> {
+    #[allow(unused_mut)]
     let mut space = disky::guard::disk_space(volume)?;
+    #[cfg(debug_assertions)]
     if let Some(text) = std::env::var_os("DISKY_TEST_FREE_BYTES") {
         let free: u64 = text
             .to_str()
@@ -210,22 +214,35 @@ fn plan_free(args: PlanFreeArgs) -> anyhow::Result<()> {
                     .map_err(|e| DiskyError::io(format!("cannot resolve {root_arg}: {e}")))?,
             );
             let rules = disky::ignore::Exclusions::load(Some(&root), &args.exclude)?;
-            let found = disky::find_targets::find(&root, &targets)?;
-            let mut paths = found.folders;
+            let searcher = disky::find_targets::Searcher::new(&targets);
+            let mut found = searcher.search(&root)?;
+            let mut paths = std::mem::take(&mut found.folders);
             paths.sort();
-            let kept_extra: Vec<Kept> = found
-                .not_text
-                .iter()
-                .map(|p| Kept::unresolvable(p, NOT_TEXT_DETAIL.to_string()))
-                .collect();
             let git = GitCheck::new();
-            let listing = disky::cleanup_paths::list_paths(
+            // A candidate that is kept for what it is (a person's `build`
+            // folder, a `node_modules` nobody can rebuild) is searched too, so
+            // the walk finds what a snapshot of the same tree finds.
+            let inside = std::cell::RefCell::new(found);
+            let listing = disky::cleanup_paths::list_paths_searching(
                 &paths,
                 Origin::Rules,
                 &rules,
                 &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
                 &git,
+                &|folder| {
+                    let mut more = searcher.search_inside(std::path::Path::new(folder));
+                    let mut folders = std::mem::take(&mut more.folders);
+                    folders.sort();
+                    inside.borrow_mut().absorb(more);
+                    folders
+                },
             );
+            let found = inside.into_inner();
+            let kept_extra: Vec<Kept> = found
+                .not_text
+                .iter()
+                .map(|p| Kept::unresolvable(p, NOT_TEXT_DETAIL.to_string()))
+                .collect();
             let root_text = root
                 .to_str()
                 .filter(|r| !r.contains('\u{FFFD}'))
@@ -239,6 +256,8 @@ fn plan_free(args: PlanFreeArgs) -> anyhow::Result<()> {
                 root: root_text.to_string(),
                 targets: targets.clone(),
                 entries_seen: found.entries_seen,
+                unreadable_folders: found.unreadable.count,
+                unreadable_examples: found.unreadable.examples,
             };
             (source, root, rules, listing, kept_extra)
         }

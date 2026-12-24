@@ -90,6 +90,20 @@ impl KeepReason {
         KeepReason::GitUnknown,
     ];
 
+    /// The reason is about WHERE the path is, so it holds for everything inside
+    /// it too: nothing in a kept folder of this kind can be a candidate. Any
+    /// other reason is about the folder itself (what it is, who uses it, what
+    /// git tracks in it), and a folder inside it can still pass every check.
+    pub fn holds_for_everything_inside(self) -> bool {
+        matches!(
+            self,
+            KeepReason::LinkToOtherVolume
+                | KeepReason::PathIsLink
+                | KeepReason::ChangedSinceListing
+                | KeepReason::RelativePath
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             KeepReason::LinkToOtherVolume => "link_to_other_volume",

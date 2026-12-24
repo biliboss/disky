@@ -204,6 +204,22 @@ pub fn list_paths(
     take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
     git: &GitCheck,
 ) -> Listing {
+    list_paths_searching(paths, origin, rules, take_snapshot, git, &|_| Vec::new())
+}
+
+/// [`list_paths`], and a path that is kept for a reason about the folder itself
+/// ([`KeepReason::holds_for_everything_inside`] is false) is searched: what
+/// `search_inside` returns for it (candidates strictly inside, which the caller
+/// found by name) goes through the same checks, and so on until nothing new
+/// comes up. A folder that is kept because of where it is (a link) is not.
+pub fn list_paths_searching(
+    paths: &[String],
+    origin: Origin,
+    rules: &Exclusions,
+    take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
+    git: &GitCheck,
+    search_inside: &dyn Fn(&str) -> Vec<String>,
+) -> Listing {
     let mut listing = Listing {
         hits: Vec::new(),
         kept: Vec::new(),
@@ -219,14 +235,14 @@ pub fn list_paths(
             Err(e) => Usage::Unknown(e.reason.clone()),
         }
     };
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = paths.iter().cloned().collect();
     let mut candidates: Vec<CleanupHit> = Vec::new();
-    for path in paths {
+    while let Some(path) = queue.pop_front() {
         let path = path.as_str();
-        if seen.contains(&path) {
+        if !seen.insert(path.to_string()) {
             continue;
         }
-        seen.push(path);
         let mut hit = CleanupHit {
             category: category_of(Path::new(path), origin),
             path: path.to_string(),
@@ -251,6 +267,9 @@ pub fn list_paths(
         }
         match check_before_delete(&hit, origin, rules, &usage, git) {
             Err(kept) => {
+                if !kept.reason.holds_for_everything_inside() {
+                    queue.extend(search_inside(path));
+                }
                 listing.kept.push(kept);
                 continue;
             }

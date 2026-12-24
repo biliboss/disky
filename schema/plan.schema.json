@@ -174,7 +174,7 @@
         },
         {
           "type": "object",
-          "required": ["kind", "root", "targets", "entries_seen"],
+          "required": ["kind", "root", "targets", "entries_seen", "unreadable_folders", "unreadable_examples"],
           "properties": {
             "kind": { "const": "walk" },
             "root": {
@@ -191,6 +191,17 @@
               "type": "integer",
               "minimum": 0,
               "description": "Files and folders seen while looking."
+            },
+            "unreadable_folders": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Folders the look could not read (permission denied, an I/O error; on macOS often a folder that needs Full Disk Access). What is inside them was not seen: candidates there are missing from the plan and the space they would give is not counted, so more space may be there than the plan says. A folder that vanished while looking is not counted."
+            },
+            "unreadable_examples": {
+              "type": "array",
+              "maxItems": 5,
+              "items": { "$ref": "#/$defs/Text" },
+              "description": "Up to 5 of those folders, the first in path order, as text (a name that is not valid text has U+FFFD in it). Provenance only; never more than `unreadable_folders`."
             }
           },
           "additionalProperties": false,
