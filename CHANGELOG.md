@@ -174,6 +174,12 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   a step, not silently missing ("out of reach" for a goal that was reachable).
   What passes the checks is still not entered. The one difference: a snapshot
   also lists what is inside such a folder as kept; the look does not.
+- **Searching inside kept folders is cheap.** The look checks a level of
+  candidates at a time (git is asked per repository in batches of 64, not once
+  per folder), makes one thread pool for all its walks, and reads small kept
+  folders on one thread. A pnpm project with 1 500 nested folders: 1.4 s → 0.14 s;
+  20 of them: about 25 s → 3 s. The checks and their order are the same; a test
+  compares a level with each folder alone, another counts git calls.
 - **Folders the look could not read are said.** The `walk` source has
   `unreadable_folders` and `unreadable_examples` (up to 5), and the text warns
   that candidates there are missing and more space may be there than the plan

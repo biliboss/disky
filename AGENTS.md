@@ -399,6 +399,25 @@ disky plan --free 30G --format json     # the plan itself on stdout
   `unknown_origin` for npm's nested `node_modules`, a `build` inside cargo's
   `target`), the walk does not; `tests/plan_free.rs` compares steps, `left_out`
   and `kept` of both on one tree full of traps and filters exactly that.
+  **Cost of the search (by level, one pool).** The listing works level by
+  level (`cleanup_paths::list_paths_searching`, `check_level`): the paths named
+  are one level, what searching the kept ones found is the next, and so on. Each
+  level runs the checks of `check_before_delete` in the same order, each over the
+  folders that passed the one before, so git is asked about a whole level in
+  batches of 64 per repository (`cleanup::git_findings`,
+  `unfinished_work_many`), as a snapshot listing asks, not once per folder; a
+  test holds a level to the answers of `check_before_delete` folder by folder.
+  A `Searcher` makes ONE thread pool for all its walks (a pool per walk started
+  a thread per CPU each time: 18 000 threads for one pnpm project), and a search
+  inside a kept folder reads up to 2 000 entries on the calling thread before it
+  uses the pool, since most hold a handful. A pnpm project with 1 500 nested
+  `node_modules` (Linux, dev build): 1.4 s → 0.14 s; 20 of them: 18–27 s →
+  2.8–3.1 s (the same plan from a snapshot: 2.2 s). What is left is the checks,
+  not git or the walk: about 40 `readlink` and 20 `stat` per candidate
+  (`keep::check` canonicalises each path), the same for a snapshot. Tests count
+  git calls (`cleanup_paths`: 70 folders found inside one kept folder are two
+  calls), never seconds. The text shows 3 examples per reason and "and N more
+  (all in the JSON plan)", so 1 500 kept folders are about 17 lines.
   **Folders it could not read** (permission denied, an I/O error: on macOS
   without Full Disk Access it is common) are counted: the `walk` source has
   `unreadable_folders` and up to 5 `unreadable_examples` (path order), and the
