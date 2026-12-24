@@ -58,8 +58,9 @@
 //!   with the file system object. Useful for finding which files are pure
 //!   clones of each other (as they will have the same clone-id)";
 //! - `ATTR_CMNEXT_CLONE_REFCNT`: the number of full clones. The man page says
-//!   the files that share all blocks with this one; **measured on macOS 15 (CI, arm64 and x86_64)
-//!   it counts the file itself**: a fresh file has 1, a file and one clone have
+//!   the files that share all blocks with this one; **measured on CI runners
+//!   (macOS 15 arm64 and x86_64; the tests also pass on macOS 26 arm64) it
+//!   counts the file itself**: a fresh file has 1, a file and one clone have
 //!   2 each, a clone of a clone makes 3.
 //!
 //! What a macOS CI runner showed (8 MiB file `A`; see the tests in
