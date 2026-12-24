@@ -2,7 +2,7 @@
 name = "disky"
 version = "0.12.0"
 edition = "2021"
-description = "Fast macOS disk analyzer and cleanup CLI in Rust — ncdu / dust / GrandPerspective alternative with snapshot diff, agent-native JSON, and Trash-restorable cleanup."
+description = "Disk usage analyzer and careful cleanup CLI for macOS and Linux: snapshots you can query and diff, cleanup that checks git, running processes and links first, free-space plans with receipts, JSON output."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/biliboss/disky"
 homepage = "https://biliboss.github.io/disky"
@@ -10,7 +10,7 @@ documentation = "https://docs.rs/disky"
 keywords = ["disk-usage", "disk-analyzer", "ncdu", "macos", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 readme = "README.md"
-rust-version = "1.75"
+rust-version = "1.88"
 
 [lib]
 name = "disky"
