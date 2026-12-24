@@ -87,12 +87,10 @@ struct CleanupPathsArgs {
     format: Format,
 }
 
-/// `disky cleanup --plan FILE`: make the plan of this dry run and write it to
-/// a file that does not exist yet. Nothing is printed here; a plan that cannot
-/// be made or written is an error before the normal report is shown.
-fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<disky::plan::Plan> {
-    let plan = disky::plan::Plan::build(parts)
-        .map_err(|e| DiskyError::generic(format!("cannot make a plan: {e}")))?;
+/// `disky cleanup --plan FILE`: write the plan of this dry run to a file that
+/// does not exist yet. Nothing is printed here; a plan that cannot be written
+/// is an error before the normal report is shown.
+fn write_plan(file: &str, plan: &disky::plan::Plan) -> anyhow::Result<()> {
     plan.write_new(std::path::Path::new(file)).map_err(|e| {
         let hint = if e.kind() == std::io::ErrorKind::AlreadyExists {
             "; a plan never replaces a file, choose one that does not exist"
@@ -104,7 +102,12 @@ fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<d
         error.retryable = e.kind() != std::io::ErrorKind::AlreadyExists;
         error
     })?;
-    Ok(plan)
+    Ok(())
+}
+
+/// The CLI's error for a failure of the library front.
+fn from_sdk<T>(result: Result<T, disky::sdk::Error>) -> Result<T, DiskyError> {
+    result.map_err(disky::sdk::Error::into_cli_error)
 }
 
 struct PlanFreeArgs {
@@ -117,80 +120,14 @@ struct PlanFreeArgs {
     format: Format,
 }
 
-/// Free and total space of the volume holding `volume`.
-///
-/// In a build with debug assertions only (`cargo build`, `cargo test`; never a
-/// release binary, so `cargo install disky` and the tarballs ignore it), the
-/// tests set `DISKY_TEST_FREE_BYTES` to pretend the volume has that much free:
-/// it only changes what the plan says is missing, and a plan never acts on it.
-fn free_space_of(volume: &std::path::Path) -> Result<disky::guard::Space, DiskyError> {
-    #[allow(unused_mut)]
-    let mut space = disky::guard::disk_space(volume)?;
-    #[cfg(debug_assertions)]
-    if let Some(text) = std::env::var_os("DISKY_TEST_FREE_BYTES") {
-        let free: u64 = text
-            .to_str()
-            .and_then(|t| t.parse().ok())
-            .ok_or_else(|| DiskyError::generic("DISKY_TEST_FREE_BYTES is not a number"))?;
-        space.free = free;
-        space.total = space.total.max(free);
-    }
-    Ok(space)
-}
-
-/// `disky plan --free SIZE` (see `disky::free_plan`): nothing is deleted.
+/// `disky plan --free SIZE` (see `disky::sdk::plan_free_space`): nothing is
+/// deleted.
 fn plan_free(args: PlanFreeArgs) -> anyhow::Result<()> {
-    use disky::cleanup::Origin;
-    use disky::free_plan::{goal_volume_path, make_plan, GoalRun};
-    use disky::git_check::GitCheck;
-    use disky::in_use::{self, ProcessSnapshot};
-    use disky::keep::Kept;
-    use disky::plan::{PlanSource, NOT_TEXT_DETAIL};
+    use disky::sdk::{Candidates, FreeSpaceOptions};
 
-    let wanted = disky::guard::parse_size(&args.free)?;
-    let targets: Vec<String> = if args.target.is_empty() {
-        cleanup::default_target_names()
-            .into_iter()
-            .map(String::from)
-            .collect()
-    } else {
-        args.target
-    };
-    let created_at = chrono::Utc::now();
-    let (source, volume, rules, listing, kept_extra) = match &args.snapshot {
-        Some(spec) => {
-            let snapshot_path = snapshots::resolve(spec)?;
-            let conn = db::open_read_only(&snapshot_path)?;
-            let meta = db::read_scan_meta(&conn);
-            let scan_root = meta
-                .as_ref()
-                .map(|m| std::path::PathBuf::from(&m.root))
-                .filter(|root| root.is_absolute())
-                .ok_or_else(|| {
-                    DiskyError::generic(
-                        "the snapshot has no absolute scan root (an old `disky scan .`), so disky cannot tell which volume it is about; scan again or use --root",
-                    )
-                })?;
-            let rules = disky::ignore::Exclusions::load(Some(&scan_root), &args.exclude)?;
-            // No limit: a limit would hide candidates the plan must account for.
-            let listing = cleanup::list(&conn, &targets, usize::MAX, &rules)?;
-            let snapshot_file = scan::absolute_root(&snapshot_path).map_err(|e| {
-                DiskyError::io(format!("cannot resolve the snapshot {snapshot_path}: {e}"))
-            })?;
-            let scanned_at = meta
-                .as_ref()
-                .and_then(|m| chrono::DateTime::<chrono::Utc>::from_timestamp(m.started_at, 0))
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            let source = PlanSource::Snapshot {
-                snapshot: snapshot_file,
-                scan_root: meta.as_ref().map(|m| m.root.clone()),
-                scanned_at,
-                scan_complete: meta.as_ref().map(|m| m.completed),
-                targets: targets.clone(),
-                limit: None,
-            };
-            (source, scan_root, rules, listing, Vec::new())
-        }
+    let wanted = from_sdk(disky::sdk::parse_size(&args.free))?;
+    let candidates = match &args.snapshot {
+        Some(spec) => Candidates::Snapshot(spec.clone()),
         None => {
             // `.diskyignore` is read from each folder up to $HOME: without
             // HOME that cannot be done.
@@ -213,74 +150,23 @@ fn plan_free(args: PlanFreeArgs) -> anyhow::Result<()> {
                     root.display()
                 ))
             })?;
+            // The library never reads the working directory: a relative
+            // `--root` is made absolute here.
             let root = std::path::PathBuf::from(
                 scan::absolute_root(root_arg)
                     .map_err(|e| DiskyError::io(format!("cannot resolve {root_arg}: {e}")))?,
             );
-            let rules = disky::ignore::Exclusions::load(Some(&root), &args.exclude)?;
-            let searcher = disky::find_targets::Searcher::new(&targets);
-            let mut found = searcher.search(&root)?;
-            let mut paths = std::mem::take(&mut found.folders);
-            paths.sort();
-            let git = GitCheck::new();
-            // A candidate that is kept for what it is (a person's `build`
-            // folder, a `node_modules` nobody can rebuild) is searched too, so
-            // the walk finds what a snapshot of the same tree finds.
-            let inside = std::cell::RefCell::new(found);
-            let listing = disky::cleanup_paths::list_paths_searching(
-                &paths,
-                Origin::Rules,
-                &rules,
-                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
-                &git,
-                &|folder| {
-                    let mut more = searcher.search_inside(std::path::Path::new(folder));
-                    let mut folders = std::mem::take(&mut more.folders);
-                    folders.sort();
-                    inside.borrow_mut().absorb(more);
-                    folders
-                },
-            );
-            let found = inside.into_inner();
-            let kept_extra: Vec<Kept> = found
-                .not_text
-                .iter()
-                .map(|p| Kept::unresolvable(p, NOT_TEXT_DETAIL.to_string()))
-                .collect();
-            let root_text = root
-                .to_str()
-                .filter(|r| !r.contains('\u{FFFD}'))
-                .ok_or_else(|| {
-                    DiskyError::io(format!(
-                        "{} is not valid text, so a plan cannot name it",
-                        root.display()
-                    ))
-                })?;
-            let source = PlanSource::Walk {
-                root: root_text.to_string(),
-                targets: targets.clone(),
-                entries_seen: found.entries_seen,
-                unreadable_folders: found.unreadable.count,
-                unreadable_examples: found.unreadable.examples,
-            };
-            (source, root, rules, listing, kept_extra)
+            Candidates::Walk(root)
         }
     };
-    let volume = goal_volume_path(&volume);
-    let space = free_space_of(&volume)?;
-    let plan = make_plan(GoalRun {
-        created_at,
-        source,
-        exclusions: rules.in_force(),
-        wanted,
-        volume,
-        space,
-        listing,
-        kept_extra,
-    })?;
+    let mut options = FreeSpaceOptions::new(wanted, candidates).targets(args.target);
+    for pattern in args.exclude {
+        options = options.exclude(pattern);
+    }
+    let plan = from_sdk(disky::sdk::plan_free_space(&options))?;
     let json = plan.to_json_pretty();
     if let Some(file) = &args.out {
-        disky::free_plan::write_out(file, &plan)?;
+        from_sdk(disky::sdk::write_plan(&plan, file))?;
     }
     match args.format {
         Format::Json => print!("{json}"),
@@ -324,10 +210,8 @@ fn plan_written_note(file: &str, plan: &disky::plan::Plan) {
 /// `disky cleanup --path / --paths-stdin0`: the cleanup checks for folders the
 /// caller names (see `disky::cleanup_paths`).
 fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
-    use disky::cleanup::Origin;
     use disky::cleanup_paths as by_path;
-    use disky::git_check::GitCheck;
-    use disky::in_use::{self, ProcessSnapshot};
+    use disky::in_use;
     use disky::keep::Kept;
     use std::io::Read;
 
@@ -366,72 +250,51 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
             .into());
         }
     }
-    let mut paths = args.paths;
-    let mut kept: Vec<Kept> = Vec::new();
+    let mut paths: Vec<std::path::PathBuf> = args
+        .paths
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
     if args.stdin0 {
+        use std::os::unix::ffi::OsStringExt;
         let mut input = Vec::new();
         std::io::stdin()
             .read_to_end(&mut input)
             .map_err(|e| DiskyError::io(format!("read stdin: {e}")))?;
         for raw in input.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            match std::str::from_utf8(raw) {
-                Ok(text) => paths.push(text.to_string()),
-                Err(_) => kept.push(Kept::unresolvable(
-                    &String::from_utf8_lossy(raw),
-                    "the path is not valid text, so disky cannot name it safely; left alone"
-                        .to_string(),
-                )),
-            }
+            paths.push(std::ffi::OsString::from_vec(raw.to_vec()).into());
         }
     }
-    // A trailing slash names the same folder; keep `/` itself as it is.
-    for p in &mut paths {
-        while p.len() > 1 && p.ends_with('/') {
-            p.pop();
-        }
+    let mut path_options = disky::sdk::PathsOptions::new(paths);
+    if let Some(tool) = args.tool_cache {
+        path_options = path_options.tool_cache(tool);
     }
-    let rules = disky::ignore::Exclusions::load(None, &args.exclude)?;
-    let origin = match args.tool_cache {
-        Some(tool) => Origin::ToolCache(tool),
-        None => Origin::Rules,
-    };
-    let git = GitCheck::new();
-    let listing = by_path::list_paths(
-        &paths,
-        origin,
-        &rules,
-        &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
-        &git,
-    );
-    let mut hits = listing.hits;
-    kept.extend(listing.kept);
+    for pattern in &args.exclude {
+        path_options = path_options.exclude(pattern.clone());
+    }
+    let report = from_sdk(disky::sdk::inspect_paths(&path_options))?;
+    let mut hits = report.candidates().to_vec();
+    let mut kept: Vec<Kept> = report.kept().to_vec();
+    let not_inspected = report.not_inspected();
+    let engine = report.cli_parts();
+    let (origin, rules, git) = (engine.origin, engine.rules, engine.git);
     let plan = match &args.plan {
-        Some(file) => Some(write_plan(
-            file,
-            disky::plan::PlanParts {
-                created_at: chrono::Utc::now(),
-                source: disky::plan::PlanSource::Paths {
-                    paths: paths.clone(),
-                    tool_cache: args.tool_cache.map(|t| t.name().to_string()),
-                },
-                exclusions: rules.in_force(),
-                hits: &hits,
-                expected_freed_bytes: listing.expected.total,
-                kept: &kept,
-                not_inspected: listing.not_inspected,
-            },
-        )?),
+        Some(file) => {
+            let plan = from_sdk(report.to_plan())?;
+            write_plan(file, &plan)?;
+            Some(plan)
+        }
         None => None,
     };
-    let mut expected = listing.expected.clone();
+    let mut expected = engine.expected.clone();
     let mut failed = Vec::new();
     let removed = if args.apply {
         let applied = by_path::apply_paths(
             &hits,
             origin,
-            &rules,
+            rules,
             &|path| in_use::check_now(path, in_use::DEFAULT_TIMEOUT),
-            &git,
+            git,
         );
         failed = applied.failed;
         kept.extend(applied.kept);
@@ -473,7 +336,7 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
             &render::CleanupReport {
                 hits: &hits,
                 kept: &kept,
-                not_inspected: listing.not_inspected,
+                not_inspected,
                 applied: removed.as_deref(),
                 failed: Some(&failed),
                 measure_only: args
@@ -698,25 +561,25 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                             chrono::DateTime::<chrono::Utc>::from_timestamp(m.started_at, 0)
                         })
                         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-                    Some(write_plan(
-                        file,
-                        disky::plan::PlanParts {
-                            created_at: chrono::Utc::now(),
-                            source: disky::plan::PlanSource::Snapshot {
-                                snapshot: snapshot_file,
-                                scan_root: scan_meta.as_ref().map(|m| m.root.clone()),
-                                scanned_at,
-                                scan_complete: scan_meta.as_ref().map(|m| m.completed),
-                                targets: targets.clone(),
-                                limit: Some(limit),
-                            },
-                            exclusions: rules.in_force(),
-                            hits: &hits,
-                            expected_freed_bytes: listing.expected.total,
-                            kept: &kept,
-                            not_inspected,
+                    let plan = disky::plan::Plan::build(disky::plan::PlanParts {
+                        created_at: chrono::Utc::now(),
+                        source: disky::plan::PlanSource::Snapshot {
+                            snapshot: snapshot_file,
+                            scan_root: scan_meta.as_ref().map(|m| m.root.clone()),
+                            scanned_at,
+                            scan_complete: scan_meta.as_ref().map(|m| m.completed),
+                            targets: targets.clone(),
+                            limit: Some(limit),
                         },
-                    )?)
+                        exclusions: rules.in_force(),
+                        hits: &hits,
+                        expected_freed_bytes: listing.expected.total,
+                        kept: &kept,
+                        not_inspected,
+                    })
+                    .map_err(|e| DiskyError::generic(format!("cannot make a plan: {e}")))?;
+                    write_plan(file, &plan)?;
+                    Some(plan)
                 }
                 None => None,
             };
@@ -799,45 +662,45 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_handler = Arc::clone(&stop);
             let _ = ctrlc::set_handler(move || stop_handler.store(true, Ordering::Relaxed));
-            let plan_file = std::path::PathBuf::from(&plan);
-            let receipt_file = receipt.map(std::path::PathBuf::from);
-            let run = disky::apply_plan::run(&disky::apply_plan::Options {
-                plan_file: &plan_file,
-                apply,
-                removal: if reversible {
-                    disky::receipt::Removal::Trash
-                } else {
-                    disky::receipt::Removal::Delete
-                },
-                receipt: receipt_file.as_deref(),
-                exclude: &exclude,
-                max_age_secs,
-                stop: &stop,
-            })?;
+            let mut options = disky::sdk::ApplyOptions::new(&plan)
+                .mode(match (apply, reversible) {
+                    (false, _) => disky::sdk::Mode::DryRun,
+                    (true, false) => disky::sdk::Mode::Delete,
+                    (true, true) => disky::sdk::Mode::Trash,
+                })
+                .max_age(std::time::Duration::from_secs(max_age_secs.unsigned_abs()))
+                .stop_flag(stop);
+            if let Some(file) = receipt {
+                options = options.receipt_file(file);
+            }
+            for pattern in exclude {
+                options = options.exclude(pattern);
+            }
+            let applied = from_sdk(disky::sdk::apply(&options))?;
             match format {
-                Format::Json => print!("{}", run.receipt.to_json_pretty()),
+                Format::Json => print!("{}", applied.receipt().to_json_pretty()),
                 Format::Ndjson => println!(
                     "{}",
-                    serde_json::to_string(&run.receipt).expect("a receipt always serialises")
+                    serde_json::to_string(applied.receipt()).expect("a receipt always serialises")
                 ),
                 Format::Text => print!(
                     "{}",
-                    disky::apply_plan::text(&run.receipt, chrono::Utc::now())
+                    disky::apply_plan::text(applied.receipt(), chrono::Utc::now())
                 ),
             }
-            return run.result().map_err(Into::into);
+            return match applied.into_cli_error() {
+                Some(error) => Err(error.into()),
+                None => Ok(()),
+            };
         }
         Command::Verify {
             original,
             copy,
             threads,
         } => {
-            let report = disky::verify::run(&disky::verify::Options {
-                original: std::path::Path::new(&original),
-                copy: std::path::Path::new(&copy),
-                threads,
-                git: disky::git_check::GitCheck::new(),
-            })?;
+            let report = from_sdk(disky::sdk::verify_copy(
+                &disky::sdk::VerifyOptions::new(original, copy).threads(threads),
+            ))?;
             match format {
                 Format::Json => print!("{}", report.to_json_pretty()),
                 Format::Ndjson => println!(

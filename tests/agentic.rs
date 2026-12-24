@@ -2,6 +2,8 @@
 //! synthetic tree and asserts the JSON shape / exit code contract documented
 //! in AGENTS.md.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -2686,7 +2688,8 @@ mod cleanup_git {
             self.root.join("home")
         }
         fn git(&self, cwd: &Path, args: &[&str]) {
-            let out = Command::new("git")
+            crate::common::quiet_gitconfig(&self.home());
+            let out = crate::common::git_command()
                 .args(args)
                 .current_dir(cwd)
                 .env("HOME", self.home())
@@ -3939,10 +3942,13 @@ mod cleanup_labels {
         fn git(&self, rel: &str, args: &[&str]) {
             fs::write(
                 self.home().join(".gitconfig"),
-                "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+                format!(
+                    "[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n{}",
+                    crate::common::GIT_QUIET_CONFIG
+                ),
             )
             .unwrap();
-            let out = Command::new("git")
+            let out = crate::common::git_command()
                 .args(args)
                 .current_dir(self.path(rel))
                 .env("HOME", self.home())

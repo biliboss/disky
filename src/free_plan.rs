@@ -70,8 +70,8 @@ use crate::exit::DiskyError;
 use crate::guard::{fmt_size, Space};
 use crate::keep::{self, Kept};
 use crate::plan::{
-    names_are_not_text, GoalPlanParts, LeftOutReason, Plan, PlanError, PlanLeftOut, PlanSource,
-    NOT_TEXT_DETAIL,
+    names_are_not_text, GoalPlanParts, LeftOutReason, MadeOn, Plan, PlanError, PlanLeftOut,
+    PlanSource, NOT_TEXT_DETAIL,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -369,6 +369,11 @@ pub struct GoalRun {
 
 /// Choose the steps and make the plan.
 pub fn make_plan(run: GoalRun) -> Result<Plan, DiskyError> {
+    make_plan_for(run, MadeOn::here())
+}
+
+/// [`make_plan`] for the machine and home `made_on` says.
+pub fn make_plan_for(run: GoalRun, made_on: MadeOn) -> Result<Plan, DiskyError> {
     let GoalRun {
         created_at,
         source,
@@ -481,21 +486,24 @@ pub fn make_plan(run: GoalRun) -> Result<Plan, DiskyError> {
             .saturating_sub(Sharing::freed_together(measured, &steps_only))
     };
 
-    Plan::build_goal(GoalPlanParts {
-        created_at,
-        source,
-        exclusions,
-        hits: &steps,
-        adds: &adds,
-        left_out,
-        kept: &kept,
-        not_inspected: listing.not_inspected,
-        free_wanted_bytes: wanted,
-        volume: volume_text,
-        volume_total_bytes: space.total,
-        free_now_bytes: space.free,
-        left_out_expected_freed_bytes,
-    })
+    Plan::build_goal_for(
+        GoalPlanParts {
+            created_at,
+            source,
+            exclusions,
+            hits: &steps,
+            adds: &adds,
+            left_out,
+            kept: &kept,
+            not_inspected: listing.not_inspected,
+            free_wanted_bytes: wanted,
+            volume: volume_text,
+            volume_total_bytes: space.total,
+            free_now_bytes: space.free,
+            left_out_expected_freed_bytes,
+        },
+        made_on,
+    )
     .map_err(|e: PlanError| DiskyError::generic(format!("cannot make a plan: {e}")))
 }
 

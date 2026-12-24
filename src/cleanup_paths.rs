@@ -762,7 +762,8 @@ mod tests {
         let w = World::new();
         let repo = w.home().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let init = std::process::Command::new("git")
+        crate::git_check::test_git::quiet_gitconfig(&w.home());
+        let init = crate::git_check::test_git::command()
             .args(["init", "-q"])
             .current_dir(&repo)
             .env("HOME", w.home())
@@ -821,7 +822,8 @@ mod tests {
     fn a_level_is_checked_like_each_folder_alone() {
         let w = World::new();
         let run = |dir: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
+            crate::git_check::test_git::quiet_gitconfig(&w.home());
+            let out = crate::git_check::test_git::command()
                 .args(args)
                 .current_dir(dir)
                 .env("HOME", w.home())
@@ -1167,7 +1169,8 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("tracked.bin"), "x").unwrap();
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
+            crate::git_check::test_git::quiet_gitconfig(&w.home());
+            let ok = crate::git_check::test_git::command()
                 .current_dir(&repo)
                 .args(args)
                 .env("HOME", w.home())

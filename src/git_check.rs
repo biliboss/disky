@@ -910,6 +910,45 @@ impl<'a> Lookahead<'a> {
     }
 }
 
+/// Git for the unit tests of this crate: `git commit` and friends may start
+/// `git maintenance run --auto` detached, which writes under `.git` while a
+/// test compares the tree before and after; with these flags (and the config
+/// in the test's own HOME) it never starts. Same as `GIT_QUIET_ARGS` in
+/// `tests/common`.
+#[cfg(test)]
+pub(crate) mod test_git {
+    use std::path::Path;
+
+    pub(crate) const QUIET_ARGS: [&str; 8] = [
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.autoDetach=false",
+        "-c",
+        "maintenance.autoDetach=false",
+    ];
+    pub(crate) const QUIET_CONFIG: &str = "[gc]\n\tauto = 0\n\tautoDetach = false\n[maintenance]\n\tauto = false\n\tautoDetach = false\n";
+
+    /// `git` with [`QUIET_ARGS`] given; add the subcommand.
+    pub(crate) fn command() -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command.args(QUIET_ARGS);
+        command
+    }
+
+    /// Add [`QUIET_CONFIG`] to `<home>/.gitconfig` (made if missing; added once).
+    pub(crate) fn quiet_gitconfig(home: &Path) {
+        let file = home.join(".gitconfig");
+        let current = std::fs::read_to_string(&file).unwrap_or_default();
+        if !current.contains("[maintenance]") {
+            std::fs::create_dir_all(home).unwrap();
+            std::fs::write(&file, format!("{current}{QUIET_CONFIG}")).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,7 +978,8 @@ mod tests {
         }
 
         fn git(&self, cwd: &Path, args: &[&str]) -> String {
-            let out = Command::new("git")
+            super::test_git::quiet_gitconfig(&self.root.join("home"));
+            let out = super::test_git::command()
                 .args(args)
                 .current_dir(cwd)
                 .env_clear()

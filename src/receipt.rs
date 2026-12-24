@@ -190,20 +190,27 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    /// Ctrl-C (SIGINT): the step being removed was finished, no other started.
+    /// The stop flag was set (Ctrl-C in the CLI): the step being removed was
+    /// finished, no other started.
     Interrupted,
     /// A line could not be written to the receipt: nothing more was removed.
     ReceiptWriteFailed,
     /// The free space of the goal's volume could not be read, so the goal
     /// cannot be checked: nothing more was removed.
     FreeSpaceUnreadable,
+    /// A progress callback given by a program using disky as a library
+    /// panicked (`disky::sdk`): nothing more was removed. The panic happened
+    /// either just before a step (which then never started) or just after one
+    /// was recorded as finished.
+    CallbackPanicked,
 }
 
 impl StopReason {
-    pub const ALL: [StopReason; 3] = [
+    pub const ALL: [StopReason; 4] = [
         StopReason::Interrupted,
         StopReason::ReceiptWriteFailed,
         StopReason::FreeSpaceUnreadable,
+        StopReason::CallbackPanicked,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -211,6 +218,7 @@ impl StopReason {
             StopReason::Interrupted => "interrupted",
             StopReason::ReceiptWriteFailed => "receipt_write_failed",
             StopReason::FreeSpaceUnreadable => "free_space_unreadable",
+            StopReason::CallbackPanicked => "callback_panicked",
         }
     }
 }
@@ -1074,11 +1082,17 @@ fn reserve_room(_file: &File, _len: u64) -> io::Result<bool> {
 pub fn default_path(now: DateTime<Utc>, plan_sha256: &str) -> PathBuf {
     crate::snapshots::snapshot_dir()
         .join("receipts")
-        .join(format!(
-            "apply-{}-{}.jsonl",
-            now.format("%Y%m%dT%H%M%S%3fZ"),
-            &plan_sha256[..8.min(plan_sha256.len())]
-        ))
+        .join(default_name(now, plan_sha256))
+}
+
+/// The file name of a receipt that is not named by the caller:
+/// `apply-<time, to the millisecond>-<first 8 of the plan hash>.jsonl`.
+pub fn default_name(now: DateTime<Utc>, plan_sha256: &str) -> String {
+    format!(
+        "apply-{}-{}.jsonl",
+        now.format("%Y%m%dT%H%M%S%3fZ"),
+        &plan_sha256[..8.min(plan_sha256.len())]
+    )
 }
 
 #[cfg(test)]

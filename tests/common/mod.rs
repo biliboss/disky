@@ -8,6 +8,47 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+// --- git in the tests ----------------------------------------------------
+
+/// Flags for every git a test starts: `git commit` and friends may start
+/// `git maintenance run --auto` detached, and it writes under `.git` (for
+/// example `objects/maintenance.lock`) while a test compares the tree before and
+/// after a run of disky. With these it never starts. Test files must not skip
+/// `.git` in a comparison instead.
+pub const GIT_QUIET_ARGS: [&str; 8] = [
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.autoDetach=false",
+    "-c",
+    "maintenance.autoDetach=false",
+];
+
+/// The same, as git config text: for a `.gitconfig` of a test's own HOME (and
+/// so for every later git of that HOME, also those of disky and of a test that
+/// runs git without the flags).
+pub const GIT_QUIET_CONFIG: &str =
+    "[gc]\n\tauto = 0\n\tautoDetach = false\n[maintenance]\n\tauto = false\n\tautoDetach = false\n";
+
+/// `git` with [`GIT_QUIET_ARGS`] already given; add the subcommand.
+pub fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.args(GIT_QUIET_ARGS);
+    command
+}
+
+/// Add [`GIT_QUIET_CONFIG`] to `<home>/.gitconfig` (made if missing; added once).
+pub fn quiet_gitconfig(home: &Path) {
+    let file = home.join(".gitconfig");
+    let current = fs::read_to_string(&file).unwrap_or_default();
+    if !current.contains("[maintenance]") {
+        fs::create_dir_all(home).unwrap();
+        fs::write(&file, format!("{current}{GIT_QUIET_CONFIG}")).unwrap();
+    }
+}
+
 /// True on a CI runner (`CI=true`, which GitHub Actions sets).
 pub fn in_ci() -> bool {
     std::env::var("CI").is_ok_and(|v| v == "true")
