@@ -1,5 +1,8 @@
 # Contributing to disky
 
+On Linux, install `clang` and the `mold` linker first: `.cargo/config.toml` links with them
+(Debian and Ubuntu: `sudo apt-get install clang mold`). macOS uses its own linker.
+
 ## Inner loop
 
 Fast tier (default `just test`, <2s):
