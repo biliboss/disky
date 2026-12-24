@@ -732,9 +732,16 @@ This is NOT a new surface for agents: from other languages, use the CLI's JSON
 - **The library never** prints, reads argv, calls `process::exit`, installs a
   signal handler, reads the working directory, or panics on bad input. Stopping is
   a flag (`Arc<AtomicBool>`), progress a callback that gets a copy and returns
-  nothing. `apply_plan::notify` wraps it in `catch_unwind`: a panic at `Starting`
-  aborts BEFORE the receipt says the step started; after `Finished` the removal is
-  already in the receipt; either way `end` is written with `stopped:
+  nothing. `apply_plan::notify` wraps it in `catch_unwind`. **No caller code sits
+  between a check and a removal:** `Starting` is sent at the top of
+  `step_checked`, BEFORE any check of the step (also for steps that end up
+  skipped, and in a dry run), so all checks run after the callback returned, on
+  the disk as it is then (a `.diskyignore` or new files written by the callback
+  are judged: `excluded`, `grown_since_plan`). A panic at `Starting`, or the stop
+  flag set there, leaves the step untouched and unstarted (`not_run`); the stop
+  flag is read again right before `step_started` is written (`Gate::Abort`, which
+  `stopped` turns into `interrupted`, not a write failure). `Finished` comes after
+  the removal is in the receipt. A panic ends the run with `stopped:
   callback_panicked` and `Status::CallbackPanicked { message }`.
 - **Environment read** (documented in the module docs): `$HOME`; host name
   (`made_on.host`); `$XDG_DATA_HOME` / platform data dir for snapshots by id and

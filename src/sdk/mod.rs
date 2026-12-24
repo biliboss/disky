@@ -89,6 +89,12 @@
 //!   your code, a kill) leaves a step `interrupted`, never one that looks
 //!   removed or untouched. See [`ApplyOptions::on_progress`] and
 //!   [`ApplyOptions::stop_flag`].
+//! * **No code of yours runs between a check and a removal.** The progress
+//!   callback is told a step is starting BEFORE its checks begin
+//!   ([`ProgressPhase::Starting`]) and after the receipt says how it ended
+//!   ([`ProgressPhase::Finished`]); what it changes on the disk is judged by
+//!   checks that run after it returns, and a stop flag it sets keeps the step
+//!   from starting.
 //!
 //! # What the library never does
 //!
@@ -137,8 +143,11 @@
 //!   `$HOME`: with another named home they are refused, since they would act
 //!   outside it.
 //!
-//! What the home does change is which `.diskyignore` is read: with a named
-//! home, `$HOME/.diskyignore` of the process is not, exactly as with `HOME=`.
+//! What the home does change is where the reading of `.diskyignore` files stops
+//! and what `~` means in a pattern: the home you name. The `.diskyignore` of the
+//! process's own `$HOME` is not a special file then, but it is still read like
+//! any other when it sits in a folder above a folder to be removed (a folder
+//! below the process's `$HOME` is kept by it); for a folder elsewhere it is not.
 //!
 //! # Stability
 //!

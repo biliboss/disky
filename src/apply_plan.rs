@@ -149,7 +149,10 @@ pub struct Options<'a> {
     /// `--exclude`, added to the plan's own exclusions.
     pub exclude: &'a [String],
     pub max_age_secs: i64,
-    /// Set by Ctrl-C: the run stops before the next step.
+    /// Set by Ctrl-C: the run stops before the next step. Read before each
+    /// step, after the `Starting` callback of the step returned, and once more
+    /// right before the receipt says the step started; a step that has not
+    /// started is `not_run`.
     pub stop: &'a AtomicBool,
     /// The home folder this run is for (see [`crate::home`]); `None`: `$HOME`.
     pub home: Option<&'a Path>,
@@ -162,8 +165,11 @@ pub struct Options<'a> {
 /// Where a step is, for [`Options::progress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// Every check passed and the receipt does not yet say the step started:
-    /// the folder is about to be removed (a dry run: judged).
+    /// The step is about to be judged: sent BEFORE any of its checks, so every
+    /// check (links, exclusions, evidence, git, processes, growth) runs after the
+    /// callback has returned, on the disk as it is then. It is sent for every
+    /// step the run looks at, also those that end up skipped, in a dry run too.
+    /// A stop flag set by the callback keeps the step from starting.
     Starting,
     /// The receipt now says how the step ended.
     Finished(Outcome),
@@ -614,6 +620,7 @@ struct Ctx<'a> {
     /// Files a removed folder must not hold: the plan and the receipt.
     keep_files: Vec<PathBuf>,
     progress: Option<&'a dyn Fn(&Progress<'_>)>,
+    stop: &'a AtomicBool,
 }
 
 /// What changes while the steps go.
@@ -834,6 +841,28 @@ fn step_checked(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
         .as_ref()
         .map(|r| r.rebuild_command.clone())
         .unwrap_or_default();
+    // The caller is told first, before any check of this step: whatever the
+    // callback does or however long it takes, every check runs after it has
+    // returned, on the disk as it is then, and no caller code sits between a
+    // check and the removal. A callback that panics, or a stop flag set by it
+    // (or before), leaves the step untouched and never started: the receipt
+    // says `not_run`.
+    if let Err(message) = notify(
+        ctx,
+        &Progress {
+            index: i,
+            total: ctx.plan.steps.len(),
+            path: &hit.path,
+            phase: Phase::Starting,
+            reason: None,
+        },
+    ) {
+        st.callback_panic = Some(message);
+        return Flow::Stop(StopReason::CallbackPanicked);
+    }
+    if ctx.stop.load(Ordering::Relaxed) {
+        return Flow::Stop(StopReason::Interrupted);
+    }
     if let Err(e) = fs::symlink_metadata(&hit.path) {
         if e.kind() == std::io::ErrorKind::NotFound {
             return st.skip(
@@ -859,7 +888,7 @@ fn step_checked(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
     }
     let volume = volume_of_step(ctx, hit);
     let mut free_before: Option<u64> = None;
-    let mut callback_panic: Option<String> = None;
+    let mut stopped = false;
     let mut gate = |planned_hit: &CleanupHit, usage: &FolderUse, rebuilt: Option<&Rebuild>| {
         match rebuilt {
             Some(now) if now.rebuild_command == planned_command => {}
@@ -882,21 +911,12 @@ fn step_checked(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
                 detail,
             };
         }
-        // Before the receipt says the step started and before anything is
-        // removed: a callback that panics here leaves this step untouched and
-        // never started, which is exactly what the receipt then says.
-        if let Err(message) = notify(
-            ctx,
-            &Progress {
-                index: i,
-                total: ctx.plan.steps.len(),
-                path: &hit.path,
-                phase: Phase::Starting,
-                reason: None,
-            },
-        ) {
-            callback_panic = Some(message);
-            return Gate::Abort("a progress callback panicked".to_string());
+        // The checks of a big folder can take a while: look at the stop flag
+        // once more before the receipt says the step started. Nothing of the
+        // caller's runs between here and the removal.
+        if ctx.stop.load(Ordering::Relaxed) {
+            stopped = true;
+            return Gate::Abort("stopped before the step started".to_string());
         }
         if !ctx.apply {
             return Gate::Stay;
@@ -1017,10 +1037,7 @@ fn step_checked(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
             "gone",
             "was removed by someone else while this run was removing it".to_string(),
         ),
-        StepEnd::Aborted(_) if callback_panic.is_some() => {
-            st.callback_panic = callback_panic.take();
-            Flow::Stop(StopReason::CallbackPanicked)
-        }
+        StepEnd::Aborted(_) if stopped => Flow::Stop(StopReason::Interrupted),
         StepEnd::Aborted(why) => {
             st.write_error.get_or_insert(why);
             Flow::Stop(StopReason::ReceiptWriteFailed)
@@ -1307,6 +1324,7 @@ pub fn run(opts: &Options<'_>) -> Result<Run, DiskyError> {
         also_protected_homes: also_protected_homes.iter().map(PathBuf::from).collect(),
         keep_files,
         progress: opts.progress,
+        stop: opts.stop,
     };
     let mut st = State {
         journal,

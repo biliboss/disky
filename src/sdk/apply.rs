@@ -35,8 +35,13 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProgressPhase {
-    /// Every check of the step passed. In a real run its folder is removed next
-    /// (the receipt does not yet say it started); in a dry run it is only judged.
+    /// The step is about to be judged. Sent BEFORE any check of the step, so
+    /// whatever the callback does or however long it takes (asking a person,
+    /// writing to a log over the network), every check runs after it returns, on
+    /// the disk as it is then: no code of yours sits between a check and a
+    /// removal. Sent for every step the run looks at, also those that end up
+    /// skipped, and in a dry run just the same. If you set the stop flag here,
+    /// the step is not started (`not_run`).
     Starting,
     /// The receipt now says how the step ended.
     Finished(Outcome),
@@ -153,18 +158,24 @@ impl ApplyOptions {
         self
     }
 
-    /// A flag you set (from a signal handler, another thread) to stop the run:
-    /// the step being removed is finished, no other starts, the receipt says
-    /// `stopped: interrupted`. disky installs no signal handler itself.
+    /// A flag you set (from a signal handler, another thread, the progress
+    /// callback) to stop the run: a step already removing is finished, no other
+    /// starts, the receipt says `stopped: interrupted`. It is read before each
+    /// step, after the step's `Starting` callback, and again right before the
+    /// receipt says the step started, so a step that was only being checked is
+    /// `not_run`. disky installs no signal handler itself.
     pub fn stop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.stop = Some(flag);
         self
     }
 
-    /// Be told before and after every step the run looks at. The callback
-    /// runs on the calling thread, sees a copy and returns nothing, so it
-    /// cannot change what is removed. If it panics the panic is caught, nothing
-    /// more is removed, the receipt is closed truthfully and the result says
+    /// Be told before ([`ProgressPhase::Starting`], before the step's checks)
+    /// and after ([`ProgressPhase::Finished`], once the receipt says how it
+    /// ended) every step the run looks at. The callback runs on the calling
+    /// thread, sees a copy and returns nothing, so it cannot change a decision:
+    /// what it changes on the disk is judged by the checks that run after it. If
+    /// it panics the panic is caught, nothing more is removed (a step that was
+    /// to start does not), the receipt is closed truthfully and the result says
     /// [`Status::CallbackPanicked`].
     pub fn on_progress<F>(mut self, callback: F) -> Self
     where

@@ -707,6 +707,297 @@ fn a_callback_that_panics_leaves_a_truthful_receipt() {
     assert!(read.complete);
 }
 
+// --- no code of the caller between a check and the removal ----------------------------
+
+/// A progress callback that runs `act` once, when the step at `index` is
+/// told to be starting.
+fn at_starting(
+    index: usize,
+    act: impl Fn() + Send + Sync + 'static,
+) -> impl Fn(&sdk::ProgressEvent) + Send + Sync + 'static {
+    move |e| {
+        if e.index == index && e.phase == ProgressPhase::Starting {
+            act();
+        }
+    }
+}
+
+#[test]
+fn a_diskyignore_written_while_a_step_is_starting_keeps_the_folder() {
+    let sb = Sandbox::new();
+    let modules = sb.npm_project("app", 64);
+    sb.plan_with_library(std::slice::from_ref(&modules));
+    let ignore = sb.home.join("app/.diskyignore");
+    let applied = sdk::apply(&sb.options().mode(Mode::Delete).on_progress(at_starting(
+        0,
+        move || {
+            // what a caller might do while asking a person: it changes the disk
+            fs::write(&ignore, "node_modules\n").unwrap();
+            fs::write(ignore.parent().unwrap().join("node_modules/new.txt"), "x").unwrap();
+        },
+    )))
+    .unwrap();
+    let step = &applied.receipt().steps[0];
+    assert_eq!(step.outcome, Outcome::Skipped, "{step:?}");
+    assert_eq!(step.reason.as_deref(), Some("excluded"), "{step:?}");
+    assert!(
+        modules.join("new.txt").exists(),
+        "the folder was removed on stale checks"
+    );
+    assert!(modules.exists());
+    // The same in a dry run: it is judged after the callback too.
+    let sb = Sandbox::new();
+    let modules = sb.npm_project("app", 64);
+    sb.plan_with_library(std::slice::from_ref(&modules));
+    let ignore = sb.home.join("app/.diskyignore");
+    let applied = sdk::apply(&sb.options().on_progress(at_starting(0, move || {
+        fs::write(&ignore, "node_modules\n").unwrap();
+    })))
+    .unwrap();
+    assert_eq!(
+        applied.receipt().steps[0].reason.as_deref(),
+        Some("excluded")
+    );
+}
+
+#[test]
+fn files_written_while_a_step_is_starting_make_it_grown_since_the_plan() {
+    let sb = Sandbox::new();
+    let modules = sb.npm_project("app", 64);
+    sb.plan_with_library(std::slice::from_ref(&modules));
+    let inside = modules.clone();
+    let applied = sdk::apply(&sb.options().mode(Mode::Delete).on_progress(at_starting(
+        0,
+        move || {
+            for n in 0..400 {
+                fs::write(inside.join(format!("new-{n}.js")), "x").unwrap();
+            }
+        },
+    )))
+    .unwrap();
+    let step = &applied.receipt().steps[0];
+    assert_eq!(step.outcome, Outcome::Skipped, "{step:?}");
+    assert_eq!(step.reason.as_deref(), Some("grown_since_plan"), "{step:?}");
+    assert!(modules.join("new-399.js").exists());
+}
+
+#[test]
+fn a_stop_set_while_a_step_is_starting_keeps_that_step_from_starting() {
+    let sb = Sandbox::new();
+    let folders = three_folders(&sb);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let applied = sdk::apply(
+        &sb.options()
+            .mode(Mode::Delete)
+            .stop_flag(stop)
+            .on_progress(at_starting(1, move || flag.store(true, Ordering::SeqCst))),
+    )
+    .unwrap();
+    assert_eq!(applied.status(), &Status::Interrupted);
+    assert_eq!(applied.receipt().stopped, Some(StopReason::Interrupted));
+    let outcomes: Vec<Outcome> = applied.receipt().steps.iter().map(|s| s.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [Outcome::Removed, Outcome::NotRun, Outcome::NotRun]
+    );
+    assert_receipt_is_the_truth(applied.receipt(), &folders);
+    assert_eq!(folders.iter().filter(|f| f.exists()).count(), 2);
+    // No line says the second step started.
+    let journal = fs::read_to_string(sb.receipt_file()).unwrap();
+    assert_eq!(
+        journal.matches("\"event\":\"step_started\"").count(),
+        1,
+        "{journal}"
+    );
+}
+
+#[test]
+fn a_panic_while_a_step_is_starting_leaves_it_untouched_and_not_started() {
+    let sb = Sandbox::new();
+    let folders = three_folders(&sb);
+    let applied = sdk::apply(
+        &sb.options()
+            .mode(Mode::Delete)
+            .on_progress(at_starting(1, || panic!("while starting"))),
+    )
+    .unwrap();
+    assert!(matches!(applied.status(), Status::CallbackPanicked { .. }));
+    assert_eq!(
+        applied.receipt().stopped,
+        Some(StopReason::CallbackPanicked)
+    );
+    let outcomes: Vec<Outcome> = applied.receipt().steps.iter().map(|s| s.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [Outcome::Removed, Outcome::NotRun, Outcome::NotRun]
+    );
+    assert_receipt_is_the_truth(applied.receipt(), &folders);
+    let journal = fs::read_to_string(sb.receipt_file()).unwrap();
+    assert_eq!(
+        journal.matches("\"event\":\"step_started\"").count(),
+        1,
+        "{journal}"
+    );
+}
+
+#[test]
+fn a_dry_run_tells_progress_in_the_same_order_as_a_real_run() {
+    let order = |mode: Mode| {
+        let sb = Sandbox::new();
+        let folders = three_folders(&sb);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let applied = sdk::apply(&sb.options().mode(mode).on_progress(move |e| {
+            let kind = match e.phase {
+                ProgressPhase::Starting => "starting",
+                ProgressPhase::Finished(_) => "finished",
+                _ => "other",
+            };
+            log.lock().unwrap().push((e.index, e.total, kind));
+        }))
+        .unwrap();
+        assert!(applied.is_completed());
+        let all_there = folders.iter().all(|f| f.exists());
+        assert_eq!(all_there, mode == Mode::DryRun);
+        let order = seen.lock().unwrap().clone();
+        order
+    };
+    let dry = order(Mode::DryRun);
+    assert_eq!(dry, order(Mode::Delete));
+    assert_eq!(dry.len(), 6);
+    assert_eq!(dry[0], (0, 3, "starting"));
+    assert_eq!(dry[1], (0, 3, "finished"));
+}
+
+#[test]
+fn steps_that_end_up_skipped_are_told_starting_too() {
+    let sb = Sandbox::new();
+    let modules = sb.npm_project("app", 8);
+    sb.plan_with_library(std::slice::from_ref(&modules));
+    fs::remove_dir_all(&modules).unwrap(); // gone since the plan
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let applied = sdk::apply(&sb.options().mode(Mode::Delete).on_progress(move |e| {
+        log.lock().unwrap().push(e.phase);
+    }))
+    .unwrap();
+    assert_eq!(applied.receipt().steps[0].reason.as_deref(), Some("gone"));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ProgressPhase::Starting,
+            ProgressPhase::Finished(Outcome::Skipped)
+        ]
+    );
+}
+
+// --- the process's own $HOME/.diskyignore, with another home named ------------------------
+
+/// Runs in a child process whose `$HOME` is a folder the parent test made:
+/// the process's own home cannot be changed from inside a test of this
+/// process, and the real one is never to be written.
+const CHILD_BASE: &str = "DISKY_SDK_TEST_CHILD_BASE";
+
+fn make_app_below(parent: &Path) -> PathBuf {
+    let app = parent.join("work/app");
+    let modules = app.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    for file in [
+        "package.json",
+        "package-lock.json",
+        "node_modules/.package-lock.json",
+    ] {
+        fs::write(app.join(file), "{}").unwrap();
+    }
+    fs::write(modules.join("big.bin"), vec![1u8; 32 * 1024]).unwrap();
+    modules
+}
+
+#[test]
+fn the_process_home_diskyignore_keeps_a_folder_below_it_when_another_home_is_named() {
+    if let Some(base) = std::env::var_os(CHILD_BASE) {
+        return process_home_diskyignore_child(Path::new(&base));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(base.join("process-home")).unwrap();
+    fs::create_dir_all(base.join("named-home")).unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "the_process_home_diskyignore_keeps_a_folder_below_it_when_another_home_is_named",
+            "--test-threads=1",
+        ])
+        .env("HOME", base.join("process-home"))
+        .env(CHILD_BASE, &base)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child did not run the test: {stdout}"
+    );
+}
+
+fn process_home_diskyignore_child(base: &Path) {
+    let process_home = base.join("process-home");
+    let named = base.join("named-home");
+    assert_eq!(
+        disky::home::process_home().as_deref(),
+        process_home.to_str()
+    );
+    let modules = make_app_below(&process_home);
+    let plan_file = base.join("plan.json");
+    let options = || {
+        ApplyOptions::new(&plan_file)
+            .home(&named)
+            .receipt_file(base.join(format!("receipt-{}.jsonl", rand_suffix())))
+            .mode(Mode::Delete)
+    };
+    // 1. The folder is below the process's home, outside the named one: a plan
+    //    is made, and a `.diskyignore` written into the process's home after
+    //    that keeps the folder when the plan is applied.
+    let plan = sdk::plan_paths(&PathsOptions::new([&modules]).home(&named)).unwrap();
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.kept);
+    fs::write(&plan_file, plan.to_json_pretty()).unwrap();
+    fs::write(process_home.join(".diskyignore"), "app\n").unwrap();
+    let applied = sdk::apply(&options()).unwrap();
+    let step = &applied.receipt().steps[0];
+    assert_eq!(step.outcome, Outcome::Skipped, "{step:?}");
+    assert_eq!(step.reason.as_deref(), Some("excluded"), "{step:?}");
+    assert!(modules.exists());
+    // 2. With the file there from the start, the folder never gets into a plan.
+    let plan = sdk::plan_paths(&PathsOptions::new([&modules]).home(&named)).unwrap();
+    assert!(plan.steps.is_empty());
+    assert_eq!(
+        plan.kept[0].kept.reason.as_str(),
+        "excluded",
+        "{:?}",
+        plan.kept
+    );
+    assert!(modules.exists());
+    // 3. Without the file it goes (so the file was what kept it).
+    fs::remove_file(process_home.join(".diskyignore")).unwrap();
+    let plan = sdk::plan_paths(&PathsOptions::new([&modules]).home(&named)).unwrap();
+    fs::write(&plan_file, plan.to_json_pretty()).unwrap();
+    let applied = sdk::apply(&options()).unwrap();
+    assert!(applied.is_completed());
+    assert!(!modules.exists());
+}
+
+fn rand_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
 // --- one real run per home, also between threads --------------------------------------
 
 #[test]
