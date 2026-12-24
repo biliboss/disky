@@ -47,7 +47,11 @@ fn main() -> ProcExit {
             // carries "low", so no problem-details payload on stderr.
             // `disky plan --free` printed the plan on stdout; exit 8 alone
             // carries "out of reach" (the plan says by how much).
-            if derr.code != ExitCode::LowSpace && derr.code != ExitCode::OutOfReach {
+            // `disky verify` printed its report; exit 9 alone says "not verified".
+            if !matches!(
+                derr.code,
+                ExitCode::LowSpace | ExitCode::OutOfReach | ExitCode::NotVerified
+            ) {
                 emit_error(&derr, format);
             }
             ProcExit::from(derr.code as u8)
@@ -823,17 +827,44 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             }
             return run.result().map_err(Into::into);
         }
+        Command::Verify {
+            original,
+            copy,
+            threads,
+        } => {
+            let report = disky::verify::run(&disky::verify::Options {
+                original: std::path::Path::new(&original),
+                copy: std::path::Path::new(&copy),
+                threads,
+                git: disky::git_check::GitCheck::new(),
+            })?;
+            match format {
+                Format::Json => print!("{}", report.to_json_pretty()),
+                Format::Ndjson => println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("a report always serialises")
+                ),
+                Format::Text => print!("{}", report.text()),
+            }
+            return report.result().map_err(Into::into);
+        }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;
             let path_b = snapshots::resolve(&b)?;
             let rows = query::diff(&path_a, &path_b, limit)?;
             render::diff(&rows, format)?;
         }
-        Command::Schema { plan, receipt } => {
+        Command::Schema {
+            plan,
+            receipt,
+            verify,
+        } => {
             let document = if plan {
                 disky::plan::schema().clone()
             } else if receipt {
                 disky::receipt::schema().clone()
+            } else if verify {
+                disky::verify::schema().clone()
             } else {
                 schema::document()
             };
