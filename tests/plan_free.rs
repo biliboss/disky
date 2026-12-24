@@ -794,7 +794,8 @@ fn a_mounted_image_inside_the_folder_is_another_volume() {
     }
     let sb = Sandbox::new();
     let here = sb.rebuilt("home/work/here/node_modules", 2 * MIB);
-    let image = sb.root.join("other.dmg");
+    // Outside the listed tree: a mounted image file changes as it is used.
+    let image = sb.outside().join("other.dmg");
     let mount = sb.work().join("mnt");
     fs::create_dir(&mount).unwrap();
     let made = Command::new("hdiutil")
