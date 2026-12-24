@@ -59,7 +59,7 @@ pub const ALWAYS_SKIP_SUBSTRINGS: &[&str] = &[
 ];
 
 #[inline]
-fn is_protected(path: &str) -> bool {
+pub(crate) fn is_protected(path: &str) -> bool {
     ALWAYS_SKIP_SUBSTRINGS.iter().any(|s| path.contains(s))
 }
 
@@ -250,7 +250,7 @@ pub fn summarise(hits: &[CleanupHit], expected: &Expected) -> Vec<CategorySummar
     out
 }
 
-fn basenames_for(targets: &[String]) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn basenames_for(targets: &[String]) -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();
     for t in targets {
         if let Some((name, basenames)) = TARGETS.iter().find(|(n, _)| n == t) {
@@ -1420,6 +1420,28 @@ pub struct Listing {
     /// What the listed folders are expected to free, together and by category,
     /// measured on disk when listing (see [`Expected`]).
     pub expected: Expected,
+    /// The measurement behind `expected`, kept so a caller can ask what any
+    /// subset of the candidates frees together (see [`ListingMeasure`]).
+    /// `None` when nothing was measured.
+    pub measure: Option<ListingMeasure>,
+}
+
+/// The one [`Measured`] of a listing and where each listed folder is in it.
+#[derive(Debug, Clone)]
+pub struct ListingMeasure {
+    pub measured: std::sync::Arc<Measured>,
+    /// `position[k]` is the index of `hits[k]` in `measured`.
+    pub position: Vec<usize>,
+}
+
+/// Put `hits` in the order of [`sort_hits`], and `position` with them.
+pub(crate) fn sort_hits_with_positions(
+    hits: Vec<CleanupHit>,
+    position: Vec<usize>,
+) -> (Vec<CleanupHit>, Vec<usize>) {
+    let mut paired: Vec<(CleanupHit, usize)> = hits.into_iter().zip(position).collect();
+    paired.sort_by(|a, b| hit_order(&a.0, &b.0));
+    paired.into_iter().unzip()
 }
 
 /// How many processes could not be inspected for the in-use check (see
@@ -1508,6 +1530,7 @@ pub fn list_with_git(
         kept: Vec::new(),
         not_inspected: NotInspectedCount::default(),
         expected: Expected::default(),
+        measure: None,
     };
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
@@ -1617,7 +1640,12 @@ pub fn list_with_git(
     }
     let positions: Vec<usize> = (0..listing.hits.len()).collect();
     listing.expected = Expected::together(&listing.hits, &measured, &positions);
-    sort_hits(&mut listing.hits);
+    let (hits, position) = sort_hits_with_positions(std::mem::take(&mut listing.hits), positions);
+    listing.hits = hits;
+    listing.measure = Some(ListingMeasure {
+        measured: std::sync::Arc::new(measured),
+        position,
+    });
     Ok(listing)
 }
 
@@ -1636,7 +1664,7 @@ fn unfinished_work(hit: &CleanupHit, git: &GitCheck) -> Option<Kept> {
 
 /// The path the in-use check looks at: where the candidate really is, when it
 /// goes through a same-volume link.
-fn checked_path(hit: &CleanupHit) -> &str {
+pub(crate) fn checked_path(hit: &CleanupHit) -> &str {
     hit.real_path.as_deref().unwrap_or(&hit.path)
 }
 

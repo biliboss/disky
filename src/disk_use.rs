@@ -166,7 +166,7 @@ struct CloneGroup {
 }
 
 /// What one walk of one folder found.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Acc {
     files: u64,
     plain_allocated: u64,
@@ -202,6 +202,7 @@ impl Acc {
 }
 
 /// The result of [`measure`]: one walk per folder, answers for any subset.
+#[derive(Debug)]
 pub struct Measured {
     walks: Vec<Result<Acc, (io::ErrorKind, String)>>,
     /// A folder named twice (two spellings of one real folder) is covered by
@@ -261,6 +262,14 @@ pub fn measure_folder(folder: &Path) -> io::Result<FolderUse> {
 }
 
 impl Measured {
+    /// A measurement of no folders.
+    pub fn empty() -> Measured {
+        Measured {
+            walks: Vec::new(),
+            duplicate_of: Vec::new(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.walks.len()
     }
@@ -313,6 +322,72 @@ impl Measured {
             .filter(|acc| !acc.clone_unknown)
             .collect();
         tally(&accs).freed
+    }
+
+    /// Split `which` into groups of folders that share data: a hard-linked
+    /// file seen in two of them, files of one clone id in two of them, or one
+    /// folder inside another (or the same folder named twice). What a group
+    /// frees together is NOT the sum of what its folders free alone; what two
+    /// different groups free IS the sum of the groups, because nothing is
+    /// shared between them. A folder that could not be measured is a group of
+    /// its own. Groups come in the order of their first folder in `which`, and
+    /// so do the folders inside a group.
+    pub fn sharing_groups(&self, which: &[usize]) -> Vec<Vec<usize>> {
+        fn root(parent: &mut HashMap<usize, usize>, i: usize) -> usize {
+            let mut at = i;
+            while parent[&at] != at {
+                let up = parent[&parent[&at]];
+                parent.insert(at, up);
+                at = up;
+            }
+            at
+        }
+        fn join(parent: &mut HashMap<usize, usize>, a: usize, b: usize) {
+            let (a, b) = (root(parent, a), root(parent, b));
+            if a != b {
+                parent.insert(a.max(b), a.min(b));
+            }
+        }
+        let mut parent: HashMap<usize, usize> = which.iter().map(|&i| (i, i)).collect();
+        let mut by_inode: HashMap<Id, usize> = HashMap::new();
+        let mut by_clone: HashMap<(u64, u64), usize> = HashMap::new();
+        for &i in which {
+            if let Some(first) = self.duplicate_of[i] {
+                if parent.contains_key(&first) {
+                    join(&mut parent, i, first);
+                }
+            }
+            let Ok(acc) = &self.walks[i] else { continue };
+            for inside in &acc.contains {
+                if parent.contains_key(inside) {
+                    join(&mut parent, i, *inside);
+                }
+            }
+            for (id, inode) in &acc.inodes {
+                if let Some(&other) = by_inode.get(id) {
+                    join(&mut parent, i, other);
+                }
+                by_inode.insert(*id, i);
+                if let Some(clone) = inode.clone {
+                    let key = (id.0, clone.id);
+                    if let Some(&other) = by_clone.get(&key) {
+                        join(&mut parent, i, other);
+                    }
+                    by_clone.insert(key, i);
+                }
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut place: HashMap<usize, usize> = HashMap::new();
+        for &i in which {
+            let r = root(&mut parent, i);
+            let at = *place.entry(r).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[at].push(i);
+        }
+        groups
     }
 
     fn acc(&self, i: usize) -> io::Result<&Acc> {
@@ -922,6 +997,39 @@ mod tests {
         let used = measure_folder(&shared).unwrap();
         assert!(used.freed.unwrap() < MIB, "its data stays: {used:?}");
         assert!(used.allocated < MIB);
+    }
+
+    #[test]
+    fn folders_that_share_a_hard_link_or_hold_each_other_form_one_group() {
+        let t = tmp();
+        let one = t.path().join("one");
+        let two = t.path().join("two");
+        let loner = t.path().join("loner");
+        let outer = t.path().join("outer");
+        let inner = outer.join("inner");
+        write(&one.join("a"), 4096);
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::hard_link(one.join("a"), two.join("b")).unwrap();
+        write(&loner.join("c"), 4096);
+        write(&inner.join("d"), 4096);
+        let missing = t.path().join("missing");
+        let measured = measure(&[&one, &loner, &two, &outer, &inner, &missing]);
+        let all: Vec<usize> = (0..6).collect();
+        assert_eq!(
+            measured.sharing_groups(&all),
+            vec![vec![0, 2], vec![1], vec![3, 4], vec![5]],
+            "one+two share a link, outer holds inner, the loner and the missing folder stand alone"
+        );
+        // Only the folders asked for are grouped.
+        assert_eq!(measured.sharing_groups(&[2, 1]), vec![vec![2], vec![1]]);
+        assert_eq!(measured.sharing_groups(&[]), Vec::<Vec<usize>>::new());
+        // Different groups add up; a group does not.
+        let sum_of_groups: u64 = measured
+            .sharing_groups(&[0, 1, 2])
+            .iter()
+            .map(|g| measured.freed_together(g).unwrap())
+            .sum();
+        assert_eq!(Some(sum_of_groups), measured.freed_together(&[0, 1, 2]));
     }
 
     #[test]

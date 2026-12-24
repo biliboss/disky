@@ -18,8 +18,8 @@
 //! folder is removed, so the number a hook prints is what was freed.
 
 use crate::cleanup::{
-    check_before_delete, check_before_delete_measuring, measure_hits, sort_hits, CleanupHit,
-    Expected, FreshCheck, Listing, NotInspectedCount, Origin, TARGETS,
+    check_before_delete, check_before_delete_measuring, measure_hits, sort_hits_with_positions,
+    CleanupHit, Expected, FreshCheck, Listing, ListingMeasure, NotInspectedCount, Origin, TARGETS,
 };
 use crate::disk_use::{self, FolderUse};
 use crate::git_check::GitCheck;
@@ -209,6 +209,7 @@ pub fn list_paths(
         kept: Vec::new(),
         not_inspected: NotInspectedCount::default(),
         expected: Expected::default(),
+        measure: None,
     };
     let taken: RefCell<Option<Result<ProcessSnapshot, SnapshotError>>> = RefCell::new(None);
     let usage = |dir: &Path| -> Usage {
@@ -278,7 +279,12 @@ pub fn list_paths(
     if let Some(Ok(snapshot)) = taken.borrow().as_ref() {
         listing.not_inspected = NotInspectedCount::of(snapshot);
     }
-    sort_hits(&mut listing.hits);
+    let (hits, position) = sort_hits_with_positions(std::mem::take(&mut listing.hits), position);
+    listing.hits = hits;
+    listing.measure = Some(ListingMeasure {
+        measured: std::sync::Arc::new(measure),
+        position,
+    });
     listing
 }
 

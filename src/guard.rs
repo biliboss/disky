@@ -102,7 +102,12 @@ pub fn parse_size(input: &str) -> Result<u64, DiskyError> {
     let (num, unit) = split_size(input)?;
     let bytes = if num.contains('.') {
         let n: f64 = num.parse().map_err(|_| bad_size(input, "not a number"))?;
-        (n * unit as f64).round() as u64
+        let bytes = (n * unit as f64).round();
+        // `as u64` saturates: a huge number would silently become u64::MAX.
+        if bytes >= u64::MAX as f64 {
+            return Err(bad_size(input, "too large"));
+        }
+        bytes as u64
     } else {
         let n: u64 = num.parse().map_err(|_| bad_size(input, "not a number"))?;
         n.checked_mul(unit)
@@ -935,6 +940,9 @@ mod tests {
             assert_eq!(err.code, ExitCode::Usage, "{:?} should be usage", bad);
         }
         assert!(parse_size("99999999999999999999G").is_err());
+        // The same with a fraction: it must not saturate to u64::MAX.
+        assert!(parse_size("99999999999999999999.5G").is_err());
+        assert!(parse_size("0.0000000001M").is_err(), "rounds to zero");
     }
 
     #[test]
