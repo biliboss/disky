@@ -1,6 +1,6 @@
 # disky
 
-Fast macOS disk analyzer and cleanup CLI in Rust — `ncdu` / `dust` / GrandPerspective alternative.
+Disk usage analyzer and careful cleanup CLI in Rust for macOS and Linux (see README for how it compares with ncdu, dust, dua, gdu, czkawka, Mole).
 
 ## Stack
 
@@ -247,8 +247,10 @@ candidate not under the folder in any known spelling gets the whole path.
 **Case:** names and paths match without case on every platform (safe side). No
 Unicode normalisation (needs a dependency): document, don't add. **Name rules
 look at folders only**; a path rule may name a file and then keeps the folder
-holding it. A `.diskyignore` inside a candidate is not read. `guard` does not
-read exclusions yet.
+holding it. A `.diskyignore` inside a candidate is not read. `guard` has no
+exclusion flag of its own, but its starter hooks call `cleanup --paths-stdin0`, which reads
+`.diskyignore` (seen in a throwaway home with the `10-rust-targets` hook: a project listed in
+`~/Developer/.diskyignore` went from "would free 984 KiB" to "would free 0 B").
 
 **Performance (v0.11.0):** Single grouped range-join with a TEMP table
 of target dirs. DuckDB plans zone-maps + IEJoin in one pass.
@@ -1269,7 +1271,7 @@ means the goal is reached or was already met; a script tells the two apart by
 | 2 | `usage` | Bad CLI usage (emitted by clap) |
 | 3 | `io` | I/O or permission error |
 | 4 | `not-found` | Snapshot / path not found |
-| 5 | `partial-scan` | Scan reached EOF with skipped entries (reserved) |
+| 5 | `partial-scan` | `disky scan` stopped with Ctrl-C: the snapshot is kept, marked partial (`src/main.rs`) |
 | 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
 | 7 | `low-space` | `disky guard`: free space is below the threshold. A state, not an error: nothing on stderr |
 | 8 | `out-of-reach` | `disky plan --free`: the goal cannot be reached with what disky may remove. A state, not an error: the plan is on stdout, nothing on stderr |
@@ -1278,6 +1280,8 @@ means the goal is reached or was already met; a script tells the two apart by
 ## Snapshots
 
 Auto-saved to `~/Library/Application Support/disky/YYYY-MM-DD_HH-MM.db` via `dirs::data_local_dir()`.
+
+The ID is the minute of the scan. A second scan with no `--db` in a minute that already has a snapshot takes the next free minute (`snapshots::unused_snapshot_path`), so it never replaces the first: `scan` rebuilds the tables of the file it opens, and an old version of this code did exactly that. The true time is in the snapshot's `scan_meta`. A `--db <file>` you name is yours: it is rebuilt.
 
 ## CI
 

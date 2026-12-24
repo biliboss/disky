@@ -543,7 +543,23 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   fields and the rules. The human output prints the label, command and
   evidence under each folder.
 
+### Changed (README and package metadata)
+- README rewritten (about 300 lines; the long real output is in `docs/guide.md`). Removed claims nothing supported: scan speeds ("2M files in
+  seconds", "~3 min", "6.8M files"), `getattrlistbulk`, "does not work on Linux",
+  pre-built binaries and a Homebrew formula (neither exists for current versions),
+  and "TUI startup <2 s". The comparison table now covers ncdu, dust, dua, gdu,
+  czkawka and Mole, each cell linked to the project's own docs.
+- crates.io description no longer says "macOS" only, "fast" or "Trash-restorable".
+- `rust-version` is 1.88 (was 1.75): the newest dependency built on Linux needs 1.88.
+- The project page (`docs/index.html`) repeats the same corrections.
+
 ### Fixed
+- `disky scan` with no `--db` no longer replaces the snapshot of the same
+  minute. A snapshot ID is the minute of the scan and `scan` rebuilds the tables
+  of the file it opens, so scan, clean up, scan again within one minute (the
+  "scan before, scan after, `disky diff`" job) destroyed the first snapshot.
+  The second scan now takes the next free minute: IDs stay canonical and in scan
+  order; the true time is in the snapshot. A `--db` you name is still rebuilt.
 - `disky cleanup` no longer deletes or moves a folder that holds files git
   tracks. A folder called `build`, `dist`, `vendor` or `target` can be source
   that is committed, and a copy that skipped such folders by name lost tracked

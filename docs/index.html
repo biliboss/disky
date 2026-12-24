@@ -2,11 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>disky — Fast macOS disk analyzer and cleanup CLI</title>
-<meta name="description" content="Fast macOS disk analyzer and cleanup CLI in Rust. Scan 2M files in seconds, Trash-restorable cleanup, agent-native JSON. Alternative to ncdu, dust, du, GrandPerspective, DaisyDisk.">
+<title>disky — disk usage analyzer and careful cleanup CLI</title>
+<meta name="description" content="Disk usage analyzer and careful cleanup CLI in Rust for macOS and Linux. Snapshots you can diff, cleanup that checks git, running processes and links first, free-space plans with receipts, JSON output for scripts and agents.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta property="og:title" content="disky — Fast macOS disk analyzer and cleanup CLI">
-<meta property="og:description" content="Fast macOS disk analyzer and cleanup CLI in Rust. ncdu / dust / GrandPerspective alternative.">
+<meta property="og:title" content="disky — disk usage analyzer and careful cleanup CLI">
+<meta property="og:description" content="Disk usage analyzer and careful cleanup CLI in Rust for macOS and Linux, with JSON output for scripts and agents.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://biliboss.github.io/disky/">
 <link rel="canonical" href="https://biliboss.github.io/disky/">
@@ -66,13 +66,18 @@
 <div class="wrap">
 
 <h1>disky</h1>
-<p class="tagline">Fast macOS disk analyzer and cleanup CLI in Rust.</p>
+<p class="tagline">A disk usage analyzer and careful cleanup tool for the terminal, in Rust.</p>
 
 <p>
-  Scan 2&nbsp;million files in seconds, diff snapshots, cleanup safely (Trash-restorable),
-  and pipe JSON to any agent. Alternative to <code>ncdu</code>, <code>dust</code>,
-  <code>du</code>, GrandPerspective, DaisyDisk &mdash; built for the terminal AND for
-  AI agents that shell out.
+  Scan a folder into a snapshot, compare snapshots, and clean up folders that a tool
+  can rebuild &mdash; after checking git, running processes, links and ignore files
+  for each one. Plan &ldquo;free me N GB&rdquo;, carry it out with a receipt, check a copy,
+  and read JSON from any script or agent. Runs on macOS and Linux.
+</p>
+<p>
+  <strong>Version note:</strong> 0.11.0, the newest on crates.io, can delete folders it
+  should keep. Do not use <code>cleanup --apply</code> or <code>guard run --apply</code>
+  with it. The README has the details and what changed.
 </p>
 
 <div class="links">
@@ -87,22 +92,17 @@
 <pre><code>cargo install disky</code></pre>
 
 <h2 data-num="02">Quick start</h2>
-<pre><code>disky scan /                   # scan from root (~3 min, 2M files)
-disky                          # ncdu-style TUI
-disky top --physical           # largest files (APFS-aware)
-disky cleanup --apply --reversible    # safe cleanup → ~/.Trash</code></pre>
+<pre><code>disky scan ~/work              # scan a folder into a snapshot
+disky                          # terminal browser
+disky top --physical           # largest files, by blocks used on disk
+disky cleanup                  # list what could be removed and what is kept, and why</code></pre>
 
-<h2 data-num="03">Why disky</h2>
-<table>
-  <thead><tr><th></th><th>disky</th><th>ncdu</th><th>dust</th><th>du</th></tr></thead>
-  <tbody>
-    <tr><td>Snapshot storage</td><td>DuckDB</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>Diff between scans</td><td>yes</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>Trash-safe cleanup</td><td>yes</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>APFS sparse-file aware</td><td>yes</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>JSON for agents</td><td>yes</td><td>—</td><td>—</td><td>—</td></tr>
-  </tbody>
-</table>
+<h2 data-num="03">How it compares</h2>
+<p>
+  The <a href="https://github.com/biliboss/disky#compared-with-other-tools">README</a> compares
+  disky with ncdu, dust, dua, gdu, czkawka and Mole, with a link to each project's own
+  documentation for every claim, and says where they are better (speed, platforms, maturity).
+</p>
 
 <h2 data-num="04">Agent-native</h2>
 <p>

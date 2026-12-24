@@ -9,6 +9,7 @@ source code lives here.
 ```
 docs/
 ├── README.md                                 this file
+├── guide.md                                  long real command output (linked from the main README)
 ├── reports/                                  per-version delivery reports
 │   ├── v0.10.0-release.html                  CANONICAL · flow-metrics format
 │   ├── v0.10.0-release-editorial.html        editorial draft (skeleton-markdoc)
