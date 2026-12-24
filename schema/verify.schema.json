@@ -1,0 +1,501 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://disky.dev/schemas/verify-1.json",
+  "title": "disky verify report, format 1",
+  "description": "What `disky verify ORIGINAL COPY --format json` prints: whether a copy is complete and equal to its original. Read only: nothing in either folder is written, repaired or deleted. `verdict` is `equal` only when every entry of the original is in the copy, every file is equal byte for byte, and nothing could not be checked; the exit code is then 0. `different` (something is missing or different in the copy) and `unverified` (nothing different was found but something could not be read or checked, git could not answer, or a file changed while it was read) both exit 9, a state: the report is on stdout and stderr is empty. The report says nothing about what to do with the original. `findings` has every finding, never capped (the text output caps its lists and says the true count); tracked-by-git findings come first. mtime, ownership, extended attributes, ACLs, folder permissions and file permission bits other than executable are not compared, and neither are paths written inside files other than git's own pointers (virtualenvs, IDE and tool settings) (`not_compared`). Git's own pointers in the COPY (a `.git` file, `objects/info/alternates`, `commondir`, `core.worktree`) that lead into the original are `different`; one that cannot be read or understood is `unverified`. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
+  "type": "object",
+  "required": [
+    "kind",
+    "format_version",
+    "disky_version",
+    "verdict",
+    "complete",
+    "original",
+    "copy",
+    "compared",
+    "not_compared",
+    "summary",
+    "git",
+    "totals",
+    "findings"
+  ],
+  "properties": {
+    "kind": {
+      "const": "verify"
+    },
+    "format_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "MAJOR.MINOR; a different major is a different shape."
+    },
+    "disky_version": {
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "equal",
+        "different",
+        "unverified"
+      ],
+      "description": "equal: complete and equal (exit 0). different: something is missing or different in the copy, or the copy is not independent of the original (exit 9). unverified: nothing different was found, but something could not be checked (exit 9)."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "verdict == equal."
+    },
+    "original": {
+      "$ref": "#/$defs/Root"
+    },
+    "copy": {
+      "$ref": "#/$defs/Root"
+    },
+    "compared": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "names",
+          "entry_type",
+          "size",
+          "content_byte_for_byte",
+          "symlink_target",
+          "executable_bit"
+        ]
+      }
+    },
+    "not_compared": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "mtime",
+          "ownership",
+          "xattrs",
+          "acls",
+          "directory_permissions",
+          "file_permissions_other_than_executable",
+          "paths_written_in_files_other_than_git_pointers"
+        ]
+      }
+    },
+    "summary": {
+      "$ref": "#/$defs/Summary"
+    },
+    "git": {
+      "$ref": "#/$defs/GitReport"
+    },
+    "totals": {
+      "$ref": "#/$defs/Totals"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Finding"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x_": {}
+  },
+  "$defs": {
+    "Root": {
+      "type": "object",
+      "properties": {
+        "given": {
+          "type": "string",
+          "description": "As given on the command line."
+        },
+        "path": {
+          "type": "string",
+          "description": "The real folder that was walked (links of the root resolved)."
+        }
+      },
+      "required": [
+        "given",
+        "path"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      }
+    },
+    "Inside": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "directories": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "symlinks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "special": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "directories",
+        "symlinks",
+        "special",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      },
+      "description": "What a folder reported as one finding holds."
+    },
+    "SideTotals": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "directories": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "symlinks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "special": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "files",
+        "directories",
+        "symlinks",
+        "special",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      },
+      "description": "What was seen on one side (bytes: sum of the sizes of the files)."
+    },
+    "Totals": {
+      "type": "object",
+      "properties": {
+        "original": {
+          "$ref": "#/$defs/SideTotals"
+        },
+        "copy": {
+          "$ref": "#/$defs/SideTotals"
+        },
+        "files_equal_by_content": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_compared": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "original",
+        "copy",
+        "files_equal_by_content",
+        "bytes_compared"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      }
+    },
+    "Summary": {
+      "type": "object",
+      "properties": {
+        "different": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unverified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "info": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_kind": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "missing_in_copy",
+              "type_differs",
+              "size_differs",
+              "content_differs",
+              "link_target_differs",
+              "executable_bit_differs",
+              "name_differs",
+              "name_collision_in_copy",
+              "copy_link_into_original",
+              "same_file_as_original",
+              "unreadable_original",
+              "unreadable_copy",
+              "changed_while_reading",
+              "directory_loop",
+              "git_pointer_into_original",
+              "git_pointer_unchecked",
+              "extra_in_copy",
+              "special_file",
+              "git_pointer_outside_copy"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "different",
+        "unverified",
+        "info",
+        "by_kind"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      },
+      "description": "Counts of findings by class and by kind."
+    },
+    "NamedPath": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "path_lossy": {
+          "type": "boolean"
+        },
+        "path_hex": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{2})+$"
+        }
+      },
+      "required": [
+        "path",
+        "path_lossy"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      },
+      "description": "A path relative to the root of the original. When a name is not UTF-8, `path` is lossy, `path_lossy` is true and `path_hex` has the exact bytes."
+    },
+    "Finding": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative to the root of the original (of the copy for extra_in_copy), `/` separated; `.` is the root itself."
+        },
+        "path_lossy": {
+          "type": "boolean"
+        },
+        "path_hex": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{2})+$",
+          "description": "The exact bytes of `path`, only when `path_lossy`."
+        },
+        "kind": {
+          "enum": [
+            "missing_in_copy",
+            "type_differs",
+            "size_differs",
+            "content_differs",
+            "link_target_differs",
+            "executable_bit_differs",
+            "name_differs",
+            "name_collision_in_copy",
+            "copy_link_into_original",
+            "same_file_as_original",
+            "unreadable_original",
+            "unreadable_copy",
+            "changed_while_reading",
+            "directory_loop",
+            "git_pointer_into_original",
+            "git_pointer_unchecked",
+            "extra_in_copy",
+            "special_file",
+            "git_pointer_outside_copy"
+          ]
+        },
+        "class": {
+          "enum": [
+            "different",
+            "unverified",
+            "info"
+          ],
+          "description": "different: the copy lacks or changes something; unverified: could not be checked; info: does not fail."
+        },
+        "entry": {
+          "enum": [
+            "file",
+            "directory",
+            "symlink",
+            "fifo",
+            "socket",
+            "char_device",
+            "block_device",
+            "unknown"
+          ],
+          "description": "The type of the entry in the original (in the copy for extra_in_copy)."
+        },
+        "tracked": {
+          "type": "boolean",
+          "description": "The file is tracked by git in the original (an index entry whose file is on the disk). Never true for class info."
+        },
+        "detail": {
+          "type": "string"
+        },
+        "inside": {
+          "$ref": "#/$defs/Inside"
+        }
+      },
+      "required": [
+        "path",
+        "path_lossy",
+        "kind",
+        "class",
+        "tracked",
+        "detail"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      }
+    },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The folder holding the .git: relative to the root of the original (`.` for the root), absolute when above_original."
+        },
+        "path_lossy": {
+          "type": "boolean"
+        },
+        "above_original": {
+          "type": "boolean",
+          "description": "The original is inside this repository."
+        },
+        "tracked_files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "submodules": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "absent_in_original": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "string",
+          "description": "Why git could not answer for this repository."
+        }
+      },
+      "required": [
+        "path",
+        "path_lossy",
+        "above_original",
+        "tracked_files",
+        "submodules",
+        "absent_in_original",
+        "unresolved"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      }
+    },
+    "GitReport": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "none",
+            "ok",
+            "unknown"
+          ],
+          "description": "none: no repository holds the original's files. ok: every repository answered. unknown: git is missing or failed while a .git exists; the verdict cannot be equal."
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Repository"
+          }
+        },
+        "tracked_files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tracked_different": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Distinct tracked files with a finding of class different."
+        },
+        "tracked_unverified": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Distinct tracked files with a finding of class unverified and none of class different."
+        },
+        "tracked_absent_in_original": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NamedPath"
+          },
+          "description": "Tracked by git but already absent from the original: the copy did not lose them."
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "repositories",
+        "tracked_files",
+        "tracked_different",
+        "tracked_unverified",
+        "tracked_absent_in_original",
+        "problems"
+      ],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x_": {}
+      }
+    }
+  }
+}

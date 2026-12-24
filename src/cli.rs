@@ -294,6 +294,25 @@ pub enum Command {
         max_age: String,
     },
 
+    /// Check a copy against its original, entry by entry and byte by byte,
+    /// before trusting it: `disky verify ORIGINAL COPY`. Reports what is
+    /// missing or different in the copy (git-tracked files first), what could
+    /// not be read, and what the copy has extra. Read only: it never writes,
+    /// repairs or deletes anything in either folder. Names, `.gitignore` and
+    /// `.diskyignore` have no effect. Exit 0 only when the copy is complete
+    /// and equal; exit 9 when it is not shown to be (the report is still
+    /// printed). It does not say what to do with the original. See
+    /// `disky schema --verify`.
+    Verify {
+        /// The folder that was copied.
+        original: String,
+        /// The copy to check.
+        copy: String,
+        /// Threads reading and comparing files (default: the CPUs, at most 8).
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        threads: usize,
+    },
+
     /// Keep free disk space above a threshold. With no subcommand, show the
     /// state: `free 10.6 / 228 GiB · LOW`. Exit 0 at or above the threshold,
     /// exit 7 below it. Read-only: it never deletes.
@@ -326,6 +345,10 @@ pub enum Command {
         /// validator.
         #[arg(long, conflicts_with = "plan")]
         receipt: bool,
+        /// Print only the JSON Schema of the report of `disky verify`, for a
+        /// validator.
+        #[arg(long, conflicts_with_all = ["plan", "receipt"])]
+        verify: bool,
     },
 
     /// Open interactive TUI (default when no subcommand given)
