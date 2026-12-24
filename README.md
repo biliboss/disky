@@ -86,7 +86,9 @@ disky find "*.log"                 # find by glob
 disky stats --physical             # totals
 disky list                         # snapshot IDs + sizes
 
-disky plan --free 30G                           # plan to get ~30 GiB FREE (deletes nothing)
+disky plan --free 30G --out plan.json           # plan to get ~30 GiB FREE (deletes nothing)
+disky apply plan.json                           # dry run of that plan: checks everything again, removes nothing
+disky apply plan.json --apply                   # carry it out, stop at the goal, write a receipt
 disky cleanup --snapshot @latest                # dry-run preview
 disky cleanup --target node_modules --apply --reversible   # → ~/.Trash
 ```

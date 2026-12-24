@@ -283,7 +283,8 @@ disky schema --plan > plan.schema.json                # for any validator
   with a `goal`, `left_out` and per-step `adds_expected_freed_bytes` /
   `running_expected_freed_bytes`; `cleanup --plan` files have none of them.
 - **Shape:** `kind:"plan"`, `format_version` (`MAJOR.MINOR`), `created_at`
-  (RFC 3339 UTC), `disky_version`, `source` (`snapshot`: db path, scan root,
+  (RFC 3339 UTC), `disky_version`, `made_on` (`{host, home}`: `disky apply` refuses
+  a plan for another machine or HOME), `source` (`snapshot`: db path, scan root,
   `scanned_at`, targets, limit; or `paths`: what was named, `tool_cache`),
   `bytes_basis`, `exclusions` (`{pattern, source}` in force), `steps`,
   `kept`, `not_inspected` `{own, other}`, `totals` `{steps, files, bytes,
@@ -311,10 +312,11 @@ disky schema --plan > plan.schema.json                # for any validator
   step and is not below the biggest step, and (for `measured_on_disk`) that a
   step does not free more than its blocks; it does not recompute the total.
 - **A plan is data, never permission.** Whatever applies one (a script, an
-  agent, a future `disky apply`) holds untrusted text and must run every check
-  again, on the disk, right before it touches anything (links, exclusions,
+  agent, `disky apply`, next section) holds untrusted text and must run every
+  check again, on the disk, right before it touches anything (links, exclusions,
   `rebuild::judge`, git, the process table: `cleanup::check_before_delete`).
-  There is no way to apply a plan in this crate and none was added.
+  `disky apply` is the one thing in this crate that acts on a plan, and it has no
+  delete path of its own.
 - **Reading:** `Plan::parse(bytes)` refuses another major version (checked
   first, so a future shape gives "unsupported version"), any field the schema
   does not list except `x_*` (a minor version may only add `x_` fields: they
@@ -506,8 +508,8 @@ disky plan --free 30G --format json     # the plan itself on stdout
   it was. The drift tests include a maximal goal plan.
 - **Still a plan is data, never permission**, and **an estimate, never a
   promise** (APFS/Time Machine snapshots, open files, compression, Linux
-  reflinks are not seen); the text ends with both lines. Nothing applies a plan
-  in this crate.
+  reflinks are not seen); the text ends with both lines. `disky plan`
+  itself never deletes; `disky apply` (the section after this one) carries a plan out.
 - **Test hook:** `DISKY_TEST_FREE_BYTES` (a number) makes `disky plan` believe
   the volume has that much free space; only the tests use it, it changes what
   the plan says is missing and nothing else. It is read only in a build with
@@ -531,6 +533,104 @@ disky plan --free 30G --format json     # the plan itself on stdout
   and `Plan::parse`; the walk and a snapshot of one tree full of traps give the
   same steps, `left_out` and `kept` (but for what is inside a candidate); an
   unreadable folder is counted; a unit where two folders alone reach the goal.
+
+## Apply a plan (`disky apply PLAN`)
+
+Carries out a plan from `disky plan --free` or `disky cleanup --plan` and writes
+a receipt. Code: `src/apply_plan.rs` (the checks and the loop), `src/receipt.rs`
+(the receipt), `cleanup_paths::apply_one` (the ONE function that removes a
+folder, also used by `cleanup --path --apply` and the guard hooks); contract:
+`schema/receipt.schema.json`, printed by `disky schema --receipt`.
+
+```
+disky apply plan.json                         # dry run: every check, nothing removed, no file written
+disky apply plan.json --apply                 # remove; receipt in <data dir>/receipts/
+disky apply plan.json --apply --receipt /mnt/other/r.jsonl --reversible   # Trash (no goal plans)
+```
+
+- **Dry run by default, never interactive.** `--reversible` and `--receipt`
+  need `--apply`; `--reversible` with a goal plan is exit 2 (the Trash frees no
+  space). `--max-age` (default 7d) and `--exclude` (repeatable, keeps more).
+- **A plan is data, never permission.** It is read once from a regular file
+  (opened `O_NONBLOCK` and `fstat`ed on the descriptor, so a FIFO cannot hang it;
+  at most 32 MiB), parsed with `Plan::parse`, and hashed (SHA-256 of the parsed
+  bytes goes in the receipt). `check_plan` refuses the whole plan (exit 2, nothing
+  touched) when any step is not a folder `cleanup` could list: name not in
+  `cleanup::TARGETS` or not matching its `category` or the plan's targets, a place
+  `cleanup` never touches, `/`, `$HOME` or a folder holding it, the folder the
+  plan was made from, a step inside a step, a tool cache disky does not remove;
+  also unknown fields, wrong version, a plan older than `--max-age` (from the
+  older of `created_at` and the snapshot's `scanned_at`) or more than 5 min in
+  the future (EVERY date is checked against the future: `created_at` and a snapshot's
+  `scanned_at`; a `scanned_at` that is not a time is refused, never replaced by
+  `created_at`; the age limit counts from the oldest). One bad step refuses all:
+  disky never writes one.
+  **A folder left half removed** (run killed mid-removal; the receipt says
+  `interrupted`) is judged like any other: with its evidence file still there it is
+  removed on the next run, without it it is `unknown_origin` and kept, and the text
+  says to look at it and remove it by hand (disky never guesses).
+- **Another machine does nothing.** Plans now carry `made_on` `{host, home}`
+  (`plan::MadeOn`, schema updated; same folder names exist on every machine);
+  a plan without it, or for another host or `$HOME`, is refused. Format stays 1.0
+  (not released).
+- **Every step is re-checked on the disk right before its own removal**, by the
+  same code as `cleanup --path --apply` (`cleanup::check_before_delete_measuring`:
+  links, exclusions, `rebuild::judge`, git, process table) plus a last gate
+  (`apply_one`'s `Gate`) for what only a plan knows: `gone` (not an error),
+  `protected_place` (judged live: `$HOME`, a volume root, a folder holding the plan or
+  receipt), `other_volume` (goal plans), `changed_since_plan` (the folder is `rebuilt`
+  but by another command than the plan says), `grown_since_plan` (more than 2x files +
+  100; for `measured_on_disk` also more than 2x bytes + 64 MiB). The plan's
+  `expected_freed_bytes` is NOT compared (shared data legitimately changes it).
+  A skipped, failed or `partial` step never stops the others; permissions are never
+  forced. `rebuild_command` is text: shown, never run.
+- **Goal plans:** free space of the goal's volume is read before each step; once it
+  is at or above `goal.free_wanted_bytes` the rest are `not_needed`. Missed goal:
+  exit 8 (a state, stderr empty) with `shortfall_bytes`. An unreadable free space
+  stops the run (`free_space_unreadable`, exit 3): the goal cannot be checked.
+  A dry run cannot stop at the goal (free space never moves): it lists every step
+  that would go and says a real run may remove fewer.
+- **Receipt = append-only JSON Lines journal**, not a rewritten document (a
+  rewrite needs room for a second copy on a nearly full disk). Lines: `begin`
+  (plan path + sha256, host, every step), `step_started` (flushed with
+  `sync_data` BEFORE the removal: free before, expected, files), `step_finished`
+  (outcome, free after, `measured_delta_bytes`, `settle`), `end`. `Receipt::from_journal`
+  folds it (a torn last line is ignored; started but not finished = `interrupted`;
+  never started in an unfinished run = `not_run`) into the one document that
+  `--format json` prints. Outcomes: `removed trashed partial failed skipped not_needed
+  not_run interrupted would_remove`. The file is created with `create_new` (never
+  replaced, no link followed), never inside a step folder (canonical paths), and its
+  room is reserved BEFORE the first removal (`fallocate`/`F_PREALLOCATE`; else free
+  space must be >= 2x the reservation; `STEP_BUDGET` 16 KiB per step). If it cannot
+  be created, nothing is removed (exit 3). A later write failure stops the run
+  (`receipt_write_failed`, exit 3, stderr names the step and says nothing more was
+  removed). Default path `snapshots::snapshot_dir()/receipts/apply-<time>-<sha8>.jsonl`.
+- **Numbers.** `expected_freed_bytes` is measured right before each removal after the
+  ones before it, so the steps add up (`disk_use`). After each removal the run waits for
+  free space to grow by that much, at most 2 s per step and 30 s per run
+  (`settle`, recorded). `measured_delta_bytes` is `free_after - free_before`: it moves
+  for other reasons too (other programs, APFS releasing late, snapshots), so it is never
+  a verdict; the text says so. In a dry run the totals of expected/after are null
+  (each folder is measured alone and shared data cannot be added).
+- **Concurrency.** A real run holds an exclusive non-blocking `flock` on `$HOME` (exit
+  6 for a second one; a dry run does not lock). A repeated or racing run finds
+  `gone` and does nothing. Ctrl-C finishes the step being removed, writes `end` with
+  `stopped: interrupted`, prints the receipt.
+- **Exit codes:** 0 done; 2 plan refused / usage; 3 a step failed or was partial, the
+  receipt could not be written, free space unreadable; 4 plan not found; 6 another
+  run; 8 goal missed. Text output is short: one line per step and the receipt path.
+- **Test hooks (debug builds only, `cfg(debug_assertions)`):** `DISKY_TEST_FREE_BYTES`
+  (as in `plan`; each removal then "frees" what was expected),
+  `DISKY_TEST_APPLY_PAUSE=started:N|finished:N` with `DISKY_TEST_APPLY_PAUSE_MARK`
+  (a file created when the run is paused there, for SIGKILL tests),
+  `DISKY_TEST_RECEIPT_FAIL_AFTER=N` (the (N+1)th receipt line fails).
+- **Tests:** `tests/apply.rs` (binary, throwaway folders, full tree listings before and
+  after: dry run, only the steps go, every change between plan and apply, hostile plans,
+  FIFO/huge/other kinds of file, goal reached early and missed, hard links, (macOS)
+  clones, read-only folder, receipt exists/unwritable/inside a step/no room, killed
+  between steps and mid-removal, two runs at once, schema; every receipt is validated
+  against the schema with `boon` and folded again by `Receipt::from_journal`);
+  unit tests and drift tests in `src/receipt.rs` and `src/apply_plan.rs`.
 
 ## Guard (v0.12.0)
 

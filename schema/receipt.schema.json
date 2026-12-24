@@ -1,0 +1,269 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://disky.dev/schemas/receipt-1.json",
+  "title": "disky apply receipt, format 1",
+  "description": "What `disky apply PLAN --apply` leaves behind. TWO shapes share this schema. (1) The receipt FILE is JSON Lines, appended to and never rewritten: one line `begin` (the plan and every step to come), then for each folder a line `step_started` written and flushed BEFORE the folder is removed and a line `step_finished` after, then a last line `end` (absent when the run was killed). Each line is described by `$defs/Begin`, `$defs/StepStarted`, `$defs/StepFinished` and `$defs/End`. (2) `disky apply --format json` prints, and a reader folds the file into, ONE document, described by the root of this schema, where every step has its outcome. A folder is never removed without a flushed `step_started` line: a file that ends after one says the run died while removing it (`interrupted`: the folder may be gone, partly gone or untouched). Free space numbers are what the file system said before and after each removal; they move for other reasons too (other programs, APFS releasing space late, snapshots holding what was removed), so they are never a verdict on what a removal freed. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
+  "type": "object",
+  "required": [
+    "kind",
+    "format_version",
+    "disky_version",
+    "dry_run",
+    "complete",
+    "started_at",
+    "host",
+    "plan",
+    "removal",
+    "totals",
+    "steps"
+  ],
+  "properties": {
+    "kind": { "const": "receipt", "description": "Always `receipt`." },
+    "format_version": { "$ref": "#/$defs/FormatVersion" },
+    "disky_version": { "$ref": "#/$defs/Text", "minLength": 1, "description": "The disky that ran." },
+    "dry_run": { "type": "boolean", "description": "True for the report of a dry run (`disky apply` without `--apply`): nothing was removed and no file was written." },
+    "complete": { "type": "boolean", "description": "The journal came to its `end` line. Always true for a dry run. False for a run that was killed: the steps without an outcome are `interrupted` (started, never finished) or `not_run`." },
+    "started_at": { "$ref": "#/$defs/Time" },
+    "ended_at": { "$ref": "#/$defs/Time" },
+    "host": { "$ref": "#/$defs/Text", "description": "The host name of this machine." },
+    "home": { "$ref": "#/$defs/Path", "description": "$HOME of the run." },
+    "plan": { "$ref": "#/$defs/PlanRef" },
+    "receipt_path": { "$ref": "#/$defs/Path", "description": "The receipt file. Absent for a dry run." },
+    "removal": { "$ref": "#/$defs/Removal" },
+    "goal": { "$ref": "#/$defs/Goal" },
+    "free_before_bytes": { "type": "integer", "minimum": 0, "description": "Goal plans: free space of the goal's volume before the first step." },
+    "free_after_bytes": { "type": "integer", "minimum": 0, "description": "Goal plans: free space of the goal's volume at the end (or the last reading of a run that was killed)." },
+    "goal_reached": { "type": "boolean", "description": "Goal plans: free space at the end is at or above `goal.free_wanted_bytes`. Measured, not estimated." },
+    "shortfall_bytes": { "type": "integer", "minimum": 1, "description": "Goal plans that missed: by how many bytes." },
+    "stopped": { "$ref": "#/$defs/StopReason" },
+    "totals": { "$ref": "#/$defs/Totals" },
+    "steps": {
+      "type": "array",
+      "description": "Every step of the plan, in the plan's order, with what happened to it.",
+      "items": { "$ref": "#/$defs/ReceiptStep" }
+    }
+  },
+  "additionalProperties": false,
+  "patternProperties": { "^x_": {} },
+  "$defs": {
+    "Path": {
+      "type": "string",
+      "description": "An absolute path in plain form: starts with `/`, no empty, `.` or `..` component, no trailing `/` (except `/` itself), no NUL byte.",
+      "pattern": "^(?:(?:/(?:[^/\\u0000.][^/\\u0000]*|\\.[^/\\u0000.][^/\\u0000]*|\\.\\.[^/\\u0000]+))+|/)$"
+    },
+    "Text": {
+      "type": "string",
+      "description": "Text with no NUL byte.",
+      "pattern": "^[^\\u0000]*$"
+    },
+    "Time": { "type": "string", "format": "date-time", "description": "RFC 3339 UTC." },
+    "FormatVersion": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "MAJOR.MINOR of this format. A reader refuses any other major version."
+    },
+    "Bytes": { "type": "integer", "minimum": 0 },
+    "MaybeBytes": { "type": ["integer", "null"], "minimum": 0 },
+    "Removal": {
+      "enum": ["delete", "trash"],
+      "description": "`delete`: folders are removed for good and the space comes back. `trash` (`--reversible`): folders are moved to ~/.Trash; the space comes back only when the Trash is emptied."
+    },
+    "Outcome": {
+      "enum": ["removed", "trashed", "partial", "failed", "skipped", "not_needed", "not_run", "interrupted", "would_remove"],
+      "description": "`removed`: gone for good. `trashed`: moved to the Trash (`moved_to`). `partial`: the removal failed part-way, some is gone and some is left (`bytes_removed`, `detail`). `failed`: it failed before anything went (`detail`). `skipped`: left alone, `reason` says why. `not_needed`: the goal was already reached. `not_run`: never reached, the run stopped before. `interrupted`: the run died while removing it. `would_remove`: a dry run, every check passed. A `step_finished` line carries only the first six."
+    },
+    "StopReason": {
+      "enum": ["interrupted", "receipt_write_failed", "free_space_unreadable"],
+      "description": "Why a run stopped before its last step: Ctrl-C (the step being removed was finished, no other started); a line could not be written to the receipt (nothing more was removed); or the free space of the goal's volume could not be read, so the goal could not be checked (nothing more was removed)."
+    },
+    "Reason": {
+      "type": "string",
+      "description": "Why a step was skipped: a machine word. Either a reason of `disky cleanup` (`kept[].reason` of the plan: link_to_other_volume, path_is_link, unresolvable, changed_since_listing, relative_path, excluded, in_use, in_use_unknown, unknown_origin, not_rebuildable, git_tracked, git_unknown) or one of those `disky apply` adds: gone (not there any more: not an error), protected_place ($HOME, `/`, a volume root, or a folder holding the plan or receipt file), other_volume (not on the goal's volume), changed_since_plan (another rebuild command than the plan says), grown_since_plan (many more files, or for a plan that measured the disk many more bytes, than when the plan was made).",
+      "enum": [
+        "link_to_other_volume", "path_is_link", "unresolvable", "changed_since_listing", "relative_path", "excluded", "in_use", "in_use_unknown", "unknown_origin", "not_rebuildable", "git_tracked", "git_unknown",
+        "gone", "protected_place", "other_volume", "changed_since_plan", "grown_since_plan"
+      ]
+    },
+    "PlanRef": {
+      "type": "object",
+      "description": "The plan that was applied.",
+      "required": ["path", "sha256", "size_bytes", "created_at", "disky_version"],
+      "properties": {
+        "path": { "$ref": "#/$defs/Path", "description": "Where it was read from, absolute." },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the bytes that were parsed. The file is read once: these are the bytes the run acted on." },
+        "size_bytes": { "$ref": "#/$defs/Bytes" },
+        "created_at": { "$ref": "#/$defs/Time", "description": "The plan's own `created_at`." },
+        "disky_version": { "$ref": "#/$defs/Text", "description": "The disky that made the plan." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Goal": {
+      "type": "object",
+      "description": "The goal of a plan made by `disky plan --free`, as the run used it.",
+      "required": ["free_wanted_bytes", "volume"],
+      "properties": {
+        "free_wanted_bytes": { "$ref": "#/$defs/Bytes", "description": "The free space WANTED on the volume (not the amount to free)." },
+        "volume": { "$ref": "#/$defs/Path", "description": "The path whose volume was measured." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "PlannedStep": {
+      "type": "object",
+      "description": "A step as the plan lists it.",
+      "required": ["index", "path", "category", "rebuild_command", "plan_expected_freed_bytes"],
+      "properties": {
+        "index": { "$ref": "#/$defs/Bytes", "description": "Position in the plan from 0: the order the steps are done in." },
+        "path": { "$ref": "#/$defs/Path" },
+        "category": { "$ref": "#/$defs/Text" },
+        "rebuild_command": { "$ref": "#/$defs/Text", "description": "What puts the folder back, text from the plan: shown, never run by disky." },
+        "plan_expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "What the plan expected this folder to free if only it goes." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Settle": {
+      "type": "object",
+      "description": "How long the run waited, after a removal, for free space to show what it freed. It waits only while free space has not grown by what was expected, at most about 2 seconds for one step and 30 seconds for the whole run.",
+      "required": ["waited_ms", "polls", "as_expected"],
+      "properties": {
+        "waited_ms": { "$ref": "#/$defs/Bytes" },
+        "polls": { "$ref": "#/$defs/Bytes", "description": "How many times free space was read after the removal." },
+        "as_expected": { "type": "boolean", "description": "Free space grew by at least what was expected. False is not an error: the space may come back late (APFS), be held by a snapshot, or be used by another program meanwhile. It is also false when either number is unknown." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Begin": {
+      "type": "object",
+      "description": "First line of the receipt file.",
+      "required": ["event", "kind", "format_version", "disky_version", "started_at", "host", "plan", "removal", "receipt_path", "reserved_bytes", "steps"],
+      "properties": {
+        "event": { "const": "begin" },
+        "kind": { "const": "receipt" },
+        "format_version": { "$ref": "#/$defs/FormatVersion" },
+        "disky_version": { "$ref": "#/$defs/Text", "minLength": 1 },
+        "started_at": { "$ref": "#/$defs/Time" },
+        "host": { "$ref": "#/$defs/Text" },
+        "home": { "$ref": "#/$defs/Path" },
+        "plan": { "$ref": "#/$defs/PlanRef" },
+        "removal": { "$ref": "#/$defs/Removal" },
+        "goal": { "$ref": "#/$defs/Goal" },
+        "free_before_bytes": { "$ref": "#/$defs/Bytes", "description": "Goal plans: free space of the goal's volume before the first step." },
+        "receipt_path": { "$ref": "#/$defs/Path", "description": "This file." },
+        "reserved_bytes": { "$ref": "#/$defs/Bytes", "description": "Room reserved in the file for the lines to come, so that a full disk cannot stop the receipt in the middle of a run. 0: the file system could not reserve and the free space was checked instead." },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/PlannedStep" } }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "StepStarted": {
+      "type": "object",
+      "description": "Written and flushed to disk BEFORE a folder is removed. If the file ends here, the run died while removing it.",
+      "required": ["event", "index", "at", "free_before_bytes", "expected_freed_bytes", "bytes", "files"],
+      "properties": {
+        "event": { "const": "step_started" },
+        "index": { "$ref": "#/$defs/Bytes" },
+        "at": { "$ref": "#/$defs/Time" },
+        "free_before_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "Free space of the volume right before the removal; null when it could not be read." },
+        "expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "What the folder is expected to free if only it goes, measured just now (disk blocks; hard links and APFS clones taken into account). An estimate, never a promise." },
+        "bytes": { "$ref": "#/$defs/Bytes", "description": "Disk blocks of the folder, measured just now." },
+        "files": { "$ref": "#/$defs/Bytes" }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "StepFinished": {
+      "type": "object",
+      "description": "Written after a step: what happened. A step that was skipped or not needed has no `step_started` line before it, because nothing was removed.",
+      "required": ["event", "index", "at", "outcome"],
+      "properties": {
+        "event": { "const": "step_finished" },
+        "index": { "$ref": "#/$defs/Bytes" },
+        "at": { "$ref": "#/$defs/Time" },
+        "outcome": { "enum": ["removed", "trashed", "partial", "failed", "skipped", "not_needed"] },
+        "reason": { "$ref": "#/$defs/Reason", "description": "Exactly when the outcome is `skipped`." },
+        "detail": { "type": "string", "maxLength": 1024, "pattern": "^[^\\u0000]*$", "description": "A sentence: why it was skipped, or the error of a failed removal (cut at 1024 bytes). Always present for `partial` and `failed`." },
+        "free_before_bytes": { "$ref": "#/$defs/MaybeBytes" },
+        "free_after_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "Free space after the removal and the wait (`settle`)." },
+        "expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "What the folder was expected to free, measured right before the removal." },
+        "bytes_removed": { "$ref": "#/$defs/Bytes", "description": "Exactly when the outcome is `partial`: disk blocks of what was removed before it stopped." },
+        "moved_to": { "$ref": "#/$defs/Path", "description": "Exactly when the outcome is `trashed`: where the folder is now." },
+        "settle": { "$ref": "#/$defs/Settle" }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "End": {
+      "type": "object",
+      "description": "Last line of a run that came to its end. A file without it was killed (or its disk failed).",
+      "required": ["event", "at"],
+      "properties": {
+        "event": { "const": "end" },
+        "at": { "$ref": "#/$defs/Time" },
+        "stopped": { "$ref": "#/$defs/StopReason" },
+        "free_after_bytes": { "$ref": "#/$defs/Bytes", "description": "Goal plans: free space of the goal's volume at the very end." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "ReceiptStep": {
+      "type": "object",
+      "description": "A step of the plan with everything known about what happened to it.",
+      "required": ["index", "path", "category", "rebuild_command", "plan_expected_freed_bytes", "outcome"],
+      "properties": {
+        "index": { "$ref": "#/$defs/Bytes" },
+        "path": { "$ref": "#/$defs/Path" },
+        "category": { "$ref": "#/$defs/Text" },
+        "rebuild_command": { "$ref": "#/$defs/Text", "description": "What puts the folder back, text from the plan: shown, never run." },
+        "plan_expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes" },
+        "outcome": { "$ref": "#/$defs/Outcome" },
+        "reason": { "$ref": "#/$defs/Reason" },
+        "detail": { "$ref": "#/$defs/Text" },
+        "started_at": { "$ref": "#/$defs/Time" },
+        "ended_at": { "$ref": "#/$defs/Time" },
+        "free_before_bytes": { "$ref": "#/$defs/MaybeBytes" },
+        "free_after_bytes": { "$ref": "#/$defs/MaybeBytes" },
+        "measured_delta_bytes": { "type": "integer", "description": "`free_after_bytes - free_before_bytes`. Free space moves for other reasons too (other programs write and delete, the system releases space late): this is NOT what the removal freed, and it can be negative." },
+        "expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes" },
+        "bytes_removed": { "$ref": "#/$defs/Bytes" },
+        "moved_to": { "$ref": "#/$defs/Path" },
+        "settle": { "$ref": "#/$defs/Settle" }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "OutcomeCounts": {
+      "type": "object",
+      "description": "How many steps ended each way.",
+      "required": ["removed", "trashed", "partial", "failed", "skipped", "not_needed", "not_run", "interrupted", "would_remove"],
+      "properties": {
+        "removed": { "$ref": "#/$defs/Bytes" },
+        "trashed": { "$ref": "#/$defs/Bytes" },
+        "partial": { "$ref": "#/$defs/Bytes" },
+        "failed": { "$ref": "#/$defs/Bytes" },
+        "skipped": { "$ref": "#/$defs/Bytes" },
+        "not_needed": { "$ref": "#/$defs/Bytes" },
+        "not_run": { "$ref": "#/$defs/Bytes" },
+        "interrupted": { "$ref": "#/$defs/Bytes" },
+        "would_remove": { "$ref": "#/$defs/Bytes" }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Totals": {
+      "type": "object",
+      "description": "Sums over the steps.",
+      "required": ["steps", "outcomes", "expected_freed_bytes", "measured_delta_bytes"],
+      "properties": {
+        "steps": { "$ref": "#/$defs/Bytes" },
+        "outcomes": { "$ref": "#/$defs/OutcomeCounts" },
+        "expected_freed_bytes": { "$ref": "#/$defs/MaybeBytes", "description": "What the steps that went were expected to free: each measured right before its own removal, after the ones before it, so they add up. null when any could not be measured, and in a dry run (each folder is measured alone there, and folders that share data cannot be added). An estimate, never a promise." },
+        "measured_delta_bytes": { "type": ["integer", "null"], "description": "What the file system said: free space at the end minus at the start of the goal's volume (goal plans), else the sum of the steps' deltas. NOT what the removals freed: other programs and the system change free space too. null when it could not be read." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    }
+  }
+}

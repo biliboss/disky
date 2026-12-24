@@ -37,6 +37,10 @@
       "minLength": 1,
       "description": "The disky that made the plan (its Cargo version)."
     },
+    "made_on": {
+      "$ref": "#/$defs/MadeOn",
+      "description": "The machine and $HOME the plan was made for. disky always writes it; `disky apply` does nothing with a plan that lacks it or says another machine or HOME (the same folder names exist on many computers)."
+    },
     "source": { "$ref": "#/$defs/Source" },
     "bytes_basis": {
       "enum": ["snapshot_logical", "measured_on_disk"],
@@ -108,6 +112,17 @@
       "type": "string",
       "description": "An absolute path in plain form: starts with `/`, no empty, `.` or `..` component, no trailing `/` (except `/` itself), no NUL byte. Always valid UTF-8 text: a path that is not valid text is never written as if it were real (see Kept.path_lossy).",
       "pattern": "^(?:(?:/(?:[^/\\u0000.][^/\\u0000]*|\\.[^/\\u0000.][^/\\u0000]*|\\.\\.[^/\\u0000]+))+|/)$"
+    },
+    "MadeOn": {
+      "type": "object",
+      "description": "Where the plan was made. Text, never acted on except to compare with this machine.",
+      "required": ["host"],
+      "properties": {
+        "host": { "$ref": "#/$defs/Text", "minLength": 1, "description": "The host name of the machine (gethostname). A host name can change with the network on a laptop: then `disky apply` refuses the plan and a new one is one command." },
+        "home": { "$ref": "#/$defs/Path", "description": "$HOME as it was when the plan was made. Absent when it was not set." }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
     },
     "Text": {
       "type": "string",
