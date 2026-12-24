@@ -33,15 +33,18 @@
 //!
 //! # A plan is data, never permission
 //!
-//! Anything that reads a plan back (a person's script, an agent, a future
-//! `disky apply`) holds untrusted text: the file may be old, edited, or made
+//! Anything that reads a plan back (a person's script, an agent, `disky
+//! apply`) holds untrusted text: the file may be old, edited, or made
 //! by someone else. The disk may have changed since `created_at`, and a path
 //! in a plan may now be a link to somewhere else, tracked by git, or used by a
 //! process. **A reader that acts on a plan must run every check again, on the
 //! disk, right before it touches anything** (`keep::check`, the exclusions,
 //! `rebuild::judge`, git, the process table: what `disky cleanup` runs). Nothing
-//! in a plan is a reason to skip one, and this crate has no way to apply a
-//! plan.
+//! in a plan is a reason to skip one. `disky apply` (see [`crate::apply_plan`])
+//! is the one thing in this crate that acts on a plan, and it does so through
+//! the same functions `disky cleanup --path` uses, after a few more
+//! refusals of its own (a plan for another machine, a step that is not a
+//! cleanup target, a plan that is too old).
 //!
 //! [`Plan::parse`] is the reader. It refuses, with a [`PlanError`] that names
 //! the place in the document:
@@ -198,6 +201,39 @@ impl PlanSource {
     }
 }
 
+/// The machine and the home folder a plan was made for. `disky apply` does
+/// nothing with a plan that does not say it is for this machine and this HOME
+/// (the same folder names exist on many machines), so a plan copied from
+/// another computer, or edited to claim another one, removes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeOn {
+    /// The host name (`gethostname`) of the machine that made the plan.
+    pub host: String,
+    /// `$HOME` as it was when the plan was made; absent when it was not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+}
+
+impl MadeOn {
+    /// This machine and this `$HOME`.
+    pub fn here() -> MadeOn {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is valid for `buf.len()` bytes; the last byte is
+        // never written, so the result is always NUL terminated.
+        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(0);
+        let host = if ok {
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            String::new()
+        };
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| h.to_string_lossy().into_owned());
+        MadeOn { host, home }
+    }
+}
+
 /// An exclusion rule in force for the run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanExclusion {
@@ -336,6 +372,10 @@ pub struct Plan {
     /// RFC 3339 UTC.
     pub created_at: String,
     pub disky_version: String,
+    /// The machine and `$HOME` the plan was made for. Always written by disky;
+    /// `disky apply` refuses a plan without it, or with another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_on: Option<MadeOn>,
     pub source: PlanSource,
     pub bytes_basis: BytesBasis,
     /// Set by `disky plan --free`; absent for `disky cleanup --plan`.
@@ -537,6 +577,7 @@ impl Plan {
             format_version: FORMAT_VERSION.to_string(),
             created_at: parts.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             disky_version: env!("CARGO_PKG_VERSION").to_string(),
+            made_on: Some(MadeOn::here()),
             bytes_basis: parts.source.bytes_basis(),
             source: parts.source,
             goal: None,
@@ -597,6 +638,7 @@ impl Plan {
             format_version: FORMAT_VERSION.to_string(),
             created_at: parts.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             disky_version: env!("CARGO_PKG_VERSION").to_string(),
+            made_on: Some(MadeOn::here()),
             bytes_basis: parts.source.bytes_basis(),
             source: parts.source,
             goal: Some(PlanGoal {
@@ -689,6 +731,14 @@ impl Plan {
         check_time("/created_at", &self.created_at)?;
         if self.disky_version.is_empty() {
             return Err(invalid("/disky_version", "is empty"));
+        }
+        if let Some(made_on) = &self.made_on {
+            if made_on.host.is_empty() {
+                return Err(invalid("/made_on/host", "is empty"));
+            }
+            if let Some(home) = &made_on.home {
+                check_plain_absolute("/made_on/home", home)?;
+            }
         }
         self.check_source()?;
         if self.bytes_basis != self.source.bytes_basis() {
@@ -1487,6 +1537,34 @@ mod tests {
 
     fn parse_value(v: &Value) -> Result<Plan, PlanError> {
         Plan::parse(v.to_string().as_bytes())
+    }
+
+    #[test]
+    fn a_built_plan_says_which_machine_it_is_for_and_the_reader_checks_the_field() {
+        let plan = sample();
+        assert_eq!(plan.made_on, Some(MadeOn::here()));
+        let value = json_of(&plan);
+        assert!(!value["made_on"]["host"].as_str().unwrap().is_empty());
+        let mut broken = value.clone();
+        broken["made_on"]["host"] = json!("");
+        assert!(matches!(parse_value(&broken), Err(PlanError::Invalid { .. })));
+        let mut broken = value.clone();
+        broken["made_on"]["home"] = json!("home/me");
+        assert!(matches!(
+            parse_value(&broken),
+            Err(PlanError::RelativePath { .. })
+        ));
+        let mut broken = value.clone();
+        broken["made_on"]["machine_id"] = json!("x");
+        assert!(matches!(
+            parse_value(&broken),
+            Err(PlanError::UnknownField(_))
+        ));
+        // A plan without it (an older one, or one with the field cut out) is
+        // readable: it is `disky apply` that refuses it.
+        let mut without = value;
+        without.as_object_mut().unwrap().remove("made_on");
+        assert_eq!(parse_value(&without).unwrap().made_on, None);
     }
 
     #[test]
