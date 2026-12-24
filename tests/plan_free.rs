@@ -35,7 +35,7 @@ struct Sandbox {
 /// Everything under `root` but `skip`: what is there, how big, when it last
 /// changed and where a link points. Equal before and after = nothing touched.
 /// A mounted volume inside `root` is listed as a mount point but not entered
-/// (the system itself writes there: `.fseventsd`).
+/// or measured (the system itself writes there: `.fseventsd`).
 fn listing(root: &Path, skip: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     fn walk(dir: &Path, skip: &Path, device: u64, out: &mut Vec<String>) {
@@ -49,6 +49,12 @@ fn listing(root: &Path, skip: &Path) -> Vec<String> {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() && meta.dev() != device {
+                // The root of a mounted volume: the system writes there
+                // (`.fseventsd`, times), so only its being a mount point counts.
+                out.push(format!("{} mount point", path.display()));
+                continue;
+            }
             let modified = meta
                 .modified()
                 .ok()
@@ -61,7 +67,7 @@ fn listing(root: &Path, skip: &Path) -> Vec<String> {
                 meta.is_dir(),
                 meta.len()
             ));
-            if meta.is_dir() && meta.dev() == device {
+            if meta.is_dir() {
                 walk(&path, skip, device, out);
             }
         }
