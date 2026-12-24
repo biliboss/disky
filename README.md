@@ -39,6 +39,7 @@ cargo install --git https://github.com/biliboss/disky   # the code on main
 - There are no pre-built binaries for current versions (only the very old v0.1.0 has any),
   and no Homebrew formula.
 - Needs Rust 1.88 or newer. DuckDB is compiled from source, so the first build is slow.
+  Building from a clone on Linux also needs `clang` and the `mold` linker (`.cargo/config.toml` asks for them).
 - CI runs on macOS and Linux. Windows is not supported.
 
 ## Quick start
