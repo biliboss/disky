@@ -16,18 +16,35 @@ fn disky_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_disky"))
 }
 
-static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A throwaway folder, removed when it goes out of scope (also when the test
+/// fails), so a test run leaves nothing behind in the temp dir. It reads as the
+/// folder's path.
+struct Scratch(tempfile::TempDir);
 
-fn temp_dir() -> PathBuf {
-    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut d = std::env::temp_dir();
-    d.push(format!("disky-it-{}-{}", std::process::id(), id));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        self.0.path()
+    }
 }
 
-fn scan_tiny_tree() -> (PathBuf, PathBuf) {
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Scratch {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.path().as_os_str()
+    }
+}
+
+fn temp_dir() -> Scratch {
+    Scratch(tempfile::tempdir().unwrap())
+}
+
+fn scan_tiny_tree() -> (Scratch, PathBuf) {
     let dir = temp_dir();
     fs::create_dir_all(dir.join("sub/inner")).unwrap();
     fs::write(dir.join("a.log"), vec![0u8; 4096]).unwrap();
@@ -627,7 +644,8 @@ fn guard_missing_folder_is_exit_3_for_hooks_and_run() {
 
 #[test]
 fn guard_hooks_init_writes_five_starters_then_lists_them_in_order() {
-    let conf = temp_dir().join("fresh");
+    let tmp = temp_dir();
+    let conf = tmp.join("fresh");
     let init = guard(&conf, &["guard", "hooks", "init", "--format", "json"]);
     assert_eq!(init.code, 0, "{}", init.stderr);
     let v: Value = serde_json::from_str(init.stdout.trim()).unwrap();

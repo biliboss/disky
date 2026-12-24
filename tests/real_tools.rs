@@ -28,7 +28,7 @@ impl Work {
     fn new() -> Work {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
-        for d in ["home", "work", "cache"] {
+        for d in ["home", "work", "cache", "tmp"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
         Work { _tmp: tmp, root }
@@ -40,13 +40,15 @@ impl Work {
         p
     }
 
-    /// Runs a tool in `cwd` with caches and HOME inside the throwaway folder.
+    /// Runs a tool in `cwd` with caches, HOME and the temp folder (node and uv
+    /// leave a compile cache and a lock file there) inside the throwaway folder.
     /// `None` when the tool is not installed.
     fn tool(&self, cwd: &Path, program: &str, args: &[&str]) -> Option<()> {
         let out = Command::new(program)
             .args(args)
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("npm_config_cache", self.root.join("cache/npm"))
             .env("npm_config_store_dir", self.root.join("cache/pnpm-store"))
