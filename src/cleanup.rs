@@ -2,6 +2,7 @@
 //! (`node_modules`, `target`, `__pycache__`, …) discovered in a snapshot.
 
 use crate::cleanup_paths::ToolCache;
+use crate::disk_use::{self, Measured};
 use crate::git_check::{self, GitCheck, Lookahead};
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
@@ -10,6 +11,7 @@ use crate::rebuild::{self, Rebuild, UserData, Verdict};
 use anyhow::Result;
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Built-in target categories. Each maps to one or more directory basenames.
@@ -70,8 +72,18 @@ pub fn default_target_names() -> Vec<&'static str> {
 pub struct CleanupHit {
     pub category: String,
     pub path: String,
+    /// What the folder claims: the sizes in the snapshot (`st_size`), or for
+    /// `--path` the blocks measured on disk. Not what deleting it frees.
     pub bytes: u64,
     pub files: u64,
+    /// The space deleting this folder is expected to give back **if only this
+    /// folder goes** (see [`crate::disk_use`]): sparse files count the blocks
+    /// they take, a hard link counts when every link goes, an APFS clone counts
+    /// only what no other file shares. An estimate, never a promise; `None`
+    /// (`null`) when it could not be measured. With `--apply` it is measured
+    /// right before the removal, so it already leaves out what this run
+    /// removed before.
+    pub expected_freed_bytes: Option<u64>,
     /// Set when the path goes through a symlink that stays on the same
     /// volume: the outermost such link. The delete lands on `real_path`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,12 +103,127 @@ pub struct CategorySummary {
     pub paths: u64,
     pub bytes: u64,
     pub files: u64,
+    /// Expected to be freed if every folder of this category goes (not the sum
+    /// of the rows: clones and hard links shared between folders are counted
+    /// once). `None` when any of them could not be measured.
+    pub expected_freed_bytes: Option<u64>,
 }
 
-/// Aggregate `CleanupHit`s by category. Sorted by total `bytes` desc so the
-/// biggest reclamation opportunity is first.
-pub fn summarise(hits: &[CleanupHit]) -> Vec<CategorySummary> {
-    use std::collections::BTreeMap;
+/// What a run is expected to give back, as a whole and by category. Folder by
+/// folder numbers (`CleanupHit::expected_freed_bytes`) do not add up to these
+/// when folders share data: **per folder = freed if only that one goes; total =
+/// freed if all the listed ones go.**
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub total: Option<u64>,
+    /// What is known when `total` is not: the same number for the folders that
+    /// could be measured. Never more than the truth (freeing more folders never
+    /// frees less). Equals `total` when that is known.
+    pub known: u64,
+    pub by_category: BTreeMap<String, Option<u64>>,
+}
+
+impl Default for Expected {
+    /// Nothing listed, nothing to free.
+    fn default() -> Self {
+        Expected {
+            total: Some(0),
+            known: 0,
+            by_category: BTreeMap::new(),
+        }
+    }
+}
+
+impl Expected {
+    /// The numbers of `hits` added up. This is what a run that removed them one
+    /// after the other freed, when each number was measured right before its
+    /// removal. `None` where any term is unknown: a sum with a hole is no number.
+    pub fn added_up(hits: &[CleanupHit]) -> Expected {
+        fn sum<'a>(mut of: impl Iterator<Item = &'a CleanupHit>) -> Option<u64> {
+            of.try_fold(0u64, |sum, h| {
+                h.expected_freed_bytes.map(|b| sum.saturating_add(b))
+            })
+        }
+        let mut by_category = BTreeMap::new();
+        for h in hits {
+            by_category
+                .entry(h.category.clone())
+                .or_insert_with(|| sum(hits.iter().filter(|o| o.category == h.category)));
+        }
+        Expected {
+            total: sum(hits.iter()),
+            known: hits
+                .iter()
+                .filter_map(|h| h.expected_freed_bytes)
+                .fold(0u64, u64::saturating_add),
+            by_category,
+        }
+    }
+
+    /// The numbers of `hits` as one set, from one [`measure_hits`]: what is
+    /// freed if all of them go, and if all of one category go. `position[k]`
+    /// is where `hits[k]` is in `measured`.
+    pub fn together(hits: &[CleanupHit], measured: &Measured, position: &[usize]) -> Expected {
+        let all: Vec<usize> = position.to_vec();
+        let mut by_category = BTreeMap::new();
+        for h in hits {
+            by_category.entry(h.category.clone()).or_insert_with(|| {
+                let of_it: Vec<usize> = hits
+                    .iter()
+                    .zip(position)
+                    .filter(|(o, _)| o.category == h.category)
+                    .map(|(_, at)| *at)
+                    .collect();
+                measured.freed_together(&of_it)
+            });
+        }
+        let total = measured.freed_together(&all);
+        let known = total.unwrap_or_else(|| measured.freed_at_least(&all));
+        Expected {
+            total,
+            known,
+            by_category,
+        }
+    }
+
+    /// What `--raw` prints, for the hooks of `disky guard`: the total, or what
+    /// is known of it. Never the claimed size.
+    pub fn raw(&self) -> u64 {
+        self.total.unwrap_or(self.known)
+    }
+}
+
+/// Measure the folders of `hits` on disk, links not followed, at the path the
+/// delete would land on. One call for the whole set (see [`crate::disk_use`]).
+pub fn measure_hits(hits: &[CleanupHit]) -> Measured {
+    let paths: Vec<&Path> = hits.iter().map(|h| Path::new(checked_path(h))).collect();
+    disk_use::measure(&paths)
+}
+
+/// Biggest first by what is expected to be freed; a folder whose number is
+/// unknown after those that have one (by what it claims), ties by path.
+pub fn sort_hits(hits: &mut [CleanupHit]) {
+    hits.sort_by(hit_order);
+}
+
+/// The order of [`sort_hits`], for a caller that holds hits inside something
+/// else (the steps of a plan).
+pub fn hit_order(a: &CleanupHit, b: &CleanupHit) -> std::cmp::Ordering {
+    use std::cmp::Reverse;
+    let key = |h: &CleanupHit| {
+        (
+            h.expected_freed_bytes.is_none(),
+            Reverse(h.expected_freed_bytes.unwrap_or(0)),
+            Reverse(h.bytes),
+        )
+    };
+    key(a).cmp(&key(b)).then_with(|| a.path.cmp(&b.path))
+}
+
+/// Aggregate `CleanupHit`s by category. The biggest opportunity first, by what
+/// is expected to be freed (a category with an unknown number after the known
+/// ones, by claimed size).
+pub fn summarise(hits: &[CleanupHit], expected: &Expected) -> Vec<CategorySummary> {
     let mut acc: BTreeMap<String, CategorySummary> = BTreeMap::new();
     for h in hits {
         let entry = acc
@@ -106,13 +233,20 @@ pub fn summarise(hits: &[CleanupHit]) -> Vec<CategorySummary> {
                 paths: 0,
                 bytes: 0,
                 files: 0,
+                expected_freed_bytes: expected.by_category.get(&h.category).copied().flatten(),
             });
         entry.paths += 1;
         entry.bytes += h.bytes;
         entry.files += h.files;
     }
     let mut out: Vec<CategorySummary> = acc.into_values().collect();
-    out.sort_by_key(|s| std::cmp::Reverse(s.bytes));
+    out.sort_by_key(|s| {
+        (
+            s.expected_freed_bytes.is_none(),
+            std::cmp::Reverse(s.expected_freed_bytes.unwrap_or(0)),
+            std::cmp::Reverse(s.bytes),
+        )
+    });
     out
 }
 
@@ -139,10 +273,62 @@ mod tests {
             path: format!("/tmp/{}-{}", category, bytes),
             bytes,
             files,
+            expected_freed_bytes: None,
             link: None,
             real_path: None,
             rebuild: None,
         }
+    }
+
+    fn hit_at(category: &str, path: &std::path::Path, claimed: u64) -> CleanupHit {
+        let mut h = hit(category, claimed, 1);
+        h.path = path.to_string_lossy().into_owned();
+        h
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_measured_is_unknown_never_zero_and_never_the_claimed_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let there = tmp.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        std::fs::write(there.join("f"), vec![1u8; 100_000]).unwrap();
+        let hits = vec![
+            hit_at("node_modules", &there, 1),
+            hit_at("node_modules", &tmp.path().join("gone"), 9_000_000_000),
+        ];
+        let measured = measure_hits(&hits);
+        let mut hits = hits;
+        for (i, h) in hits.iter_mut().enumerate() {
+            h.expected_freed_bytes = measured.alone(i).ok().and_then(|u| u.freed);
+        }
+        assert!(hits[0].expected_freed_bytes.unwrap() >= 100_000);
+        assert_eq!(hits[1].expected_freed_bytes, None);
+
+        let expected = Expected::together(&hits, &measured, &[0, 1]);
+        assert_eq!(expected.total, None, "a sum with a hole is no number");
+        assert_eq!(expected.known, hits[0].expected_freed_bytes.unwrap());
+        assert_eq!(expected.raw(), expected.known, "not the 9 GB it claims");
+        assert_eq!(expected.by_category["node_modules"], None);
+        assert_eq!(Expected::added_up(&hits).total, None);
+        assert_eq!(
+            summarise(&hits, &expected)[0].expected_freed_bytes,
+            None,
+            "the category is unknown too"
+        );
+        // Unknown goes last, whatever it claims.
+        sort_hits(&mut hits);
+        assert!(hits[0].expected_freed_bytes.is_some() && hits[1].expected_freed_bytes.is_none());
+    }
+
+    #[test]
+    fn rows_are_sorted_by_what_they_free_not_by_what_they_claim() {
+        let mut hits = vec![hit("a", 5_000, 1), hit("b", 10, 1), hit("c", 7_000, 1)];
+        hits[0].expected_freed_bytes = Some(0);
+        hits[1].expected_freed_bytes = Some(9_999);
+        hits[2].expected_freed_bytes = None;
+        sort_hits(&mut hits);
+        let order: Vec<&str> = hits.iter().map(|h| h.category.as_str()).collect();
+        assert_eq!(order, ["b", "a", "c"]);
     }
 
     #[test]
@@ -160,7 +346,7 @@ mod tests {
             hit("node_modules", 2048, 10),
             hit("target", 8192, 3),
         ];
-        let summary = summarise(&hits);
+        let summary = summarise(&hits, &Expected::default());
         assert_eq!(summary.len(), 2);
         assert_eq!(summary[0].category, "target");
         assert_eq!(summary[0].bytes, 8192);
@@ -172,7 +358,7 @@ mod tests {
 
     #[test]
     fn summarise_empty_input_returns_empty() {
-        let summary = summarise(&[]);
+        let summary = summarise(&[], &Expected::default());
         assert!(summary.is_empty());
     }
 
@@ -1231,6 +1417,9 @@ pub struct Listing {
     /// Processes that refused to be inspected when the listing looked at the
     /// process table. All zero when no candidate needed that look.
     pub not_inspected: NotInspectedCount,
+    /// What the listed folders are expected to free, together and by category,
+    /// measured on disk when listing (see [`Expected`]).
+    pub expected: Expected,
 }
 
 /// How many processes could not be inspected for the in-use check (see
@@ -1318,6 +1507,7 @@ pub fn list_with_git(
         hits: Vec::new(),
         kept: Vec::new(),
         not_inspected: NotInspectedCount::default(),
+        expected: Expected::default(),
     };
     let mut snapshot: Option<Result<ProcessSnapshot, SnapshotError>> = None;
     let excluded_dirs = excluded_dirs_in_snapshot(conn, rules)?;
@@ -1418,6 +1608,16 @@ pub fn list_with_git(
             None => listing.hits.push(hit),
         }
     }
+    // The snapshot says what the files claim. What deleting the folders gives
+    // back is read from the disk now, for the candidates only (never for what
+    // was kept, and never during the scan), all as one set.
+    let measured = measure_hits(&listing.hits);
+    for (i, hit) in listing.hits.iter_mut().enumerate() {
+        hit.expected_freed_bytes = measured.alone(i).ok().and_then(|u| u.freed);
+    }
+    let positions: Vec<usize> = (0..listing.hits.len()).collect();
+    listing.expected = Expected::together(&listing.hits, &measured, &positions);
+    sort_hits(&mut listing.hits);
     Ok(listing)
 }
 
@@ -1611,6 +1811,7 @@ fn find_all(conn: &Connection, targets: &[String]) -> Result<Vec<CleanupHit>> {
             path,
             bytes: bytes as u64,
             files: files as u64,
+            expected_freed_bytes: None,
             link: None,
             real_path: None,
             rebuild: None,
@@ -1640,6 +1841,10 @@ pub struct Applied {
     /// Listed paths that failed [`keep::recheck`] or the fresh in-use check
     /// right before the delete and were left alone.
     pub kept: Vec<Kept>,
+    /// For each handled path, what it was expected to free, measured right
+    /// before it was removed or moved (so it leaves out what this run had
+    /// already removed). `None`: could not be measured.
+    pub freed: std::collections::HashMap<String, Option<u64>>,
 }
 
 /// Remove or trash the listed paths. Each path is checked again immediately
@@ -1686,18 +1891,33 @@ pub fn apply_with_git(
             applied.kept.push(kept);
             continue;
         }
-        if let Err(kept) = check_before_delete(h, Origin::Rules, rules, fresh, git) {
-            applied.kept.push(kept);
-            continue;
-        }
+        // The slow measuring goes before the in-use check, which stays the last
+        // thing before the removal.
+        let freed = match check_before_delete_measuring(h, Origin::Rules, rules, fresh, git, || {
+            disk_use::measure_folder(Path::new(checked_path(h)))
+                .ok()
+                .and_then(|u| u.freed)
+        }) {
+            Ok((_, freed)) => freed,
+            Err(kept) => {
+                applied.kept.push(kept);
+                continue;
+            }
+        };
         match mode {
             ApplyMode::Delete => match std::fs::remove_dir_all(&h.path) {
-                Ok(()) => applied.handled.push(h.path.clone()),
+                Ok(()) => {
+                    applied.handled.push(h.path.clone());
+                    applied.freed.insert(h.path.clone(), freed);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             },
             ApplyMode::Trash => match move_to_trash(&h.path) {
-                Ok(_) => applied.handled.push(h.path.clone()),
+                Ok(_) => {
+                    applied.handled.push(h.path.clone());
+                    applied.freed.insert(h.path.clone(), freed);
+                }
                 Err(_) => {
                     if !std::path::Path::new(&h.path).exists() {
                         continue;
@@ -1740,6 +1960,23 @@ pub(crate) fn check_before_delete(
     fresh: &FreshCheck<'_>,
     git: &GitCheck,
 ) -> Result<Option<Rebuild>, Kept> {
+    check_before_delete_measuring(h, origin, rules, fresh, git, || ()).map(|(rebuilt, ())| rebuilt)
+}
+
+/// [`check_before_delete`] that also runs `measure` once the folder has passed
+/// every check but the last: measuring a big folder is slow, so it goes
+/// BEFORE the look at the processes, which must stay right before the removal.
+/// A folder a check keeps is never measured. `measure` runs on the folder as it
+/// is now, so it sees what the run already removed.
+#[allow(clippy::result_large_err)]
+pub(crate) fn check_before_delete_measuring<T>(
+    h: &CleanupHit,
+    origin: Origin,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
+    measure: impl FnOnce() -> T,
+) -> Result<(Option<Rebuild>, T), Kept> {
     let fresh_rules = rules
         .reload()
         .map_err(|e| Kept::unresolvable(&h.path, e.to_string()))?;
@@ -1774,10 +2011,11 @@ pub(crate) fn check_before_delete(
     if let Some(kept) = unfinished_work(h, git) {
         return Err(kept);
     }
+    let measured = measure();
     if let Some(kept) = keep::from_usage(&h.path, fresh(checked)) {
         return Err(kept);
     }
-    Ok(rebuilt)
+    Ok((rebuilt, measured))
 }
 
 fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {

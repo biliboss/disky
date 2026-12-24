@@ -40,7 +40,7 @@
     "source": { "$ref": "#/$defs/Source" },
     "bytes_basis": {
       "enum": ["snapshot_logical", "measured_on_disk"],
-      "description": "What every `bytes` in the plan means. `snapshot_logical`: the sum of the sizes (st_size, as applications see them) recorded in the snapshot when it was scanned; a sparse file counts its full declared size, nothing was measured now. `measured_on_disk`: disk blocks (st_blocks * 512) allocated under the folder, measured when the plan was made, a file hard-linked from outside the folder not counted. Neither is a promise of how much space comes back: APFS clones and snapshots are not accounted for."
+      "description": "What every `bytes` in the plan means. `snapshot_logical`: the sum of the sizes (st_size, as applications see them) recorded in the snapshot when it was scanned; a sparse file counts its full declared size, nothing was measured now. `measured_on_disk`: disk blocks (st_blocks * 512) allocated under the folder, measured when the plan was made, a file hard-linked from outside the folder not counted. Neither says how much space comes back: that is `expected_freed_bytes` of each step and of the totals, measured on the disk (sparse files, hard links and APFS clones taken into account; an estimate, not a promise)."
     },
     "exclusions": {
       "type": "array",
@@ -159,6 +159,7 @@
         "path",
         "bytes",
         "files",
+        "expected_freed_bytes",
         "label",
         "rebuild_command",
         "evidence",
@@ -180,6 +181,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "Number of files (not folders) under it."
+        },
+        "expected_freed_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "What deleting this folder is expected to give back IF ONLY THIS FOLDER GOES, measured on the disk when the plan was made (never the claimed `bytes`): a sparse file counts the blocks it takes, a hard link counts when every link goes, an APFS clone counts only what no other file shares. `null`: it could not be measured (never 0 for that). An estimate, not a promise: Time Machine / APFS snapshots, open files, compression and Linux reflinks are not seen. With `bytes_basis` `measured_on_disk` it is never more than `bytes`; with `snapshot_logical` it can be more or less (`bytes` is a claim of the snapshot)."
         },
         "link": {
           "$ref": "#/$defs/Path",
@@ -312,12 +318,17 @@
     },
     "Totals": {
       "type": "object",
-      "description": "Sums over `steps` only (never `kept`), on the plan's `bytes_basis`. A reader refuses a plan whose totals do not match its steps.",
-      "required": ["steps", "files", "bytes"],
+      "description": "Sums over `steps` only (never `kept`), on the plan's `bytes_basis`; `expected_freed_bytes` is the exception (see it). A reader refuses a plan whose `steps`, `files` or `bytes` do not match its steps.",
+      "required": ["steps", "files", "bytes", "expected_freed_bytes"],
       "properties": {
         "steps": { "type": "integer", "minimum": 0 },
         "files": { "type": "integer", "minimum": 0 },
-        "bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 },
+        "expected_freed_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "What is expected to be freed IF ALL THE STEPS GO, measured on the disk as one set when the plan was made. Not the sum of the steps' `expected_freed_bytes`: a clone or hard link shared by two steps is counted once, when the last of them goes (two steps that hold clones of one 1 GB file free about 0 each and 1 GB together). Never less than the biggest step; a number only when every step has one. `null`: it could not be measured. Unlike the other totals a reader cannot recompute it from the steps."
+        }
       },
       "additionalProperties": false,
       "patternProperties": { "^x_": {} }

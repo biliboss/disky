@@ -48,7 +48,52 @@ disky cleanup --target node_modules,target --apply            # rm -rf
 disky cleanup --target node_modules,target --apply --reversible  # → ~/.Trash
 ```
 
-JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], kept:[Kept], not_inspected:{own,other}, summary:[CategorySummary], total_bytes:N}`.
+JSON output: `{kind:"cleanup", applied:bool, removed:[paths], records:[CleanupHit], kept:[Kept], not_inspected:{own,other}, summary:[CategorySummary], total_bytes:N, expected_freed_bytes:N|null}`.
+
+**Space that comes back** (`src/disk_use.rs`, `expected_freed_bytes`): `bytes`
+is what the files CLAIM (snapshot run: `st_size` recorded by the scan; `--path`:
+blocks measured now). A claim is not what a delete frees, so every record, every
+`summary` row and the envelope carry `expected_freed_bytes` (`null` = could not
+be measured: never 0, never the claimed size). One function measures it,
+`disk_use::measure`, on the candidates only, at listing (after every check, so
+a kept path costs nothing; `scan` is untouched) and again right before each
+delete, links never followed. Sparse files count `st_blocks`; a hard link counts
+once and only when every link is inside the set; an APFS clone counts what no
+other file shares (`getattrlist` + `FSOPT_ATTR_CMN_EXTENDED`: PRIVATESIZE,
+CLONEID, CLONE_REFCNT; the refcount counts the file itself: fresh 1, one clone
+2 each, clone of a clone 3; a changed clone gets a new clone id, refcount 1, and
+its changed blocks as private size), and the shared data once when as many of a
+clone id are removed as its refcount. **Per record = freed if only that folder
+goes; envelope and summary row = freed if all the listed (or all of the
+category) go**, so records may add up to less than the total. With `--apply` the
+number of each record is measured right before that removal (the in-use check
+stays after it, last), after what the run already removed; the envelope is
+those added up. Estimate, never a promise: APFS / Time Machine snapshots, open
+files, compression are not seen; **Linux reflinks (btrfs, xfs, zfs) are not
+detected** (`FIEMAP_EXTENT_SHARED` says an extent is shared, not by whom, and
+nothing here can test it); a clone changed after cloning that stays while its
+unchanged siblings go makes the shared part count as freed (too high: nothing in
+the attributes tells). **macOS before 14** has no `CLONE_REFCNT` (first in
+xnu-10002; the README supports 12+): the request is asked again without it
+(`disk_use::Level`: full, no refcount, private size only; learnt once per
+device per run). The private size is always used when it came back, so a row
+is still exact for "only this folder goes" (a folder holding every copy of a
+clone shows a floor), the shared part of a clone group is never added, and a
+set with such a file has NO total (`null`; `--raw` and the text note print the
+sure part). Full blocks are counted only when the volume's file system name
+(`statfs`) is not `apfs`; on APFS with no answer it is `null`, never the
+blocks. Sorting and the text headline use it (unknown last);
+`--raw` prints it (when null, what could be measured), which is what the guard
+hooks report as freed. Measuring cost: 100 000 small files in one folder, 0.34 s
+for the whole `--path` listing on Linux (dev build, warm cache); on macOS the
+extra `getattrlist` per file roughly doubles `lstat`, see the CI notes.
+Tests: unit tests in `src/disk_use.rs`, `tests/freed_space.rs` (everywhere:
+sparse, hard links, plan, text; macOS only, real `cp -c` clones: one copy a
+candidate, all copies, original outside or deleted, modified, clone of a clone,
+and the free space of the volume before and after; a skip is a SKIPPED line in
+the CI notes), the macOS unit tests of `src/disk_use.rs` (every request level
+against real `cp -c` clones, an HFS+ disk image, APFS answering nothing) and a
+guard hook test.
 
 **Kept paths** (`src/keep.rs`): every candidate goes through `keep::check`
 when listed and `keep::recheck` right before each delete/move. A symlink on
@@ -238,19 +283,30 @@ disky schema --plan > plan.schema.json                # for any validator
   (RFC 3339 UTC), `disky_version`, `source` (`snapshot`: db path, scan root,
   `scanned_at`, targets, limit; or `paths`: what was named, `tool_cache`),
   `bytes_basis`, `exclusions` (`{pattern, source}` in force), `steps`,
-  `kept`, `not_inspected` `{own, other}`, `totals` `{steps, files, bytes}`.
-  A step is a `CleanupHit` (`category, path, bytes, files, link?, real_path?,
+  `kept`, `not_inspected` `{own, other}`, `totals` `{steps, files, bytes,
+  expected_freed_bytes}`.
+  A step is a `CleanupHit` (`category, path, bytes, files, expected_freed_bytes,
+  link?, real_path?,
   label, rebuild_command, evidence`) plus `why`; a kept entry is a `Kept`
   (`path, reason, detail, link?, real_path?, volume?, pattern?, source?,
   label?`) plus `path_lossy`. Same types, same names, same machine reasons as
   the cleanup JSON (`Deserialize` was added to them; their JSON did not
-  change). Steps come biggest first then by path; `kept` by path.
+  change). Steps come in the order of cleanup (most expected to be freed first,
+  unknown last, then claimed bytes, then path); `kept` by path.
 - **What `bytes` means:** `bytes_basis` says it once. Snapshot run:
   `snapshot_logical` = the sizes recorded in the snapshot (`files.size`,
   `st_size`; `--physical` does not exist for cleanup), nothing measured now.
   `--path`: `measured_on_disk` = allocated blocks measured when the plan was
-  made. Neither is "space that comes back": APFS clones and snapshots are not
-  looked at. A snapshot plan describes the disk at `scanned_at`.
+  made. Neither is "space that comes back": that is `expected_freed_bytes`, per
+  step (if only that step goes) and in `totals` (if all go; not the sum, `null`
+  when any is unknown, and `null` when a candidate whose name is not text was
+  left out of `steps`, because the number was measured with it),
+  measured on the disk when the plan was made. A snapshot plan describes the
+  disk at `scanned_at` but its `expected_freed_bytes` describes the disk at
+  `created_at`. The reader checks that the key exists (a missing one would
+  read as "could not be measured"), that a number total needs a number in every
+  step and is not below the biggest step, and (for `measured_on_disk`) that a
+  step does not free more than its blocks; it does not recompute the total.
 - **A plan is data, never permission.** Whatever applies one (a script, an
   agent, a future `disky apply`) holds untrusted text and must run every check
   again, on the disk, right before it touches anything (links, exclusions,
@@ -345,8 +401,9 @@ to save or with `--reset` it is a usage error. Precedence: `--threshold` →
   (NUL-separated stdin) instead of a snapshot; dry run by default, `--apply`
   deletes (`--reversible`, `--target`, `--snapshot`, `--limit` do not combine).
   Same JSON envelope (`records`, `kept`, `not_inspected`, `summary`,
-  `total_bytes`) plus `failed` ([{path, error, bytes_removed}]). `--raw` prints
-  only the bytes freed (or that would be) for shell: kept folders go to stderr
+  `total_bytes`, `expected_freed_bytes`) plus `failed` ([{path, error,
+  bytes_removed, expected_freed_bytes}]). `--raw` prints only the
+  `expected_freed_bytes` (freed, or that would be; not the claimed size) for shell: kept folders go to stderr
   as `kept <reason> <path>: <detail>`. `--tool-cache uv|pnpm|sccache|bun` says
   the folder is that tool's whole cache (no lockfile to look for), and it
   decides what disky may do: **bun and sccache** are removed by disky, so ONLY
@@ -368,9 +425,11 @@ to save or with `--reset` it is a usage error. Precedence: `--threshold` →
   generic Cache Directory Tagging one (cargo and many tools write it), not uv's,
   and is not used here. Code: `src/cleanup_paths.rs`,
   `cleanup::check_before_delete`.
-- **Bytes are measured, not guessed:** what a hook reports is what disky
-  measured on disk (blocks, hard links to files outside the folder not counted)
-  right before the removal, or for a tool that removes by itself (pnpm, uv) the
+- **Bytes are measured, not guessed:** what a hook reports is `cleanup --raw`,
+  the `expected_freed_bytes` disky measured on disk (blocks, a hard link counted
+  once and only when every link goes, an APFS clone only what nobody else
+  shares) right before the removal, for all the candidates of the call as one
+  set (two projects whose targets share a hard link: the file counts once), or for a tool that removes by itself (pnpm, uv) the
   size before minus the size after. `uv cache prune` and `pnpm store prune` have
   no dry run: in a dry run those hooks only check and print nothing, and the
   guard shows the size as unknown.

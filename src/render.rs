@@ -4,7 +4,7 @@ use humansize::{format_size, BINARY};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cleanup::{CleanupHit, NotInspectedCount};
+use crate::cleanup::{CleanupHit, Expected, NotInspectedCount};
 use crate::cleanup_paths::RemoveFailure;
 use crate::keep::Kept;
 use crate::query::{DiffRow, DirRow, ExtRow, FileRow, Stats, SCHEMA_VERSION};
@@ -331,16 +331,42 @@ pub fn not_inspected_warning(n: NotInspectedCount) -> Option<String> {
     })
 }
 
-pub fn cleanup(
-    hits: &[CleanupHit],
-    kept: &[Kept],
-    not_inspected: NotInspectedCount,
-    applied: Option<&[String]>,
-    failed: Option<&[RemoveFailure]>,
-    measure_only: Option<&str>,
-    format: Format,
-) -> Result<()> {
-    let summary = crate::cleanup::summarise(hits);
+/// Everything `disky cleanup` shows.
+pub struct CleanupReport<'a> {
+    /// The candidates; after `--apply` the ones that were removed (or moved).
+    pub hits: &'a [CleanupHit],
+    pub kept: &'a [Kept],
+    pub not_inspected: NotInspectedCount,
+    /// `Some` after `--apply`: the paths removed or moved.
+    pub applied: Option<&'a [String]>,
+    /// Only `cleanup --path` can fail part-way and say so.
+    pub failed: Option<&'a [RemoveFailure]>,
+    /// uv and pnpm prune their own cache: the records are a measurement.
+    pub measure_only: Option<&'a str>,
+    /// `--reversible`: the paths were moved to the Trash, which frees nothing
+    /// until it is emptied.
+    pub to_trash: bool,
+    /// What the candidates are expected to free, as a whole and by category.
+    pub expected: &'a Expected,
+}
+
+/// `12 GiB`, or `unknown` for a number that could not be measured.
+fn size_or_unknown(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "unknown".to_string(), |b| format_size(b, BINARY))
+}
+
+pub fn cleanup(report: &CleanupReport<'_>, format: Format) -> Result<()> {
+    let CleanupReport {
+        hits,
+        kept,
+        not_inspected,
+        applied,
+        failed,
+        measure_only,
+        to_trash,
+        expected,
+    } = *report;
+    let summary = crate::cleanup::summarise(hits, expected);
     let total_bytes: u64 = summary.iter().map(|s| s.bytes).sum();
 
     if format.is_machine() {
@@ -354,6 +380,9 @@ pub fn cleanup(
             "not_inspected": not_inspected,
             "summary": summary,
             "total_bytes": total_bytes,
+            // The honest headline: freed if all the listed folders go (null:
+            // one could not be measured). Not the sum of the records.
+            "expected_freed_bytes": expected.total,
         });
         // Only `cleanup --path` can fail part-way and say so.
         if let Some(failed) = failed {
@@ -362,6 +391,9 @@ pub fn cleanup(
         // uv and pnpm prune their own cache: the records are a measurement.
         if let Some(tool) = measure_only {
             payload["measure_only"] = json!(tool);
+        }
+        if to_trash && applied.is_some() {
+            payload["to_trash"] = json!(true);
         }
         if matches!(format, Format::Ndjson) {
             // Candidates first, then kept paths; a kept line is told apart by
@@ -380,13 +412,17 @@ pub fn cleanup(
         }
         return Ok(());
     }
-    println!("{:<14} {:>12} {:>10}  PATH", "CATEGORY", "SIZE", "FILES");
+    println!(
+        "{:<14} {:>12} {:>12} {:>10}  PATH",
+        "CATEGORY", "SIZE", "FREES", "FILES"
+    );
     println!("{}", "-".repeat(80));
     for h in hits {
         println!(
-            "{:<14} {:>12} {:>10}  {}",
+            "{:<14} {:>12} {:>12} {:>10}  {}",
             h.category,
             format_size(h.bytes, BINARY),
+            size_or_unknown(h.expected_freed_bytes),
             h.files,
             h.path,
         );
@@ -448,24 +484,57 @@ pub fn cleanup(
     if !summary.is_empty() {
         println!();
         println!(
-            "{:<14} {:>12} {:>10} {:>8}",
-            "CATEGORY", "TOTAL", "FILES", "PATHS"
+            "{:<14} {:>12} {:>12} {:>10} {:>8}",
+            "CATEGORY", "SIZE", "FREES", "FILES", "PATHS"
         );
-        println!("{}", "-".repeat(50));
+        println!("{}", "-".repeat(61));
         for s in &summary {
             println!(
-                "{:<14} {:>12} {:>10} {:>8}",
+                "{:<14} {:>12} {:>12} {:>10} {:>8}",
                 s.category,
                 format_size(s.bytes, BINARY),
+                size_or_unknown(s.expected_freed_bytes),
                 s.files,
                 s.paths,
             );
         }
-        println!("{:<14} {:>12}", "TOTAL", format_size(total_bytes, BINARY));
-    }
-    if let Some(rm) = applied {
+        println!(
+            "{:<14} {:>12} {:>12}",
+            "TOTAL",
+            format_size(total_bytes, BINARY),
+            size_or_unknown(expected.total)
+        );
+        if expected.total.is_none() {
+            println!(
+                "(the total could not be measured in full, so it is unknown; at least {} is known)",
+                format_size(expected.known, BINARY)
+            );
+        }
         println!();
-        println!("Removed {} path(s).", rm.len());
+        println!(
+            "SIZE is what the files claim (the sizes in the snapshot; for --path, the disk blocks). FREES is what deleting is expected to give back: a sparse file counts the blocks it takes, a hard link counts when every link goes, an APFS clone only what no other file shares."
+        );
+        println!(
+            "A row is what frees if only that folder goes; TOTAL is what frees if all the folders listed go, so rows can add up to less than the total (two clones of one file free about 0 each, the file together)."
+        );
+        println!(
+            "It is an estimate, not a promise: Time Machine / APFS snapshots, open files, compression and Linux reflinks (btrfs, xfs) are not seen."
+        );
+    }
+    if let (Some(rm), true) = (applied, to_trash) {
+        println!();
+        println!(
+            "Moved {} path(s) to the Trash. Nothing is freed until the Trash is emptied; then about {} comes back (measured right before each move).",
+            rm.len(),
+            size_or_unknown(expected.total)
+        );
+    } else if let Some(rm) = applied {
+        println!();
+        println!(
+            "Removed {} path(s); expected freed: {} (measured right before each removal, so it counts what the earlier ones already freed).",
+            rm.len(),
+            size_or_unknown(expected.total)
+        );
     } else if let Some(tool) = measure_only {
         println!();
         println!(

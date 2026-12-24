@@ -45,7 +45,11 @@ jobs:
         with:
           tool: cargo-nextest
       # Fast tier — unit + in-process integration. No release binary build.
+      # The unit tests of src/disk_use.rs run real APFS clones on macOS and
+      # write what they measured to the same notes file as the tier below.
       - name: fast tier
+        env:
+          DISKY_TEST_NOTES: ${{ runner.temp }}/disky-test-notes.txt
         run: cargo nextest run --lib --test lib_integration
       # CLI tier — needs the release binary.
       - name: release build

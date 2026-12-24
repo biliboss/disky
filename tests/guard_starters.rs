@@ -231,6 +231,23 @@ impl HookRun {
         );
     }
 
+    /// Exit 0, and the last line is the bytes freed: `expected`, at most `slack`
+    /// more (blocks of the small files and folders).
+    fn assert_freed_within(&self, expected: u64, slack: u64) {
+        assert_eq!(self.code, 0, "{}", self.stderr);
+        let freed: u64 = self
+            .stdout
+            .lines()
+            .last()
+            .unwrap_or("")
+            .parse()
+            .unwrap_or_else(|_| panic!("hook prints bytes: {:?}", self.stdout));
+        assert!(
+            (expected..=expected + slack).contains(&freed),
+            "expected about {expected} bytes, hook reported {freed}"
+        );
+    }
+
     fn assert_nothing_freed(&self) {
         assert_eq!(self.code, 0, "{}", self.stderr);
         assert_eq!(self.stdout, "0", "{}", self.stderr);
@@ -363,6 +380,41 @@ fn rust_hook_frees_only_idle_targets_with_evidence_and_reports_what_went() {
     assert!(dev.join("fresh/target").exists(), "built recently");
     assert!(dev.join("mine/target/notes.txt").exists(), "no evidence");
     assert!(dev.join("notrust/target/x.bin").exists(), "no Cargo.toml");
+}
+
+/// The number a starter hook reports as freed is the honest one (what
+/// `cleanup --raw` prints), not what the files claim: a sparse file counts the
+/// blocks it takes, and a file hard-linked between two targets counts once,
+/// when the last link goes.
+#[test]
+fn rust_hook_reports_the_space_that_comes_back_not_the_size_the_files_claim() {
+    let w = World::new();
+    w.init_hooks(&["10-rust-targets"]);
+    let dev = w.dev();
+    rust_project(&dev, "sparse", 2 << 20);
+    // Claims 256 MiB, takes (about) nothing.
+    let hole = fs::File::create(dev.join("sparse/target/debug/hole.bin")).unwrap();
+    hole.set_len(256 << 20).unwrap();
+    drop(hole);
+    rust_project(&dev, "one", 8);
+    rust_project(&dev, "two", 8);
+    put(&dev, "one/target/debug/shared.bin", 3 << 20);
+    fs::hard_link(
+        dev.join("one/target/debug/shared.bin"),
+        dev.join("two/target/debug/shared.bin"),
+    )
+    .unwrap();
+    age_tree(&w.home());
+
+    // 2 MiB of the sparse project, 8 + 8 bytes of two files, and the 3 MiB file once.
+    let expected = (2 << 20) + (3 << 20);
+    let dry = w.hook_with_disky("10-rust-targets", false);
+    dry.assert_freed_within(expected, 128 << 10);
+    let run = w.hook_with_disky("10-rust-targets", true);
+    run.assert_freed_within(expected, 128 << 10);
+    for p in ["sparse", "one", "two"] {
+        assert!(!dev.join(p).join("target").exists(), "{p}");
+    }
 }
 
 #[test]

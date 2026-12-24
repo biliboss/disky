@@ -105,10 +105,14 @@ fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<d
 fn plan_written_note(file: &str, plan: &disky::plan::Plan) {
     println!();
     println!(
-        "Plan written to {file}: {} step(s), {} bytes ({}), {} path(s) kept. A plan is data, not permission: whatever reads it must check everything again.",
+        "Plan written to {file}: {} step(s), {} bytes ({}), expected to free {} if all go, {} path(s) kept. A plan is data, not permission: whatever reads it must check everything again.",
         plan.totals.steps,
         plan.totals.bytes,
         plan.bytes_basis.as_str(),
+        plan.totals.expected_freed_bytes.map_or_else(
+            || "an unknown amount".to_string(),
+            |b| humansize::format_size(b, humansize::BINARY)
+        ),
         plan.kept.len()
     );
 }
@@ -208,12 +212,14 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
                 },
                 exclusions: rules.in_force(),
                 hits: &hits,
+                expected_freed_bytes: listing.expected.total,
                 kept: &kept,
                 not_inspected: listing.not_inspected,
             },
         )?),
         None => None,
     };
+    let mut expected = listing.expected.clone();
     let mut failed = Vec::new();
     let removed = if args.apply {
         let applied = by_path::apply_paths(
@@ -226,14 +232,26 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
         failed = applied.failed;
         kept.extend(applied.kept);
         hits = applied.removed;
+        // What each removal freed was measured right before it, after the
+        // ones before it: the run's total is those added up.
+        expected = disky::cleanup::Expected::added_up(&hits);
         Some(hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>())
     } else {
         None
     };
     if args.raw {
-        let total: u64 = hits.iter().map(|h| h.bytes).sum::<u64>()
-            + failed.iter().map(|f| f.bytes_removed).sum::<u64>();
+        // The honest number, not what the files claim: the hooks of `disky
+        // guard` report it as the space freed. A removal that stopped half way
+        // adds what it freed before it stopped.
+        let total = expected.raw()
+            + failed
+                .iter()
+                .filter_map(|f| f.expected_freed_bytes)
+                .sum::<u64>();
         println!("{total}");
+        if expected.total.is_none() {
+            eprintln!("unmeasured: the total could not be measured in full; the number above counts only what is sure");
+        }
         let one_line = |text: &str| text.replace(['\n', '\r'], " ");
         for k in &kept {
             eprintln!(
@@ -248,14 +266,19 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
         }
     } else {
         render::cleanup(
-            &hits,
-            &kept,
-            listing.not_inspected,
-            removed.as_deref(),
-            Some(&failed),
-            args.tool_cache
-                .filter(|t| t.removed_by_the_tool())
-                .map(|t| t.name()),
+            &render::CleanupReport {
+                hits: &hits,
+                kept: &kept,
+                not_inspected: listing.not_inspected,
+                applied: removed.as_deref(),
+                failed: Some(&failed),
+                measure_only: args
+                    .tool_cache
+                    .filter(|t| t.removed_by_the_tool())
+                    .map(|t| t.name()),
+                to_trash: false,
+                expected: &expected,
+            },
             args.format,
         )?;
         if let (Some(file), Some(plan), false) = (&args.plan, &plan, args.format.is_machine()) {
@@ -485,6 +508,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                             },
                             exclusions: rules.in_force(),
                             hits: &hits,
+                            expected_freed_bytes: listing.expected.total,
                             kept: &kept,
                             not_inspected,
                         },
@@ -492,6 +516,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            let mut expected = listing.expected;
             let removed = if apply {
                 let mode = if reversible {
                     cleanup::ApplyMode::Trash
@@ -502,18 +527,28 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 // A path skipped at delete time is reported as kept, not as a
                 // candidate: it must not count in the totals.
                 hits.retain(|h| !applied.kept.iter().any(|k| k.path == h.path));
+                // What each removal frees was measured right before it, after
+                // the ones before it. A candidate that was not removed frees 0.
+                for h in &mut hits {
+                    h.expected_freed_bytes = applied.freed.get(&h.path).copied().unwrap_or(Some(0));
+                }
+                expected = cleanup::Expected::added_up(&hits);
                 kept.extend(applied.kept);
                 Some(applied.handled)
             } else {
                 None
             };
             render::cleanup(
-                &hits,
-                &kept,
-                not_inspected,
-                removed.as_deref(),
-                None,
-                None,
+                &render::CleanupReport {
+                    hits: &hits,
+                    kept: &kept,
+                    not_inspected,
+                    applied: removed.as_deref(),
+                    failed: None,
+                    measure_only: None,
+                    to_trash: apply && reversible,
+                    expected: &expected,
+                },
                 format,
             )?;
             if let (Some(file), Some(plan_made), false) = (&plan, &plan_made, format.is_machine()) {

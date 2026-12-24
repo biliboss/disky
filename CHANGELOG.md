@@ -142,7 +142,8 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   data, never permission:** nothing applies a plan, and whatever reads one back
   must check everything again on the disk. `bytes_basis` says what the sizes
   are: `snapshot_logical` (what the snapshot recorded) or `measured_on_disk`
-  (blocks measured when the plan was made), never "space that comes back".
+  (blocks measured when the plan was made); the space that comes back is
+  `expected_freed_bytes` (see below).
 - `disky schema --plan` prints the JSON Schema of a plan
   (`schema/plan.schema.json`); plain `disky schema` has it under
   `plan_schema`. Its old output is unchanged otherwise.
@@ -155,6 +156,63 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   `real_path` or `volume` says `path_lossy: true`, whatever its reason.
 - Dev-dependency `boon` (pure-Rust JSON Schema validator) so the tests judge
   the schema with code that is not ours.
+
+### Added (space that comes back)
+- **`disky cleanup` shows the space a delete is expected to give back next to
+  what the files claim.** Until now it added up the claimed sizes, and a claim
+  can be far from what a delete frees: an APFS clone (Chrome's `code_sign_clone`,
+  16 GB) frees about nothing, a 5 GB sparse file that takes 4 KB counted as 5 GB
+  on Linux, a file hard-linked from outside frees nothing. New field
+  `expected_freed_bytes` on every record, every `summary` row and at the top of
+  the envelope (`null` when it could not be measured, never 0 and never the
+  claimed size); `bytes` and `total_bytes` keep their meaning. The text table
+  has a SIZE and a FREES column. It is measured on the disk when listing, only
+  for the candidates (`scan` is not slower), links not followed: sparse files
+  count the blocks they take, hard links count once and only when every link is
+  inside what is removed, APFS clones (macOS, `getattrlist` with
+  `ATTR_CMNEXT_PRIVATESIZE`, `ATTR_CMNEXT_CLONEID`, `ATTR_CMNEXT_CLONE_REFCNT`)
+  count what no other file shares, and the shared data once, when the last copy
+  goes. Reflinks on btrfs/xfs/zfs are NOT detected (a shared extent flag exists
+  but cannot say who shares it): their blocks count as freed.
+- **A row is what frees if only that folder goes; the total is what frees if all
+  the listed folders go.** With clones or hard links shared between folders the
+  rows do not add up to the total (two folders with clones of one 1 GB file:
+  about 0 each, 1 GB together). With `--apply` each number is measured right
+  before that removal, after the ones before it, so the first of the two frees
+  about 0 and the second the file; the run's total is those added up. It is an
+  estimate, never a promise: local APFS / Time Machine snapshots, open files,
+  compression and reflinks are not seen. Rows, summary and the headline total
+  are ordered by it, biggest first (unknown last).
+- In a plan, steps and `totals` carry `expected_freed_bytes` too (the format is
+  not released yet, so 1.0 changed in place); `Plan::parse` checks what it can:
+  the key is present, the total is not below the biggest step, a step measured
+  in blocks does not free more than its blocks. The total is not recomputed
+  from the steps (it is not their sum).
+- **macOS before 14 does not fail open.** `ATTR_CMNEXT_CLONE_REFCNT` first
+  exists in xnu-10002 (macOS 14); on macOS 12 and 13 `getattrlist` answers
+  `EINVAL` to a request that has it. disky then asks again without it, then
+  for the private size alone (once per device per run). The private size is
+  always used when it comes back: each row stays exact for "only this folder
+  goes", the shared part of a clone group is never added, and a set holding
+  data that is shared with copies that cannot be counted has `null` as its
+  total (`--raw` prints what is sure). All the blocks are counted only on a
+  volume whose file system is not APFS (`statfs`); an APFS volume that says
+  nothing is `null`.
+- `disk_use::measure`: the one function that measures folders for cleanup (it
+  replaces `cleanup_paths::disk_usage`).
+
+### Changed (space that comes back)
+- **`cleanup --raw` prints `expected_freed_bytes`, the honest number**, not the
+  claimed size, and so do the starter hooks of `disky guard` that read it: what
+  a hook reports as freed is what the volume should gain. When a folder could
+  not be measured it counts only what could be (the hooks never report more
+  than the truth) and a line on stderr says so. Before, `--path` mode counted
+  the folder's blocks and a file hard-linked between two candidates counted in
+  neither.
+- `cleanup` lists in the order of what frees most, not what claims most. The
+  `--limit` still cuts the candidates by claimed size first.
+- Library: `CleanupHit` and `CategorySummary` have `expected_freed_bytes`,
+  `RemoveFailure` too; `render::cleanup` takes a `CleanupReport`.
 
 ### Changed (guard)
 - **The starter hooks of `disky guard run --apply` no longer delete anything
