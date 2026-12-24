@@ -89,6 +89,32 @@
 //! An untracked file is as much compared as a tracked one; the git section
 //! only says which losses are the ones git would have kept safe.
 //!
+//! # Git's own pointers in the copy
+//!
+//! A copy can be equal byte for byte and still lean on the original: a linked
+//! worktree's `.git` file says `gitdir: <the original>/...`. Git's own pointer
+//! files in the COPY are read by hand (never by running git with the
+//! repository's config) and resolved by device and inode like links:
+//!
+//! * a `.git` FILE (`gitdir: <path>`: worktree, submodule,
+//!   `--separate-git-dir`), `objects/info/alternates` (objects would be LOST),
+//!   `commondir`, and `core.worktree` in a git directory's `config`, when they
+//!   lead into the original: `git_pointer_into_original`, a difference;
+//! * `worktrees/*/gitdir` (where a linked worktree is checked out) leading into
+//!   the original is information, `git_pointer_outside_copy`: the copy's own
+//!   data survives it (git lists that worktree as prunable);
+//! * a pointer that leads outside both folders is information too (that data
+//!   stays where it is; for `alternates` the text says the copy borrows from it);
+//! * a relative pointer that stays inside the copy says nothing;
+//! * a pointer file that cannot be read, is not a regular file (never a link,
+//!   a fifo or a device), is over 1 MiB, or is not what git writes:
+//!   `git_pointer_unchecked`, and the answer is `unverified`.
+//!
+//! Only these files are looked at, and `config` only for `core.worktree`
+//! (includes are not followed). **A pointer written by any other tool (a
+//! virtualenv, an IDE or tool setting, a config file with an absolute path) is
+//! NOT looked for**; every report says so (`not_compared`).
+//!
 //! # The answer
 //!
 //! `verdict`: `equal` (complete, nothing different, nothing unchecked, exit
@@ -222,13 +248,16 @@ pub enum Kind {
     UnreadableCopy,
     ChangedWhileReading,
     DirectoryLoop,
+    GitPointerIntoOriginal,
+    GitPointerUnchecked,
     ExtraInCopy,
     SpecialFile,
+    GitPointerOutsideCopy,
 }
 
 impl Kind {
     /// Every kind, in the order of the schema's enum.
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 19] = [
         Kind::MissingInCopy,
         Kind::TypeDiffers,
         Kind::SizeDiffers,
@@ -243,8 +272,11 @@ impl Kind {
         Kind::UnreadableCopy,
         Kind::ChangedWhileReading,
         Kind::DirectoryLoop,
+        Kind::GitPointerIntoOriginal,
+        Kind::GitPointerUnchecked,
         Kind::ExtraInCopy,
         Kind::SpecialFile,
+        Kind::GitPointerOutsideCopy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -263,8 +295,11 @@ impl Kind {
             Kind::UnreadableCopy => "unreadable_copy",
             Kind::ChangedWhileReading => "changed_while_reading",
             Kind::DirectoryLoop => "directory_loop",
+            Kind::GitPointerIntoOriginal => "git_pointer_into_original",
+            Kind::GitPointerUnchecked => "git_pointer_unchecked",
             Kind::ExtraInCopy => "extra_in_copy",
             Kind::SpecialFile => "special_file",
+            Kind::GitPointerOutsideCopy => "git_pointer_outside_copy",
         }
     }
 
@@ -279,12 +314,14 @@ impl Kind {
             | Kind::NameDiffers
             | Kind::NameCollisionInCopy
             | Kind::CopyLinkIntoOriginal
-            | Kind::SameFileAsOriginal => Class::Different,
+            | Kind::SameFileAsOriginal
+            | Kind::GitPointerIntoOriginal => Class::Different,
             Kind::UnreadableOriginal
             | Kind::UnreadableCopy
             | Kind::ChangedWhileReading
-            | Kind::DirectoryLoop => Class::Unverified,
-            Kind::ExtraInCopy | Kind::SpecialFile => Class::Info,
+            | Kind::DirectoryLoop
+            | Kind::GitPointerUnchecked => Class::Unverified,
+            Kind::ExtraInCopy | Kind::SpecialFile | Kind::GitPointerOutsideCopy => Class::Info,
         }
     }
 
@@ -305,8 +342,11 @@ impl Kind {
             Kind::UnreadableCopy => "unreadable in copy",
             Kind::ChangedWhileReading => "changed while reading",
             Kind::DirectoryLoop => "folder loop",
+            Kind::GitPointerIntoOriginal => "git pointer into original",
+            Kind::GitPointerUnchecked => "git pointer unchecked",
             Kind::ExtraInCopy => "extra in copy",
             Kind::SpecialFile => "special file",
+            Kind::GitPointerOutsideCopy => "git pointer outside copy",
         }
     }
 }
@@ -515,13 +555,14 @@ const COMPARED: [&str; 6] = [
     "executable_bit",
 ];
 
-const NOT_COMPARED: [&str; 6] = [
+const NOT_COMPARED: [&str; 7] = [
     "mtime",
     "ownership",
     "xattrs",
     "acls",
     "directory_permissions",
     "file_permissions_other_than_executable",
+    "paths_written_in_files_other_than_git_pointers",
 ];
 
 impl Report {
@@ -643,7 +684,7 @@ impl Report {
             }
         }
         out.push_str(
-            "\nNot compared: modification times, ownership, extended attributes, ACLs, folder permissions, and file permission bits other than executable.\n",
+            "\nNot compared: modification times, ownership, extended attributes, ACLs, folder permissions, file permission bits other than executable, and paths written inside files other than git's own pointers (virtualenvs, IDE and tool settings).\n",
         );
         out
     }
@@ -1108,6 +1149,7 @@ struct Ctx {
     original: PathBuf,
     copy: PathBuf,
     original_id: Id,
+    copy_id: Id,
     totals_original: Counter,
     totals_copy: Counter,
     equal_files: AtomicU64,
@@ -1167,20 +1209,360 @@ impl Ctx {
             };
             Some(lexical(&joined))
         })?;
-        for ancestor in resolved.ancestors() {
-            let inside = ancestor == self.original
-                || fs::symlink_metadata(ancestor)
-                    .map(|md| (md.dev(), md.ino()) == self.original_id)
-                    .unwrap_or(false);
-            if inside {
-                return Some(format!(
-                    "the link ({}) leads into the original ({}): it will not survive the original",
-                    display_os(target.as_os_str()),
-                    display_os(resolved.as_os_str())
+        if is_inside(&resolved, &self.original, self.original_id) {
+            return Some(format!(
+                "the link ({}) leads into the original ({}): it will not survive the original",
+                display_os(target.as_os_str()),
+                display_os(resolved.as_os_str())
+            ));
+        }
+        None
+    }
+}
+
+/// Is `resolved` the folder `root` or something below it? Decided by device
+/// and inode of every ancestor, so another spelling or a bind mount cannot
+/// hide it.
+fn is_inside(resolved: &Path, root: &Path, root_id: Id) -> bool {
+    resolved.ancestors().any(|ancestor| {
+        ancestor == root
+            || fs::symlink_metadata(ancestor)
+                .map(|md| (md.dev(), md.ino()) == root_id)
+                .unwrap_or(false)
+    })
+}
+
+// --- git's own pointers in the copy ------------------------------------------------
+
+/// Largest file read as a pointer (a `.git` file, `alternates`, `commondir`,
+/// a worktree's `gitdir`, a repository's `config`).
+const POINTER_FILE_LIMIT: u64 = 1 << 20;
+
+/// Which file of a repository holds a pointer, and so what it means when it
+/// leads into the original.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pointer {
+    /// `.git` FILE: `gitdir: <path>` (linked worktree, submodule,
+    /// `--separate-git-dir`).
+    GitFile,
+    /// `<gitdir>/objects/info/alternates`: object folders borrowed from.
+    Alternates,
+    /// `<gitdir>/commondir`: where a worktree's refs and objects live.
+    CommonDir,
+    /// `core.worktree` in `<gitdir>/config`.
+    CoreWorktree,
+    /// `<gitdir>/worktrees/*/gitdir`: where a linked worktree is checked out.
+    WorktreeCheckout,
+}
+
+impl Pointer {
+    fn name(self) -> &'static str {
+        match self {
+            Pointer::GitFile => "the .git file",
+            Pointer::Alternates => "objects/info/alternates",
+            Pointer::CommonDir => "commondir",
+            Pointer::CoreWorktree => "core.worktree in config",
+            Pointer::WorktreeCheckout => "the worktree's gitdir file",
+        }
+    }
+
+    /// What it costs the copy when the pointer leads into the original.
+    fn consequence(self) -> &'static str {
+        match self {
+            Pointer::GitFile => "git in this working tree stops working when the original is gone",
+            Pointer::Alternates => {
+                "this repository borrows objects from the original: they are LOST when the original is gone"
+            }
+            Pointer::CommonDir => {
+                "this git directory takes its refs and objects from the original: it stops working when the original is gone"
+            }
+            Pointer::CoreWorktree => {
+                "this repository's working tree is set to a folder of the original"
+            }
+            Pointer::WorktreeCheckout => {
+                "the checkout of a linked worktree is in the original; the copy's own data does not depend on it (git would list that worktree as prunable)"
+            }
+        }
+    }
+}
+
+/// The file at `path` when it exists: `Ok(None)` when there is none. It is
+/// never a link, a fifo or a device, and at most [`POINTER_FILE_LIMIT`]
+/// bytes (opened without blocking and checked on the descriptor).
+fn read_pointer_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let md = file.metadata().map_err(|e| e.to_string())?;
+    if !md.is_file() {
+        return Err("it is not a regular file".to_string());
+    }
+    if md.len() > POINTER_FILE_LIMIT {
+        return Err(format!("it is larger than {POINTER_FILE_LIMIT} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(POINTER_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > POINTER_FILE_LIMIT {
+        return Err(format!("it is larger than {POINTER_FILE_LIMIT} bytes"));
+    }
+    Ok(Some(bytes))
+}
+
+/// The paths a pointer file names, as written. `Err` when the file is not
+/// what git writes (it is then not guessed at).
+fn parse_pointer(kind: Pointer, bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if bytes.contains(&0) {
+        return Err("it holds a NUL byte".to_string());
+    }
+    let trim_end = |b: &[u8]| -> Vec<u8> {
+        let mut end = b.len();
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        b[..end].to_vec()
+    };
+    let one = |value: Vec<u8>| -> Result<Vec<Vec<u8>>, String> {
+        if value.is_empty() {
+            Err("it names no path".to_string())
+        } else {
+            Ok(vec![value])
+        }
+    };
+    match kind {
+        Pointer::GitFile => {
+            let first = bytes.split(|b| *b == b'\n').next().unwrap_or(&[]);
+            let Some(rest) = first.strip_prefix(b"gitdir:") else {
+                return Err("it does not start with \"gitdir:\"".to_string());
+            };
+            let start = rest.iter().position(|b| *b != b' ').unwrap_or(rest.len());
+            one(trim_end(&rest[start..]))
+        }
+        Pointer::CommonDir | Pointer::WorktreeCheckout => one(trim_end(bytes)),
+        Pointer::Alternates => {
+            let mut paths = Vec::new();
+            for line in bytes.split(|b| *b == b'\n') {
+                let line = trim_end(line);
+                if line.is_empty() || line[0] == b'#' {
+                    continue;
+                }
+                if line[0] == b'"' {
+                    return Err("a quoted path is not read".to_string());
+                }
+                paths.push(line);
+            }
+            Ok(paths)
+        }
+        Pointer::CoreWorktree => parse_core_worktree(bytes),
+    }
+}
+
+/// `bytes` without ASCII white space at both ends.
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+/// `worktree` keys of the `[core]` section of a git config. Includes are not
+/// followed; a value with quotes, escapes or a comment is not read.
+fn parse_core_worktree(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut found = Vec::new();
+    let mut in_core = false;
+    for raw in bytes.split(|b| *b == b'\n') {
+        let line = trim_ascii(raw);
+        if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+            continue;
+        }
+        if line[0] == b'[' {
+            let Some(close) = line.iter().position(|b| *b == b']') else {
+                return Err("a section header is not closed".to_string());
+            };
+            let header = trim_ascii(&line[1..close]);
+            let rest = trim_ascii(&line[close + 1..]);
+            if !rest.is_empty() {
+                return Err("a section header has something after it on its line".to_string());
+            }
+            in_core = header.eq_ignore_ascii_case(b"core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let name_end = line
+            .iter()
+            .position(|b| *b == b'=' || b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        if !line[..name_end].eq_ignore_ascii_case(b"worktree") {
+            continue;
+        }
+        let after = trim_ascii(&line[name_end..]);
+        let Some(value) = after.strip_prefix(b"=") else {
+            return Err("worktree has no value".to_string());
+        };
+        let value = trim_ascii(value);
+        if value.is_empty() {
+            return Err("worktree has no value".to_string());
+        }
+        if value
+            .iter()
+            .any(|b| matches!(b, b'"' | b'\\' | b'#' | b';'))
+        {
+            return Err("the worktree value has quotes, escapes or a comment".to_string());
+        }
+        found.push(value.to_vec());
+    }
+    Ok(found)
+}
+
+impl Ctx {
+    /// The pointers git keeps in the folder `dir` of the COPY (listed as
+    /// `entries`): a `.git` file, and, when it is a git directory, its
+    /// alternates, `commondir`, worktree records and `core.worktree`. Read
+    /// here by hand, never by running git with the repository's config.
+    fn git_pointers(&self, dir: &Path, rel: &Path, entries: &[Entry], local: &mut Local) {
+        let has = |name: &str, kind: EntryType| {
+            entries.iter().any(|e| {
+                e.name.as_bytes() == name.as_bytes() && matches!(&e.meta, Ok(m) if m.kind == kind)
+            })
+        };
+        if has(".git", EntryType::File) {
+            self.check_pointer(
+                Pointer::GitFile,
+                dir,
+                dir,
+                &child(rel, OsStr::new(".git")),
+                local,
+            );
+        }
+        let is_git_dir = has("HEAD", EntryType::File)
+            && (has("objects", EntryType::Directory) || has("commondir", EntryType::File));
+        if !is_git_dir {
+            return;
+        }
+        if has("objects", EntryType::Directory) {
+            let file = dir.join("objects/info/alternates");
+            let shown = rel.join("objects/info/alternates");
+            self.check_pointer(
+                Pointer::Alternates,
+                &file,
+                &dir.join("objects"),
+                &shown,
+                local,
+            );
+        }
+        for (name, kind) in [
+            ("commondir", Pointer::CommonDir),
+            ("gitdir", Pointer::WorktreeCheckout),
+            ("config", Pointer::CoreWorktree),
+        ] {
+            if has(name, EntryType::File) {
+                self.check_pointer(
+                    kind,
+                    &dir.join(name),
+                    dir,
+                    &child(rel, OsStr::new(name)),
+                    local,
+                );
+            }
+        }
+    }
+
+    /// Reads one pointer. `file_or_dir` is the file, or for [`Pointer::GitFile`]
+    /// the folder holding `.git`. Relative paths are resolved from `base`.
+    fn check_pointer(
+        &self,
+        kind: Pointer,
+        file_or_dir: &Path,
+        base: &Path,
+        rel: &Path,
+        local: &mut Local,
+    ) {
+        let file = if kind == Pointer::GitFile {
+            file_or_dir.join(".git")
+        } else {
+            file_or_dir.to_path_buf()
+        };
+        let unchecked = |why: String| {
+            Raw::new(
+                rel,
+                Kind::GitPointerUnchecked,
+                format!("{} could not be checked: {why}", kind.name()),
+            )
+        };
+        let bytes = match read_pointer_file(&file) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return,
+            Err(why) => {
+                local.findings.push(unchecked(why));
+                return;
+            }
+        };
+        let paths = match parse_pointer(kind, &bytes) {
+            Ok(paths) => paths,
+            Err(why) => {
+                local.findings.push(unchecked(why));
+                return;
+            }
+        };
+        for written in paths {
+            let written = Path::new(OsStr::from_bytes(&written));
+            let joined = if written.is_absolute() {
+                written.to_path_buf()
+            } else {
+                base.join(written)
+            };
+            let resolved = fs::canonicalize(&joined).unwrap_or_else(|_| lexical(&joined));
+            let shown = display_os(resolved.as_os_str());
+            let into_original = is_inside(&resolved, &self.original, self.original_id);
+            if into_original && kind != Pointer::WorktreeCheckout {
+                local.findings.push(Raw::new(
+                    rel,
+                    Kind::GitPointerIntoOriginal,
+                    format!(
+                        "{} points into the original ({shown}): {}",
+                        kind.name(),
+                        kind.consequence()
+                    ),
+                ));
+            } else if into_original {
+                local.findings.push(Raw::new(
+                    rel,
+                    Kind::GitPointerOutsideCopy,
+                    format!(
+                        "{} points into the original ({shown}): {}",
+                        kind.name(),
+                        kind.consequence()
+                    ),
+                ));
+            } else if !is_inside(&resolved, &self.copy, self.copy_id) {
+                let needs = match kind {
+                    Pointer::Alternates => ", and the copy borrows objects from it",
+                    _ => "",
+                };
+                local.findings.push(Raw::new(
+                    rel,
+                    Kind::GitPointerOutsideCopy,
+                    format!(
+                        "{} points outside both folders ({shown}){needs}: that place is not part of this check and stays where it is",
+                        kind.name()
+                    ),
                 ));
             }
         }
-        None
     }
 }
 
@@ -1328,6 +1710,7 @@ fn pair_dir<'s>(
     if original.iter().any(|e| e.name.as_bytes() == b".git") {
         local.repos.push(original_dir.to_path_buf());
     }
+    ctx.git_pointers(copy_dir, &job.rel, &copy, local);
     let original_names: Vec<&OsStr> = original.iter().map(|e| e.name.as_os_str()).collect();
     let copy_names: Vec<(&OsStr, Option<Id>)> = copy
         .iter()
@@ -1759,6 +2142,9 @@ fn side_walk<'s>(scope: &rayon::Scope<'s>, ctx: &'s Ctx, job: SideJob) {
                 && entries.iter().any(|e| e.name.as_bytes() == b".git")
             {
                 local.repos.push(dir.clone());
+            }
+            if counting && job.side == Side::Copy {
+                ctx.git_pointers(&dir, &job.rel, &entries, &mut local);
             }
             for entry in &entries {
                 let rel = child(&job.rel, &entry.name);
@@ -2457,19 +2843,20 @@ pub fn run(options: &Options<'_>) -> Result<Report, DiskyError> {
         .build()
         .map_err(|e| DiskyError::generic(format!("cannot start the threads: {e}")))?;
 
+    let root_meta = |path: &Path| fs::metadata(path).map(|md| (md.dev(), md.ino()));
+    let copy_id = root_meta(&copy)
+        .map_err(|e| DiskyError::io(format!("cannot read {}: {e}", copy.display())))?;
     let ctx = Ctx {
         original: original.clone(),
         copy: copy.clone(),
         original_id,
+        copy_id,
         totals_original: Counter::default(),
         totals_copy: Counter::default(),
         equal_files: AtomicU64::new(0),
         equal_bytes: AtomicU64::new(0),
         state: Mutex::new(State::default()),
     };
-    let root_meta = |path: &Path| fs::metadata(path).map(|md| (md.dev(), md.ino()));
-    let copy_id = root_meta(&copy)
-        .map_err(|e| DiskyError::io(format!("cannot read {}: {e}", copy.display())))?;
     {
         let mut s = ctx.state.lock().expect("state");
         s.original_dirs.insert(original_id);
@@ -2737,7 +3124,7 @@ mod tests {
         }
         // The compiler checks `class` and `as_str` are exhaustive; this checks
         // the ALL list has no omission by counting the enum's variants.
-        assert_eq!(Kind::ALL.len(), 16);
+        assert_eq!(Kind::ALL.len(), 19);
     }
 
     #[test]
@@ -2759,6 +3146,72 @@ mod tests {
             listed(&schema()["properties"]["verdict"]),
             ["equal", "different", "unverified"]
         );
+    }
+
+    #[test]
+    fn pointer_files_are_parsed_as_git_writes_them_and_never_guessed() {
+        let one = |kind, text: &[u8]| parse_pointer(kind, text);
+        assert_eq!(
+            one(Pointer::GitFile, b"gitdir: /a/b/.git/worktrees/w\n").unwrap(),
+            vec![b"/a/b/.git/worktrees/w".to_vec()]
+        );
+        assert_eq!(
+            one(Pointer::GitFile, b"gitdir:../x\r\n").unwrap(),
+            vec![b"../x".to_vec()]
+        );
+        assert!(one(Pointer::GitFile, b"").is_err());
+        assert!(one(Pointer::GitFile, b"gitdir: \n").is_err());
+        assert!(one(Pointer::GitFile, b"ref: refs/heads/x\n").is_err());
+        assert!(one(Pointer::GitFile, b"gitdir: /a\0b\n").is_err());
+        assert_eq!(
+            one(Pointer::CommonDir, b"../..\n").unwrap(),
+            vec![b"../..".to_vec()]
+        );
+        assert!(one(Pointer::CommonDir, b"\n").is_err());
+        assert_eq!(
+            one(
+                Pointer::Alternates,
+                b"# note\n\n/x/objects\n../../y/objects\n"
+            )
+            .unwrap(),
+            vec![b"/x/objects".to_vec(), b"../../y/objects".to_vec()]
+        );
+        assert!(one(Pointer::Alternates, b"\"/quoted\"\n").is_err());
+        assert!(one(Pointer::Alternates, b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn core_worktree_is_read_only_when_it_is_plain() {
+        let read = |text: &str| parse_core_worktree(text.as_bytes());
+        assert_eq!(
+            read("[core]\n\tbare = false\n\tworktree = ../../../vendor/lib\n").unwrap(),
+            vec![b"../../../vendor/lib".to_vec()]
+        );
+        assert_eq!(
+            read("[CORE]\n WorkTree=/abs/x\n[remote \"o\"]\n\tworktree = /not/core\n").unwrap(),
+            vec![b"/abs/x".to_vec()]
+        );
+        assert!(read("[user]\n\tname = x\n").unwrap().is_empty());
+        assert!(read("[core]\n\tworktree = \"/a b\"\n").is_err());
+        assert!(read("[core]\n\tworktree = /a # c\n").is_err());
+        assert!(read("[core]\n\tworktree\n").is_err());
+        assert!(read("[core\n").is_err());
+        assert!(read("[core] worktree = /a\n").is_err());
+    }
+
+    #[test]
+    fn a_pointer_file_is_read_bounded_and_never_a_link_or_a_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("p");
+        assert_eq!(read_pointer_file(&file).unwrap(), None);
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(read_pointer_file(&file).unwrap(), Some(b"x".to_vec()));
+        let link = tmp.path().join("l");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_pointer_file(&link).is_err());
+        fs::write(&file, vec![b'a'; POINTER_FILE_LIMIT as usize + 1]).unwrap();
+        assert!(read_pointer_file(&file).is_err());
+        assert!(read_pointer_file(tmp.path()).is_err());
     }
 
     #[test]

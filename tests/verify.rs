@@ -1350,3 +1350,324 @@ fn a_tree_of_a_few_thousand_files_is_compared_and_a_late_difference_is_found() {
     assert!(run.has("d39/f74.txt", "content_differs"));
     assert_eq!(run.doc["findings"].as_array().unwrap().len(), 1);
 }
+
+// --- git's own pointers in the copy ---------------------------------------------------------
+//
+// A copy made with `cp -a` of a folder holding a linked worktree has a `.git`
+// file that still says `gitdir: <the original>/...`: byte for byte equal, and
+// broken once the original is gone. disky reads git's own pointer files in the
+// COPY by hand (never by running git with the repository's config).
+
+/// A repository `name` under `parent` with one commit.
+fn repo_with_commit(lab: &Lab, parent: &Path, name: &str) -> PathBuf {
+    let repo = parent.join(name);
+    lab.init_repo(&repo);
+    lab.file(&repo.join("a.txt"), b"a");
+    lab.commit_all(&repo);
+    repo
+}
+
+#[test]
+fn a_worktree_whose_git_file_still_points_into_the_original_is_not_an_independent_copy() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let o = lab.orig();
+    let main = repo_with_commit(&lab, &o, "main");
+    lab.git(&main, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+    assert!(o.join("wt/.git").is_file());
+    // `cp -a o c`: every byte equal.
+    lab.copy_tree(&o, &lab.copy(), &[]);
+    let run = lab.run();
+    assert_eq!(run.code, 9, "{:#}", run.doc);
+    assert_eq!(run.verdict(), "different");
+    let f = run.finding("wt/.git", "git_pointer_into_original");
+    assert_eq!(f["class"], "different");
+    let detail = f["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("the .git file points into the original"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!("{}/main/.git/worktrees/wt", o.display())),
+        "{detail}"
+    );
+    // Nothing is different in the files themselves.
+    assert_eq!(
+        run.doc["summary"]["by_kind"]["git_pointer_into_original"],
+        1
+    );
+    // The record the main repository keeps of the worktree names the original's
+    // checkout: the copy's own data does not depend on it, so it is information,
+    // not a failure. Its `commondir` is relative and inside the copy: no finding.
+    let admin = run.finding("main/.git/worktrees/wt/gitdir", "git_pointer_outside_copy");
+    assert_eq!(admin["class"], "info");
+    assert!(admin["detail"].as_str().unwrap().contains("prunable"));
+    assert!(!run.has(
+        "main/.git/worktrees/wt/commondir",
+        "git_pointer_into_original"
+    ));
+    assert!(lab.text().contains("git pointer into original"));
+}
+
+#[test]
+fn a_shared_clone_that_borrows_objects_from_the_original_loses_them_with_it() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let o = lab.orig();
+    let src = repo_with_commit(&lab, &o, "src");
+    lab.git(
+        &o,
+        &["clone", "-q", "--shared", src.to_str().unwrap(), "sh"],
+    );
+    let alternates = o.join("sh/.git/objects/info/alternates");
+    assert!(alternates.is_file());
+    lab.copy_tree(&o, &lab.copy(), &[]);
+    let run = lab.run();
+    assert_eq!(run.code, 9, "{:#}", run.doc);
+    let f = run.finding(
+        "sh/.git/objects/info/alternates",
+        "git_pointer_into_original",
+    );
+    assert_eq!(f["class"], "different");
+    assert!(f["detail"].as_str().unwrap().contains("LOST"));
+    // A relative path that leaves the copy and gets into the original counts too.
+    fs::write(
+        lab.copy().join("sh/.git/objects/info/alternates"),
+        "../../../../orig/src/.git/objects\n",
+    )
+    .unwrap();
+    let run = lab.run();
+    assert!(run.has(
+        "sh/.git/objects/info/alternates",
+        "git_pointer_into_original"
+    ));
+}
+
+#[test]
+fn a_commondir_or_core_worktree_into_the_original_fails_and_a_separate_git_dir_too() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let o = lab.orig();
+    let main = repo_with_commit(&lab, &o, "main");
+    lab.git(&main, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+    // A repository whose git directory is kept apart, INSIDE the original:
+    // a `.git` file in the working tree and `core.worktree` in the git dir.
+    lab.git(
+        &lab.root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            o.join("apart.git").to_str().unwrap(),
+            o.join("apart").to_str().unwrap(),
+        ],
+    );
+    lab.copy_tree(&o, &lab.copy(), &[]);
+    let admin = lab.copy().join("main/.git/worktrees/wt/commondir");
+    fs::write(&admin, format!("{}\n", main.join(".git").display())).unwrap();
+    // `core.worktree` of a git directory kept apart (older tools and `git
+    // submodule absorbgitdirs` write it) names the original's folder.
+    let apart_config = lab.copy().join("apart.git/config");
+    let mut config = fs::read_to_string(&apart_config).unwrap();
+    config.push_str(&format!(
+        "[core]\n\tworktree = {}\n",
+        o.join("apart").display()
+    ));
+    fs::write(&apart_config, config).unwrap();
+    let run = lab.run();
+    assert_eq!(run.code, 9, "{:#}", run.doc);
+    assert!(run.has(
+        "main/.git/worktrees/wt/commondir",
+        "git_pointer_into_original"
+    ));
+    assert!(run.has("apart/.git", "git_pointer_into_original"));
+    assert!(run.has("apart.git/config", "git_pointer_into_original"));
+    assert!(
+        run.finding("apart.git/config", "git_pointer_into_original")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("core.worktree")
+    );
+}
+
+#[test]
+fn pointers_that_stay_inside_the_copy_are_fine_a_submodule_and_a_relative_worktree_are_equal() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let lib = repo_with_commit(&lab, &lab.root, "lib-src");
+    let o = lab.orig();
+    let main = repo_with_commit(&lab, &o, "main");
+    lab.git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    );
+    lab.commit_all(&main);
+    // The submodule's `.git` file and the `core.worktree` of its git directory
+    // are relative: git writes them so.
+    let sub_git = fs::read_to_string(main.join("vendor/lib/.git")).unwrap();
+    assert!(
+        sub_git.starts_with("gitdir: ../../.git/modules/"),
+        "{sub_git}"
+    );
+    // A linked worktree whose `.git` file is made relative.
+    lab.git(&main, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+    fs::write(o.join("wt/.git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+    lab.copy_tree(&o, &lab.copy(), &[]);
+    let run = lab.run();
+    assert_eq!(run.code, 0, "{:#}", run.doc["findings"]);
+    assert_eq!(run.verdict(), "equal");
+    assert!(!run
+        .findings()
+        .iter()
+        .any(|(_, k)| k == "git_pointer_into_original"));
+    assert!(!run
+        .findings()
+        .iter()
+        .any(|(_, k)| k == "git_pointer_unchecked"));
+    // The only thing said is information: git's record of the worktree is
+    // absolute. Every relative pointer (the submodule's `.git` file and
+    // `core.worktree`, the worktree's `.git` file, `commondir`) leads inside
+    // the copy and says nothing.
+    assert_eq!(
+        run.findings(),
+        [(
+            "main/.git/worktrees/wt/gitdir".to_string(),
+            "git_pointer_outside_copy".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_pointer_outside_both_folders_is_information_and_does_not_fail() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let outside = lab.root.join("outside.git");
+    lab.git(
+        &lab.root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            outside.to_str().unwrap(),
+            lab.orig().join("proj").to_str().unwrap(),
+        ],
+    );
+    lab.git(&outside, &["config", "gc.auto", "0"]);
+    lab.copy_tree(&lab.orig(), &lab.copy(), &[]);
+    let run = lab.run();
+    assert_eq!(run.code, 0, "{:#}", run.doc);
+    let f = run.finding("proj/.git", "git_pointer_outside_copy");
+    assert_eq!(f["class"], "info");
+    assert!(f["detail"]
+        .as_str()
+        .unwrap()
+        .contains("points outside both folders"));
+    assert_eq!(run.doc["summary"]["info"], 1);
+    // The same through alternates: the information says the copy borrows from there.
+    let src = repo_with_commit(&lab, &lab.root, "elsewhere");
+    lab.git(
+        &lab.orig(),
+        &["clone", "-q", "--shared", src.to_str().unwrap(), "sh"],
+    );
+    lab.copy_tree(&lab.orig().join("sh"), &lab.copy().join("sh"), &[]);
+    let run = lab.run();
+    let f = run.finding(
+        "sh/.git/objects/info/alternates",
+        "git_pointer_outside_copy",
+    );
+    assert!(f["detail"].as_str().unwrap().contains("borrows objects"));
+}
+
+#[test]
+fn a_pointer_that_cannot_be_read_or_understood_means_not_verified() {
+    let lab = Lab::new();
+    // Not a repository at all: the pointer files are read by hand.
+    for side in [lab.orig(), lab.copy()] {
+        lab.file(&side.join("garbage/.git"), b"this is not a pointer\n");
+        lab.file(&side.join("huge/.git"), &vec![b'g'; (1 << 20) + 10]);
+        lab.file(&side.join("repo/.git/HEAD"), b"ref: refs/heads/main\n");
+        fs::create_dir_all(side.join("repo/.git/objects/info")).unwrap();
+        lab.file(
+            &side.join("repo/.git/config"),
+            b"[core]\n\tworktree = \"/quoted\"\n",
+        );
+        let fifo = std::ffi::CString::new(
+            side.join("repo/.git/objects/info/alternates")
+                .as_os_str()
+                .as_bytes(),
+        )
+        .unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    }
+    let run = lab.run();
+    assert_eq!(run.code, 9, "{:#}", run.doc);
+    assert_eq!(run.verdict(), "unverified");
+    assert_eq!(
+        run.finding("garbage/.git", "git_pointer_unchecked")["class"],
+        "unverified"
+    );
+    assert!(run.has("huge/.git", "git_pointer_unchecked"));
+    assert!(run.has("repo/.git/config", "git_pointer_unchecked"));
+    assert!(
+        run.finding("repo/.git/objects/info/alternates", "git_pointer_unchecked")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a regular file")
+    );
+}
+
+#[test]
+fn pointers_in_the_original_are_not_judged_only_the_copys_are() {
+    if !have_git() {
+        return;
+    }
+    let lab = Lab::new();
+    let o = lab.orig();
+    let main = repo_with_commit(&lab, &o, "main");
+    lab.git(&main, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+    // The copy is the same and its pointers lead to ITSELF (rewritten).
+    lab.copy_tree(&o, &lab.copy(), &[]);
+    let c = lab.copy();
+    fs::write(
+        c.join("wt/.git"),
+        format!("gitdir: {}/main/.git/worktrees/wt\n", c.display()),
+    )
+    .unwrap();
+    fs::write(
+        c.join("main/.git/worktrees/wt/gitdir"),
+        format!("{}/wt/.git\n", c.display()),
+    )
+    .unwrap();
+    let run = lab.run();
+    // The two rewritten files differ from the original's by content, and that
+    // is all: no pointer is held against the copy.
+    assert_eq!(run.code, 9);
+    assert!(run.has("wt/.git", "content_differs") || run.has("wt/.git", "size_differs"));
+    assert!(!run
+        .findings()
+        .iter()
+        .any(|(_, k)| k == "git_pointer_into_original"));
+    assert!(!run
+        .findings()
+        .iter()
+        .any(|(_, k)| k == "git_pointer_outside_copy"));
+}

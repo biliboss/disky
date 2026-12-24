@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://disky.dev/schemas/verify-1.json",
   "title": "disky verify report, format 1",
-  "description": "What `disky verify ORIGINAL COPY --format json` prints: whether a copy is complete and equal to its original. Read only: nothing in either folder is written, repaired or deleted. `verdict` is `equal` only when every entry of the original is in the copy, every file is equal byte for byte, and nothing could not be checked; the exit code is then 0. `different` (something is missing or different in the copy) and `unverified` (nothing different was found but something could not be read or checked, git could not answer, or a file changed while it was read) both exit 9, a state: the report is on stdout and stderr is empty. The report says nothing about what to do with the original. `findings` has every finding, never capped (the text output caps its lists and says the true count); tracked-by-git findings come first. mtime, ownership, extended attributes, ACLs, folder permissions and file permission bits other than executable are not compared (`not_compared`). Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
+  "description": "What `disky verify ORIGINAL COPY --format json` prints: whether a copy is complete and equal to its original. Read only: nothing in either folder is written, repaired or deleted. `verdict` is `equal` only when every entry of the original is in the copy, every file is equal byte for byte, and nothing could not be checked; the exit code is then 0. `different` (something is missing or different in the copy) and `unverified` (nothing different was found but something could not be read or checked, git could not answer, or a file changed while it was read) both exit 9, a state: the report is on stdout and stderr is empty. The report says nothing about what to do with the original. `findings` has every finding, never capped (the text output caps its lists and says the true count); tracked-by-git findings come first. mtime, ownership, extended attributes, ACLs, folder permissions and file permission bits other than executable are not compared, and neither are paths written inside files other than git's own pointers (virtualenvs, IDE and tool settings) (`not_compared`). Git's own pointers in the COPY (a `.git` file, `objects/info/alternates`, `commondir`, `core.worktree`) that lead into the original are `different`; one that cannot be read or understood is `unverified`. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
   "type": "object",
   "required": [
     "kind",
@@ -71,7 +71,8 @@
           "xattrs",
           "acls",
           "directory_permissions",
-          "file_permissions_other_than_executable"
+          "file_permissions_other_than_executable",
+          "paths_written_in_files_other_than_git_pointers"
         ]
       }
     },
@@ -253,8 +254,11 @@
               "unreadable_copy",
               "changed_while_reading",
               "directory_loop",
+              "git_pointer_into_original",
+              "git_pointer_unchecked",
               "extra_in_copy",
-              "special_file"
+              "special_file",
+              "git_pointer_outside_copy"
             ]
           },
           "additionalProperties": {
@@ -330,8 +334,11 @@
             "unreadable_copy",
             "changed_while_reading",
             "directory_loop",
+            "git_pointer_into_original",
+            "git_pointer_unchecked",
             "extra_in_copy",
-            "special_file"
+            "special_file",
+            "git_pointer_outside_copy"
           ]
         },
         "class": {
