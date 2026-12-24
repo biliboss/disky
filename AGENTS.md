@@ -615,7 +615,9 @@ disky apply plan.json --apply --receipt /mnt/other/r.jsonl --reversible   # Tras
 - **Concurrency.** A real run holds an exclusive non-blocking `flock` on `$HOME` (exit
   6 for a second one; a dry run does not lock). A repeated or racing run finds
   `gone` and does nothing. Ctrl-C finishes the step being removed, writes `end` with
-  `stopped: interrupted`, prints the receipt.
+  `stopped: interrupted`, prints the receipt. Through the library the same stop is
+  `ApplyOptions::stop_flag`; a panicking progress callback ends the run with
+  `stopped: callback_panicked` (nothing more removed, receipt closed).
 - **Exit codes:** 0 done; 2 plan refused / usage; 3 a step failed or was partial, the
   receipt could not be written, free space unreadable; 4 plan not found; 6 another
   run; 8 goal missed. Text output is short: one line per step and the receipt path.
@@ -704,6 +706,59 @@ disky verify A B --format json | jq .verdict     # equal | different | unverifie
 - **Debug-only test hook:** `DISKY_TEST_VERIFY_PAUSE=<file>` creates `<file>` after a
   file was read to its end and waits (up to 30 s) for `<file>.go`; the test
   that changes a file at exactly that moment uses it. Release builds ignore it.
+
+## Library front (`disky::sdk`)
+
+`src/sdk/` is the one designed Rust API of the crate: plan for a free-space goal
+(`plan_free_space`), plan/inspect given folders (`plan_paths`, `inspect_paths`),
+read/parse/write a plan, `apply` (dry run by default) with a receipt,
+`read_receipt`, `verify_copy`, `measure_folders`. **`main.rs` calls it** for
+`plan --free`, `cleanup --path`/`--plan`, `apply` and `verify`: no second engine,
+and no second way to delete: every removal is still `cleanup_paths::apply_one`
+behind `apply_plan::run`, with the same live checks. A library caller cannot skip
+a check or hand in an "already checked" value (there is no such type or flag);
+`Mode::DryRun` is the default and `Mode::Delete` / `Mode::Trash` are spelled out.
+This is NOT a new surface for agents: from other languages, use the CLI's JSON
+(`disky schema --plan | --receipt | --verify`). The CLI stays canonical.
+
+- **Contract:** one error enum `sdk::Error` (`InvalidInput`, `PlanRefused`,
+  `NotFound`, `Io`, `Locked`, `Other`; each a `Problem` with title, detail,
+  `retryable`; `exit_code()` is the CLI's exit code; `into_cli_error` is
+  `#[doc(hidden)]` for `main.rs`). No `anyhow`, `duckdb`, `clap`, terminal or
+  `DiskyError` type in a public, non-hidden signature of `src/sdk/`
+  (`tests/sdk.rs` scans the source, with a mutation check of the scanner).
+  `#[non_exhaustive]` on options/results/enums that grow; `#[must_use]` on
+  results. Options are `Send + Sync`-friendly (`Arc` callbacks), results own their data.
+- **The library never** prints, reads argv, calls `process::exit`, installs a
+  signal handler, reads the working directory, or panics on bad input. Stopping is
+  a flag (`Arc<AtomicBool>`), progress a callback that gets a copy and returns
+  nothing. `apply_plan::notify` wraps it in `catch_unwind`: a panic at `Starting`
+  aborts BEFORE the receipt says the step started; after `Finished` the removal is
+  already in the receipt; either way `end` is written with `stopped:
+  callback_panicked` and `Status::CallbackPanicked { message }`.
+- **Environment read** (documented in the module docs): `$HOME`; host name
+  (`made_on.host`); `$XDG_DATA_HOME` / platform data dir for snapshots by id and
+  the default receipt folder; `$PATH` for `git`; `.diskyignore` files; the clock;
+  debug-build-only `DISKY_TEST_*`. `.home(folder)` and `.receipt_dir(folder)` /
+  `.receipt_file(file)` set them explicitly.
+- **A named home is not a bypass.** `.home(p)` goes through `home::explicit` (absolute,
+  plain, existing folder, not `/`) and becomes the `MadeOn` the plan is compared with
+  (`MadeOn::with_home`); it is never read from the plan, so a plan for another home or
+  host is refused exactly as with `HOME=`. It is the protected home, the lock and the
+  `.diskyignore` limit, and the process's own `$HOME` stays protected too
+  (`also_protected_homes`: `check_plan` and `live_protected`). Not named-home
+  capable: the Trash (`~/.Trash`) and bun/sccache default folders (judged at the
+  process's `$HOME`): both refused when the named home is another folder.
+- **One real run per home across threads:** `lock_home` opens its own descriptor and
+  `flock`s it; `flock` belongs to the open file description, so a second `apply` in the
+  same process (another thread) gets `Error::Locked` (test `two_threads_applying_at_once...`).
+- **Stability:** stable = `disky::sdk` + the JSON formats (plan, receipt, verify
+  schemas). Everything else in the crate is the engine: the modules published in 0.11.0
+  stay `pub`, newer ones are `#[doc(hidden)]`; no promise either way.
+- **Tests:** `tests/sdk.rs` (library vs CLI JSON parity on a tree with every kind of
+  keep, tampered plans, named home, stop flag, panicking callback, two threads, default
+  dry run, signatures). The example `examples/plan_and_apply.rs` is compiled into that
+  test (`#[path]`) and also run by CI (`cargo run --example plan_and_apply`).
 
 ## Guard (v0.12.0)
 

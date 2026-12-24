@@ -129,6 +129,46 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Added (library front: `disky::sdk`)
+- **`disky::sdk`**, a small designed API for another Rust program: plan to free
+  space (`plan_free_space`), plan or inspect folders (`plan_paths`,
+  `inspect_paths`), read, parse and write a plan, `apply` it (a dry run unless
+  you write `Mode::Delete` or `Mode::Trash`) with a receipt, read a receipt,
+  `verify_copy`, and `measure_folders`. Typed options and results, one error enum
+  (`sdk::Error`), no `anyhow`, `duckdb`, `clap` or terminal type in its
+  signatures. The CLI's `plan --free`, `cleanup --path`, `apply` and `verify`
+  now call these functions; their output and exit codes did not change.
+- No second way to delete: every removal still goes through
+  `cleanup_paths::apply_one` and the same live checks. There is no option to skip a
+  check and no "already checked" value.
+- The library never prints, reads argv, exits, installs a signal handler or reads
+  the working directory. Stop a run with `ApplyOptions::stop_flag`; follow it with
+  `ApplyOptions::on_progress`. A panicking callback is caught: nothing more is
+  removed and the receipt says `stopped: callback_panicked` (new value of the
+  receipt's `StopReason`; the receipt schema lists it).
+- `.home(folder)` and `.receipt_dir(folder)` name the home and the receipt folder
+  explicitly. The home is compared with the plan's `made_on` like `$HOME` is and
+  the process's own `$HOME` stays protected; the Trash and the bun/sccache
+  default folders (both tied to the process's `$HOME`) are refused with another
+  home. The module docs list everything the library reads from the environment.
+- `examples/plan_and_apply.rs`: plan and apply inside a throwaway folder; run by
+  the tests and in CI.
+
+### Changed (library, since 0.11.0)
+- Stable: `disky::sdk` and the JSON formats. Not stable: every other module of
+  the crate. The ones new since 0.11.0 are `#[doc(hidden)]`; the sixteen of 0.11.0
+  stay public and documented as the engine.
+- **Breaking for a program that used the 0.11.0 library directly** (the CLI and JSON
+  are unaffected; all of this came with 0.12.0 and the unreleased work before this
+  change; there was no `disky-mcp` any more to keep in step):
+  `cleanup::summarise(hits)` takes the measured `&Expected` too;
+  `cleanup::apply(hits, mode)` takes the `&Exclusions` and returns `cleanup::Applied`
+  (not `Vec<String>`); `render::cleanup(hits, applied, format)` takes one
+  `CleanupReport`; `cleanup::CleanupHit` has new public fields (`expected_freed_bytes`,
+  `link`, `real_path`, `rebuild`), so a struct literal or an exhaustive pattern no
+  longer compiles; `exit::ExitCode` has new variants (7, 8, 9), so an exhaustive
+  `match` needs an arm. `cleanup::scan` still works.
+
 ### Added (check a copy: `disky verify`)
 - **`disky verify ORIGINAL COPY`** says whether COPY is complete and equal to
   ORIGINAL. It exists for the copy made by a tool that skipped folders by name

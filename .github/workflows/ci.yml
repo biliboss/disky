@@ -63,6 +63,12 @@ jobs:
         env:
           DISKY_TEST_NOTES: ${{ runner.temp }}/disky-test-notes.txt
         run: cargo nextest run --test '*'
+      # nextest does not run doctests: the one in `disky::sdk` (plan and apply in a
+      # throwaway folder) runs here, and so does the example as a real binary.
+      - name: doctests
+        run: cargo test --doc
+      - name: example plan_and_apply
+        run: cargo run --example plan_and_apply
       # What the tests above skipped, and which real-tool tests ran: nextest
       # shows no output of a test that passes.
       - name: skipped and real-tool tests

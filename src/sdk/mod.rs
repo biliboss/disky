@@ -109,7 +109,7 @@
 //! | `$HOME` | the home: the plan's `made_on.home`, the `.diskyignore` files up to it, `$HOME/.diskyignore`, the folder that is never removed and is locked during a real run, the default places of bun and sccache caches, `~/.Trash` for [`Mode::Trash`] | `.home(folder)` on every options type |
 //! | host name | the plan's `made_on.host` (`gethostname`) | not settable: a plan is for one machine |
 //! | `$XDG_DATA_HOME`, else `~/.local/share` (macOS: `~/Library/Application Support`) | the data folder of disky: snapshots by id or `@latest`, and the default folder of receipts | `Candidates::Snapshot(path)` takes a path; `.receipt_dir(folder)` or `.receipt_file(file)` |
-//! | `$PATH` | finds `git` (run with every `GIT_*` variable removed, and never `status`) and, on macOS, the tools the process table needs are libraries, not programs | no |
+//! | `$PATH` | finds `git` (run with every `GIT_*` variable removed, and never `status`) | no |
 //! | files `.diskyignore` | exclusions, from the folder a plan is about up to the home | add patterns with `.exclude(..)` (they can only keep more) |
 //! | the clock | `created_at`, plan age | no |
 //!

@@ -117,6 +117,39 @@ for. Not compared (and said in every report): modification
 times, ownership, extended attributes, ACLs, folder permissions and file
 permission bits other than executable, and paths written inside other files.
 
+### Use disky from Rust
+
+The `disky` crate has a small library front, `disky::sdk`, that does what
+`disky plan`, `disky apply` and `disky verify` do. The command-line program
+calls the same functions: there is one engine and one way to remove a folder,
+with every safety check run again on the disk right before each removal.
+
+```rust
+use disky::sdk::{self, ApplyOptions, Mode, PathsOptions};
+
+let plan = sdk::plan_paths(&PathsOptions::new(["/home/me/app/node_modules"]))?;
+std::fs::write("plan.json", plan.to_json_pretty())?;
+
+let options = ApplyOptions::new("plan.json");
+let preview = sdk::apply(&options)?;                       // dry run: the default
+let done = sdk::apply(&options.mode(Mode::Delete))?;       // a real run is spelled out
+println!("{}", done.receipt().to_json_pretty());
+```
+
+A plan is data, never permission: `apply` refuses a plan that was edited,
+made for another machine or home, or is old, and checks each folder again
+(links, `.diskyignore`, git, running processes, evidence that a tool rebuilds
+it). Dry run is the default. The library never prints, never exits, never
+installs a signal handler; you give it a stop flag and an optional progress
+callback. `cargo run --example plan_and_apply` does all this inside a throwaway
+folder. See the [module docs](https://docs.rs/disky/latest/disky/sdk/) for the
+list of what it reads from the environment.
+
+`disky::sdk` and the JSON formats (`disky schema --plan`, `--receipt`,
+`--verify`) are the stable part. The other modules are the engine; they can
+change in any release. From Python, Go, JavaScript or any other language, run
+the CLI with `--format json` and validate with those schemas.
+
 ### Snapshot diff & growth
 
 ```bash
