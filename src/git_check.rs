@@ -494,6 +494,81 @@ impl GitCheck {
     }
 }
 
+/// One entry of a repository's index, as `git ls-files --stage` prints it.
+pub struct IndexEntry<'a> {
+    /// The file mode in the index: `0o100644`, `0o100755`, `0o120000` (a
+    /// link), `0o160000` (a submodule: a folder, whose files belong to the
+    /// submodule's own index).
+    pub mode: u32,
+    /// 0 for a normal entry; 1 to 3 for the sides of an unresolved merge
+    /// (the same path then comes up to three times, one after the other).
+    pub stage: u8,
+    /// The path relative to the repository, as bytes (any name is possible).
+    pub path: &'a [u8],
+}
+
+impl GitCheck {
+    /// Every entry of the index of the repository whose work tree is `repo`,
+    /// handed to `on_entry` as git prints it, in git's order. `under` limits
+    /// the answer to entries below that folder (relative to `repo`, as
+    /// bytes; matched ignoring ASCII case, so a superset: the caller decides
+    /// by the disk); a folder that is not plain ASCII asks for the whole
+    /// index (see the module docs: `icase` folds ASCII only). Read only, and
+    /// asked the safe way described in the module docs (`ls-files` never
+    /// refreshes the index and never runs the repository's filters).
+    ///
+    /// `Err` says why git could not answer (missing, refused, broken,
+    /// timed out, an answer that is not understood); entries already handed
+    /// over are then not the whole index.
+    pub fn index_entries(
+        &self,
+        repo: &Path,
+        under: Option<&[u8]>,
+        timeout: Duration,
+        on_entry: &mut dyn FnMut(IndexEntry<'_>),
+    ) -> Result<(), String> {
+        let mut command = self.command(repo, std::env::vars_os().map(|(name, _)| name));
+        command.args(["ls-files", "-z", "--stage", "--"]);
+        if let Some(rel) = under.filter(|rel| rel.is_ascii()) {
+            let mut spec = OsString::from(":(literal,icase)");
+            spec.push(OsStr::from_bytes(rel));
+            command.arg(spec);
+        }
+        let mut malformed: Option<String> = None;
+        let ran = run_streaming(
+            command,
+            &self.program,
+            Instant::now() + timeout,
+            &mut |line| match parse_stage_line(line) {
+                Some(entry) => on_entry(entry),
+                None => {
+                    malformed.get_or_insert_with(|| String::from_utf8_lossy(line).into_owned());
+                }
+            },
+        );
+        ran?;
+        match malformed {
+            Some(line) => Err(format!("cannot understand git's answer: {line:?}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `<mode> <object> <stage>\t<path>`.
+fn parse_stage_line(line: &[u8]) -> Option<IndexEntry<'_>> {
+    let tab = line.iter().position(|b| *b == b'\t')?;
+    let (head, path) = (&line[..tab], &line[tab + 1..]);
+    let head = std::str::from_utf8(head).ok()?;
+    let mut parts = head.split(' ');
+    let mode = u32::from_str_radix(parts.next()?, 8).ok()?;
+    let _object = parts.next()?;
+    let stage: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || path.is_empty() {
+        return None;
+    }
+    Some(IndexEntry { mode, stage, path })
+}
+
 /// Which asked folder holds an index entry.
 enum Owners {
     /// The file is not on the disk (or a folder on its way is not): nothing
@@ -904,6 +979,63 @@ mod tests {
             Finding::Tracked { count, example, .. } => (*count, example.as_str()),
             other => panic!("expected Tracked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stage_lines_are_parsed_and_odd_ones_refused() {
+        let e =
+            parse_stage_line(b"100755 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\ta b\nc").unwrap();
+        assert_eq!((e.mode, e.stage, e.path), (0o100755, 0, &b"a b\nc"[..]));
+        let e = parse_stage_line(b"160000 e69de29 2\tsub").unwrap();
+        assert_eq!((e.mode, e.stage), (0o160000, 2));
+        for bad in [
+            &b"nonsense"[..],
+            b"100644 abc\tp",
+            b"zz abc 0\tp",
+            b"100644 abc 0\t",
+        ] {
+            assert!(parse_stage_line(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn index_entries_lists_the_whole_index_or_one_folder_and_names_odd_files() {
+        let lab = Lab::new();
+        let repo = lab.repo("r");
+        lab.file(&repo.join("src/a.rs"), "1");
+        lab.file(&repo.join("other/b.rs"), "2");
+        lab.file(&repo.join("src/new\nline"), "3");
+        lab.git(&repo, &["add", "."]);
+        let list = |under: Option<&[u8]>| {
+            let mut seen: Vec<(u32, Vec<u8>)> = Vec::new();
+            GitCheck::new()
+                .index_entries(&repo, under, T, &mut |e| {
+                    seen.push((e.mode, e.path.to_vec()))
+                })
+                .unwrap();
+            seen
+        };
+        let all = list(None);
+        assert_eq!(all.len(), 4);
+        assert!(all.contains(&(0o100644, b"src/new\nline".to_vec())));
+        let only_src = list(Some(b"SRC"));
+        assert_eq!(only_src.len(), 2, "{only_src:?}");
+        assert!(only_src.iter().all(|(_, p)| p.starts_with(b"src/")));
+    }
+
+    #[test]
+    fn index_entries_says_why_git_could_not_answer() {
+        let lab = Lab::new();
+        let plain = lab.root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let err = GitCheck::new()
+            .index_entries(&plain, None, T, &mut |_| {})
+            .unwrap_err();
+        assert!(err.contains("git failed"), "{err}");
+        let err = GitCheck::with_program("/nonexistent/git")
+            .index_entries(&plain, None, T, &mut |_| {})
+            .unwrap_err();
+        assert!(err.contains("not installed"), "{err}");
     }
 
     #[test]
