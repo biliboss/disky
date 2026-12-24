@@ -449,18 +449,20 @@ fn a_dry_run_runs_every_check_and_changes_nothing() {
     let b = sb.project("b", 2 * MIB);
     let plan = sb.cleanup_plan("p", &[&a, &b]);
     let before = sb.tree();
+    let everything = listing(&sb.root, &[]);
     let out = sb.dry(&plan, &[]);
     assert_eq!(code(&out), 0, "{out:?}");
     assert_eq!(before, sb.tree(), "a dry run changed the tree");
+    assert_eq!(
+        everything,
+        listing(&sb.root, &[]),
+        "a dry run wrote something, even to the data folder"
+    );
     let doc = sb.report(&out, None);
     assert_eq!(doc["dry_run"], true);
     assert_eq!(doc["totals"]["outcomes"]["would_remove"], 2);
     assert!(doc.get("receipt_path").is_none());
     assert!(fs::read_dir(sb.receipts()).unwrap().next().is_none());
-    assert!(
-        !sb.root.join("data/disky/receipts").exists(),
-        "a dry run makes no receipt, not even its folder"
-    );
     // The numbers are measured now; each folder frees about its file.
     let freed = step(&doc, &a)["expected_freed_bytes"].as_u64().unwrap();
     assert!((MIB..MIB + SLACK).contains(&freed), "{freed}");
@@ -1578,7 +1580,9 @@ fn the_default_receipt_is_a_new_file_next_to_the_snapshots() {
     assert_eq!(code(&out), 0, "{out:?}");
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let path = PathBuf::from(doc["receipt_path"].as_str().unwrap());
-    assert!(path.starts_with(sb.root.join("data")), "{path:?}");
+    // Next to the snapshots: XDG_DATA_HOME on Linux, ~/Library on macOS.
+    assert!(path.starts_with(&sb.root), "{path:?}");
+    assert!(!path.starts_with(sb.work()), "{path:?}");
     assert!(path.parent().unwrap().ends_with("receipts"));
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(
