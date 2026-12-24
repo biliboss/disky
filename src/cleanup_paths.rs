@@ -423,6 +423,12 @@ pub enum Gate {
     Remove,
     /// Leave it alone, for this reason (reported as kept).
     Hold(Kept),
+    /// Leave it alone for a reason that is not one of cleanup's (`reason` is a
+    /// machine word of the caller, `detail` a sentence).
+    Skip {
+        reason: &'static str,
+        detail: String,
+    },
     /// Stop everything: nothing more may be removed (the caller could not
     /// record what it is about to do).
     Abort(String),
@@ -444,6 +450,11 @@ pub enum StepEnd {
     WouldRemove(CleanupHit),
     /// A check kept it, or the gate held it.
     Kept(Kept),
+    /// The gate skipped it ([`Gate::Skip`]); nothing was removed.
+    Skipped {
+        reason: &'static str,
+        detail: String,
+    },
     /// The removal failed, part-way or at the start.
     Failed(RemoveFailure),
     /// Not there any more when the removal came.
@@ -464,7 +475,7 @@ pub fn apply_one(
     rules: &Exclusions,
     fresh: &FreshCheck<'_>,
     git: &GitCheck,
-    gate: &mut dyn FnMut(&CleanupHit, &FolderUse) -> Gate,
+    gate: &mut dyn FnMut(&CleanupHit, &FolderUse, Option<&Rebuild>) -> Gate,
 ) -> StepEnd {
     if matches!(origin, Origin::ToolCache(tool) if tool.removed_by_the_tool()) {
         // The command line refuses this first; this keeps the library from
@@ -485,12 +496,13 @@ pub fn apply_one(
     // The measuring (slow on a big folder) goes before the look at the
     // processes, which stays the last check before the removal. It reads the
     // folder as it is now, so it leaves out what this run already removed.
-    let before = match check_before_delete_measuring(h, origin, rules, fresh, git, || {
-        disk_use::measure_folder(Path::new(checked))
-    }) {
-        Ok((_, before)) => before,
-        Err(kept) => return StepEnd::Kept(kept),
-    };
+    let (rebuilt, before) =
+        match check_before_delete_measuring(h, origin, rules, fresh, git, || {
+            disk_use::measure_folder(Path::new(checked))
+        }) {
+            Ok(passed) => passed,
+            Err(kept) => return StepEnd::Kept(kept),
+        };
     let before = match measured(&h.path, before) {
         Ok(u) => u,
         Err(kept) => return StepEnd::Kept(kept),
@@ -499,9 +511,10 @@ pub fn apply_one(
     done.bytes = before.allocated;
     done.files = before.files;
     done.expected_freed_bytes = before.freed;
-    match gate(h, &before) {
+    match gate(h, &before, rebuilt.as_ref()) {
         Gate::Remove => {}
         Gate::Hold(kept) => return StepEnd::Kept(kept),
+        Gate::Skip { reason, detail } => return StepEnd::Skipped { reason, detail },
         Gate::Abort(why) => return StepEnd::Aborted(why),
         Gate::Stay => return StepEnd::WouldRemove(done),
     }
@@ -566,13 +579,13 @@ pub fn apply_paths(
             rules,
             fresh,
             git,
-            &mut |_, _| Gate::Remove,
+            &mut |_, _, _| Gate::Remove,
         ) {
             StepEnd::Removed { done, .. } => applied.removed.push(done),
             StepEnd::Kept(kept) => applied.kept.push(kept),
             StepEnd::Failed(failure) => applied.failed.push(failure),
             StepEnd::Gone => {}
-            StepEnd::WouldRemove(_) | StepEnd::Aborted(_) => {
+            StepEnd::WouldRemove(_) | StepEnd::Aborted(_) | StepEnd::Skipped { .. } => {
                 unreachable!("the gate of apply_paths only says Remove")
             }
         }

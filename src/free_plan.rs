@@ -572,7 +572,7 @@ pub fn write_out_with(
 
 /// One line, safe to print: control characters (a newline in a folder name)
 /// shown as escapes.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
             if c.is_control() {
@@ -584,7 +584,7 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-fn ago(from: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn ago(from: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (now - from).num_seconds();
     match secs {
         s if s < 90 => "just now".to_string(),

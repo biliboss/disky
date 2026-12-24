@@ -5,6 +5,7 @@
 //! agent-facing contract; bump [`query::SCHEMA_VERSION`] on any breaking
 //! change.
 
+pub mod apply_plan;
 pub mod cleanup;
 pub mod cleanup_paths;
 pub mod config;
@@ -22,11 +23,13 @@ pub mod ignore;
 pub mod in_use;
 pub mod keep;
 pub mod pattern;
+
 pub mod plan;
 pub mod policy;
 pub mod predict;
 pub mod query;
 pub mod rebuild;
+pub mod receipt;
 pub mod render;
 pub mod scan;
 pub mod schema;

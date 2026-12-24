@@ -773,15 +773,67 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                 format,
             });
         }
+        Command::Apply {
+            plan,
+            apply,
+            reversible,
+            receipt,
+            exclude,
+            max_age,
+        } => {
+            let max_age_secs = disky::duration::parse_seconds(&max_age)
+                .ok()
+                .filter(|s| *s >= 0)
+                .ok_or_else(|| {
+                    DiskyError::new(
+                        ExitCode::Usage,
+                        "invalid --max-age",
+                        format!("{max_age:?} is not a duration like 7d or 48h"),
+                    )
+                })?;
+            // Ctrl-C: the step being removed is finished, no other starts.
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_handler = Arc::clone(&stop);
+            let _ = ctrlc::set_handler(move || stop_handler.store(true, Ordering::Relaxed));
+            let plan_file = std::path::PathBuf::from(&plan);
+            let receipt_file = receipt.map(std::path::PathBuf::from);
+            let run = disky::apply_plan::run(&disky::apply_plan::Options {
+                plan_file: &plan_file,
+                apply,
+                removal: if reversible {
+                    disky::receipt::Removal::Trash
+                } else {
+                    disky::receipt::Removal::Delete
+                },
+                receipt: receipt_file.as_deref(),
+                exclude: &exclude,
+                max_age_secs,
+                stop: &stop,
+            })?;
+            match format {
+                Format::Json => print!("{}", run.receipt.to_json_pretty()),
+                Format::Ndjson => println!(
+                    "{}",
+                    serde_json::to_string(&run.receipt).expect("a receipt always serialises")
+                ),
+                Format::Text => print!(
+                    "{}",
+                    disky::apply_plan::text(&run.receipt, chrono::Utc::now())
+                ),
+            }
+            return run.result().map_err(Into::into);
+        }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;
             let path_b = snapshots::resolve(&b)?;
             let rows = query::diff(&path_a, &path_b, limit)?;
             render::diff(&rows, format)?;
         }
-        Command::Schema { plan } => {
+        Command::Schema { plan, receipt } => {
             let document = if plan {
                 disky::plan::schema().clone()
+            } else if receipt {
+                disky::receipt::schema().clone()
             } else {
                 schema::document()
             };

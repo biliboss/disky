@@ -1314,7 +1314,7 @@ fn check_version_and_kind(value: &Value) -> Result<(), PlanError> {
     }
 }
 
-fn reject_nul(value: &Value, at: &str) -> Result<(), PlanError> {
+pub(crate) fn reject_nul(value: &Value, at: &str) -> Result<(), PlanError> {
     match value {
         Value::String(s) if s.contains('\0') => Err(PlanError::NulByte(at.to_string())),
         Value::Array(items) => items
@@ -1340,7 +1340,7 @@ fn reject_nul(value: &Value, at: &str) -> Result<(), PlanError> {
 /// A JSON value read so that a repeated key in an object is an error
 /// (`serde_json::Value` keeps the last one silently, and another reader of the
 /// same file might keep the first).
-struct Strict(Value);
+pub(crate) struct Strict(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1438,7 +1438,12 @@ fn pick_branch<'a>(
 /// Refuse every object key the schema does not list, except `x_…` where the
 /// schema allows them. Only keys are checked here; the types are serde's job
 /// and the rest is [`Plan::validate`].
-fn check_fields(value: &Value, schema: &Value, root: &Value, at: &str) -> Result<(), PlanError> {
+pub(crate) fn check_fields(
+    value: &Value,
+    schema: &Value,
+    root: &Value,
+    at: &str,
+) -> Result<(), PlanError> {
     let schema = resolve(schema, root);
     match value {
         Value::Object(map) => {
@@ -1547,7 +1552,10 @@ mod tests {
         assert!(!value["made_on"]["host"].as_str().unwrap().is_empty());
         let mut broken = value.clone();
         broken["made_on"]["host"] = json!("");
-        assert!(matches!(parse_value(&broken), Err(PlanError::Invalid { .. })));
+        assert!(matches!(
+            parse_value(&broken),
+            Err(PlanError::Invalid { .. })
+        ));
         let mut broken = value.clone();
         broken["made_on"]["home"] = json!("home/me");
         assert!(matches!(

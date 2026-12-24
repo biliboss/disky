@@ -257,6 +257,43 @@ pub enum Command {
         out: Option<String>,
     },
 
+    /// Carry out a plan written by `disky plan --free` or `disky cleanup
+    /// --plan`, and write a receipt. With no `--apply` it is a dry run: every
+    /// check runs and it prints what would go, removing nothing. A plan is
+    /// data, never permission: each folder goes through the same checks as
+    /// `disky cleanup` (links, `.diskyignore`, what a tool rebuilds, git,
+    /// processes) right before it is removed, and a folder that changed since
+    /// the plan is skipped with a reason. Never asks anything. Exit 0: done;
+    /// 8: a goal plan missed its goal (the report says by how much); 3: a step
+    /// failed or the receipt could not be written; 2: the plan was refused.
+    /// See `disky schema --receipt`.
+    Apply {
+        /// The plan file (JSON, read once, at most 32 MiB).
+        plan: String,
+        /// Remove the folders (default: dry run).
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// With `--apply`, move folders to ~/.Trash instead of removing them
+        /// for good (as `cleanup --reversible`). Not with a goal plan: the
+        /// Trash frees no space.
+        #[arg(long, default_value_t = false, requires = "apply")]
+        reversible: bool,
+        /// Write the receipt to FILE (never replaces a file, never inside a
+        /// folder the plan removes). Default: a new file in
+        /// `receipts/` next to the snapshots. On a nearly full disk, choose a
+        /// file on another volume.
+        #[arg(long, value_name = "FILE", requires = "apply")]
+        receipt: Option<String>,
+        /// Also leave alone a folder matching PATTERN, for this run only (as
+        /// `cleanup --exclude`), on top of the plan's own exclusions.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Refuse a plan older than this (like `7d`, `48h`; counted from the
+        /// older of the plan and, for a snapshot, its scan).
+        #[arg(long, value_name = "AGE", default_value = "7d")]
+        max_age: String,
+    },
+
     /// Keep free disk space above a threshold. With no subcommand, show the
     /// state: `free 10.6 / 228 GiB · LOW`. Exit 0 at or above the threshold,
     /// exit 7 below it. Read-only: it never deletes.
@@ -285,6 +322,10 @@ pub enum Command {
         /// a validator.
         #[arg(long)]
         plan: bool,
+        /// Print only the JSON Schema of a receipt (`disky apply`), for a
+        /// validator.
+        #[arg(long, conflicts_with = "plan")]
+        receipt: bool,
     },
 
     /// Open interactive TUI (default when no subcommand given)
