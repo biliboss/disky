@@ -10,8 +10,26 @@
 //! existing [`CleanupHit`] plus `why`, the kept entry is the existing [`Kept`]
 //! plus `path_lossy`: the same names as `disky cleanup --format json`.
 //!
-//! Steps come biggest first, then by path; `kept` is ordered by path: the same
-//! findings always give the same text.
+//! Steps of `disky cleanup --plan` come biggest first, then by path; `kept` is
+//! ordered by path: the same findings always give the same text.
+//!
+//! # A plan with a goal (`disky plan --free`)
+//!
+//! The same document, with a `goal` and the steps **in the order to do them**.
+//! `goal.free_wanted_bytes` is the free space WANTED on the volume (not the
+//! amount to free); the plan lists steps until the space they are expected to
+//! give, added to the free space now, reaches it, and stops there. Each step
+//! says what it adds AFTER the steps before it (`adds_expected_freed_bytes`,
+//! "marginal") and the running sum (`running_expected_freed_bytes`), so the
+//! steps add up to `totals.expected_freed_bytes` even when folders share hard
+//! links or APFS clones (two folders holding clones of one file: the first
+//! adds about 0, the second the whole file). Candidates that passed every check
+//! and are not steps are in `left_out` with a reason (`goal_reached`,
+//! `adds_nothing`, `unknown_space`, `other_volume`): not `kept`, which is
+//! only for what a check refused. A goal that cannot be reached has
+//! `goal.reached == false` and `goal.shortfall_bytes`. The reader checks the
+//! running sums, the goal arithmetic, that the plan stops at the goal (no step
+//! after the one that reaches it) and that the last step adds something.
 //!
 //! # A plan is data, never permission
 //!
@@ -66,6 +84,7 @@
 //! itself is never a step.
 
 use crate::cleanup::{CleanupHit, NotInspectedCount};
+use crate::find_targets::MAX_UNREADABLE_EXAMPLES;
 use crate::keep::{KeepReason, Kept};
 use crate::rebuild::Label;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -138,7 +157,27 @@ pub enum PlanSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scan_complete: Option<bool>,
         targets: Vec<String>,
-        limit: usize,
+        /// The most candidates the run would list; absent when there is no
+        /// limit (`disky plan --free` looks at every candidate).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// `disky plan --free` with no snapshot: the folders found by looking in
+    /// `root` when the plan was made. Nothing was stored.
+    Walk {
+        /// The folder that was searched, an absolute path.
+        root: String,
+        /// The cleanup target categories that were looked for.
+        targets: Vec<String>,
+        /// Files and folders seen while searching.
+        entries_seen: u64,
+        /// Folders the search could not read (permission denied, an I/O
+        /// error). What is inside them was not seen: a candidate there is
+        /// missing from the plan, and the space it would give is not counted.
+        unreadable_folders: u64,
+        /// Up to [`MAX_UNREADABLE_EXAMPLES`] of them, in path order, as text
+        /// (U+FFFD for a name that is not valid text). Provenance only.
+        unreadable_examples: Vec<String>,
     },
     /// `disky cleanup --path` / `--paths-stdin0`.
     Paths {
@@ -154,7 +193,7 @@ impl PlanSource {
     pub fn bytes_basis(&self) -> BytesBasis {
         match self {
             PlanSource::Snapshot { .. } => BytesBasis::SnapshotLogical,
-            PlanSource::Paths { .. } => BytesBasis::MeasuredOnDisk,
+            PlanSource::Walk { .. } | PlanSource::Paths { .. } => BytesBasis::MeasuredOnDisk,
         }
     }
 }
@@ -176,6 +215,86 @@ pub struct PlanStep {
     pub hit: CleanupHit,
     /// Why the folder is in the plan.
     pub why: String,
+    /// Goal plans only: what removing this folder adds AFTER the steps before
+    /// it (its `expected_freed_bytes` is what it frees alone). Can be more than
+    /// `expected_freed_bytes` (the second of two clones) or less (a folder
+    /// inside an earlier step), and 0 for a step that shares data with the
+    /// steps after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adds_expected_freed_bytes: Option<u64>,
+    /// Goal plans only: what steps 1 to this one add up to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_expected_freed_bytes: Option<u64>,
+}
+
+/// Why a candidate that passed every check is not a step of a goal plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    /// The goal was reached by the steps before it.
+    GoalReached,
+    /// Removing it adds nothing after the steps (it shares everything with
+    /// folders that stay, or frees nothing).
+    AddsNothing,
+    /// What removing it frees could not be measured, so it cannot count
+    /// towards the goal.
+    UnknownSpace,
+    /// It is on another volume than the one with the goal: removing it frees
+    /// nothing there.
+    OtherVolume,
+}
+
+impl LeftOutReason {
+    pub const ALL: [LeftOutReason; 4] = [
+        LeftOutReason::GoalReached,
+        LeftOutReason::AddsNothing,
+        LeftOutReason::UnknownSpace,
+        LeftOutReason::OtherVolume,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeftOutReason::GoalReached => "goal_reached",
+            LeftOutReason::AddsNothing => "adds_nothing",
+            LeftOutReason::UnknownSpace => "unknown_space",
+            LeftOutReason::OtherVolume => "other_volume",
+        }
+    }
+}
+
+/// A folder that passed every check but is not a step: a [`CleanupHit`], why
+/// not, and a sentence for people. Not `kept` (a check refused those).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLeftOut {
+    #[serde(flatten)]
+    pub hit: CleanupHit,
+    pub reason: LeftOutReason,
+    pub detail: String,
+}
+
+/// The goal of a plan made by `disky plan --free`, and how the plan stands
+/// against it. Every number is derived by [`Plan::build_goal`] and checked by
+/// [`Plan::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGoal {
+    /// The free space WANTED on the volume (not the amount to free).
+    pub free_wanted_bytes: u64,
+    /// A path on the volume the goal is about: the folder searched or scanned.
+    pub volume: String,
+    pub volume_total_bytes: u64,
+    /// Free space on the volume when the plan was made.
+    pub free_now_bytes: u64,
+    /// What is missing: `free_wanted_bytes - free_now_bytes`, 0 when already met.
+    pub needed_bytes: u64,
+    /// `free_now_bytes` plus what all the steps are expected to free.
+    pub expected_free_after_bytes: u64,
+    /// `expected_free_after_bytes >= free_wanted_bytes`.
+    pub reached: bool,
+    /// By how much the plan falls short; 0 when `reached`.
+    pub shortfall_bytes: u64,
+    /// What the `goal_reached` folders in `left_out` would add if they ALSO
+    /// went, after the steps, measured as one set (not the sum of theirs).
+    pub left_out_expected_freed_bytes: u64,
 }
 
 /// A path disky left alone: a [`Kept`] plus the lossy-name flag.
@@ -219,8 +338,14 @@ pub struct Plan {
     pub disky_version: String,
     pub source: PlanSource,
     pub bytes_basis: BytesBasis,
+    /// Set by `disky plan --free`; absent for `disky cleanup --plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<PlanGoal>,
     pub exclusions: Vec<PlanExclusion>,
     pub steps: Vec<PlanStep>,
+    /// Present exactly when `goal` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<PlanLeftOut>>,
     pub kept: Vec<PlanKept>,
     pub not_inspected: NotInspectedCount,
     pub totals: PlanTotals,
@@ -240,6 +365,28 @@ pub struct PlanParts<'a> {
     pub expected_freed_bytes: Option<u64>,
     pub kept: &'a [Kept],
     pub not_inspected: NotInspectedCount,
+}
+
+/// What [`Plan::build_goal`] needs from a `disky plan --free` run.
+pub struct GoalPlanParts<'a> {
+    pub created_at: DateTime<Utc>,
+    pub source: PlanSource,
+    pub exclusions: Vec<(String, String)>,
+    /// The steps, in the order to do them. None may have a name that is not
+    /// text (see [`names_are_not_text`]).
+    pub hits: &'a [CleanupHit],
+    /// `adds[k]`: what `hits[k]` adds after `hits[..k]`.
+    pub adds: &'a [u64],
+    /// Candidates that passed every check and are not steps.
+    pub left_out: Vec<PlanLeftOut>,
+    pub kept: &'a [Kept],
+    pub not_inspected: NotInspectedCount,
+    pub free_wanted_bytes: u64,
+    pub volume: String,
+    pub volume_total_bytes: u64,
+    pub free_now_bytes: u64,
+    /// See [`PlanGoal::left_out_expected_freed_bytes`].
+    pub left_out_expected_freed_bytes: u64,
 }
 
 /// Why a plan was refused, with the place in the document (`/steps/2/path`).
@@ -301,8 +448,17 @@ fn has_replacement(s: &str) -> bool {
     s.contains(REPLACEMENT)
 }
 
+/// A path of this candidate has U+FFFD in it (see the module docs): it may
+/// not be a real name, so it is never a step.
+pub fn names_are_not_text(hit: &CleanupHit) -> bool {
+    [Some(&hit.path), hit.link.as_ref(), hit.real_path.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|p| has_replacement(p))
+}
+
 /// The detail of a candidate left out of `steps` because of its name.
-const NOT_TEXT_DETAIL: &str = "a path of this folder has a character (U+FFFD) that may stand for bytes that are not valid text, so disky cannot name it safely in a plan; left out of the plan";
+pub const NOT_TEXT_DETAIL: &str = "a path of this folder has a character (U+FFFD) that may stand for bytes that are not valid text, so disky cannot name it safely in a plan; left out of the plan";
 
 /// `path` is absolute and in plain form: starts with `/`, no empty, `.` or
 /// `..` part, no trailing `/` (the root itself is fine), no NUL.
@@ -346,8 +502,7 @@ impl Plan {
         let mut kept: Vec<PlanKept> = parts.kept.iter().cloned().map(plan_kept).collect();
         let mut left_out = Vec::new();
         for hit in parts.hits {
-            let names = [Some(&hit.path), hit.link.as_ref(), hit.real_path.as_ref()];
-            if names.into_iter().flatten().any(|p| has_replacement(p)) {
+            if names_are_not_text(hit) {
                 left_out.push(plan_kept(Kept::unresolvable(
                     &hit.path,
                     NOT_TEXT_DETAIL.to_string(),
@@ -356,6 +511,8 @@ impl Plan {
                 steps.push(PlanStep {
                     why: why(&parts.source, hit),
                     hit: hit.clone(),
+                    adds_expected_freed_bytes: None,
+                    running_expected_freed_bytes: None,
                 });
             }
         }
@@ -382,12 +539,84 @@ impl Plan {
             disky_version: env!("CARGO_PKG_VERSION").to_string(),
             bytes_basis: parts.source.bytes_basis(),
             source: parts.source,
+            goal: None,
             exclusions: parts
                 .exclusions
                 .into_iter()
                 .map(|(pattern, source)| PlanExclusion { pattern, source })
                 .collect(),
             steps,
+            left_out: None,
+            kept,
+            not_inspected: parts.not_inspected,
+            totals,
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Make the plan of a `disky plan --free` run: the steps stay in the order
+    /// given (the order to do them), each with what it adds and the running
+    /// sum; the goal numbers are derived here from the three the caller read.
+    /// The result passes [`Plan::validate`]; if it cannot (a step with a name
+    /// that is not text, a goal that goes on after it is reached) the error
+    /// says which and nothing is made.
+    pub fn build_goal(parts: GoalPlanParts<'_>) -> Result<Plan, PlanError> {
+        if parts.hits.len() != parts.adds.len() {
+            return Err(invalid("/steps", "every step needs what it adds"));
+        }
+        let mut steps = Vec::new();
+        let mut running = 0u64;
+        for (hit, adds) in parts.hits.iter().zip(parts.adds) {
+            running = running
+                .checked_add(*adds)
+                .ok_or_else(|| invalid("/steps", "the running sum overflows"))?;
+            steps.push(PlanStep {
+                why: goal_why(&parts.source, hit, *adds),
+                hit: hit.clone(),
+                adds_expected_freed_bytes: Some(*adds),
+                running_expected_freed_bytes: Some(running),
+            });
+        }
+        let mut left_out = parts.left_out;
+        left_out.sort_by(|a, b| {
+            let rank = |r: LeftOutReason| LeftOutReason::ALL.iter().position(|x| *x == r);
+            rank(a.reason)
+                .cmp(&rank(b.reason))
+                .then_with(|| crate::cleanup::hit_order(&a.hit, &b.hit))
+        });
+        let mut kept: Vec<PlanKept> = parts.kept.iter().cloned().map(plan_kept).collect();
+        kept.sort_by(|a, b| {
+            (&a.kept.path, a.kept.reason.as_str()).cmp(&(&b.kept.path, b.kept.reason.as_str()))
+        });
+        let needed = parts.free_wanted_bytes.saturating_sub(parts.free_now_bytes);
+        let after = parts.free_now_bytes.saturating_add(running);
+        let totals = totals_of(&steps, Some(running))?;
+        let plan = Plan {
+            kind: "plan".to_string(),
+            format_version: FORMAT_VERSION.to_string(),
+            created_at: parts.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            disky_version: env!("CARGO_PKG_VERSION").to_string(),
+            bytes_basis: parts.source.bytes_basis(),
+            source: parts.source,
+            goal: Some(PlanGoal {
+                free_wanted_bytes: parts.free_wanted_bytes,
+                volume: parts.volume,
+                volume_total_bytes: parts.volume_total_bytes,
+                free_now_bytes: parts.free_now_bytes,
+                needed_bytes: needed,
+                expected_free_after_bytes: after,
+                reached: after >= parts.free_wanted_bytes,
+                shortfall_bytes: parts.free_wanted_bytes.saturating_sub(after),
+                left_out_expected_freed_bytes: parts.left_out_expected_freed_bytes,
+            }),
+            exclusions: parts
+                .exclusions
+                .into_iter()
+                .map(|(pattern, source)| PlanExclusion { pattern, source })
+                .collect(),
+            steps,
+            left_out: Some(left_out),
             kept,
             not_inspected: parts.not_inspected,
             totals,
@@ -470,6 +699,7 @@ impl Plan {
                     self.bytes_basis.as_str(),
                     match self.source {
                         PlanSource::Snapshot { .. } => "snapshot",
+                        PlanSource::Walk { .. } => "walk",
                         PlanSource::Paths { .. } => "paths",
                     }
                 ),
@@ -477,6 +707,7 @@ impl Plan {
         }
         self.check_steps()?;
         self.check_expected_freed()?;
+        self.check_goal()?;
         self.check_kept()?;
         let expected = totals_of(&self.steps, self.totals.expected_freed_bytes)?;
         if self.totals != expected {
@@ -507,6 +738,31 @@ impl Plan {
                 }
                 if let Some(at) = scanned_at {
                     check_time("/source/scanned_at", at)?;
+                }
+            }
+            PlanSource::Walk {
+                root,
+                unreadable_folders,
+                unreadable_examples,
+                ..
+            } => {
+                check_plain_absolute("/source/root", root)?;
+                if has_replacement(root) {
+                    return Err(invalid(
+                        "/source/root",
+                        "has U+FFFD in it: it may not be a real name",
+                    ));
+                }
+                if unreadable_examples.len() > MAX_UNREADABLE_EXAMPLES
+                    || unreadable_examples.len() as u64 > *unreadable_folders
+                {
+                    return Err(invalid(
+                        "/source/unreadable_examples",
+                        format!(
+                            "{} examples for {unreadable_folders} unreadable folders (at most {MAX_UNREADABLE_EXAMPLES}, and never more than the count)",
+                            unreadable_examples.len()
+                        ),
+                    ));
                 }
             }
             PlanSource::Paths { tool_cache, .. } => {
@@ -568,52 +824,258 @@ impl Plan {
         Ok(())
     }
 
+    /// What a step and a left-out folder have in common: plain absolute paths
+    /// (a link and its real path together), names that are real text, and the
+    /// label and evidence that a tool rebuilds the folder.
+    fn check_hit(at: &str, hit: &CleanupHit) -> Result<(), PlanError> {
+        check_plain_absolute(&format!("{at}/path"), &hit.path)?;
+        match (&hit.link, &hit.real_path) {
+            (Some(link), Some(real)) => {
+                check_plain_absolute(&format!("{at}/link"), link)?;
+                check_plain_absolute(&format!("{at}/real_path"), real)?;
+            }
+            (None, None) => {}
+            _ => return Err(invalid(at, "`link` and `real_path` go together")),
+        }
+        if names_are_not_text(hit) {
+            return Err(invalid(
+                at,
+                "a step cannot have U+FFFD in a path: it may not be a real name",
+            ));
+        }
+        let Some(rebuild) = &hit.rebuild else {
+            return Err(invalid(at, "has no label, rebuild_command and evidence"));
+        };
+        if rebuild.label != Label::Rebuilt {
+            return Err(invalid(
+                format!("{at}/label"),
+                "only a folder labelled `rebuilt` can be a step",
+            ));
+        }
+        for (field, text) in [
+            ("category", &hit.category),
+            ("rebuild_command", &rebuild.rebuild_command),
+            ("evidence", &rebuild.evidence),
+        ] {
+            if text.is_empty() {
+                return Err(invalid(format!("{at}/{field}"), "is empty"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_steps(&self) -> Result<(), PlanError> {
         let mut seen = HashSet::new();
         for (i, step) in self.steps.iter().enumerate() {
             let at = format!("/steps/{i}");
-            let hit = &step.hit;
-            check_plain_absolute(&format!("{at}/path"), &hit.path)?;
-            match (&hit.link, &hit.real_path) {
-                (Some(link), Some(real)) => {
-                    check_plain_absolute(&format!("{at}/link"), link)?;
-                    check_plain_absolute(&format!("{at}/real_path"), real)?;
-                }
-                (None, None) => {}
-                _ => return Err(invalid(&at, "`link` and `real_path` go together")),
+            Self::check_hit(&at, &step.hit)?;
+            if step.why.is_empty() {
+                return Err(invalid(format!("{at}/why"), "is empty"));
             }
-            let names = [Some(&hit.path), hit.link.as_ref(), hit.real_path.as_ref()];
-            if names.into_iter().flatten().any(|p| has_replacement(p)) {
-                return Err(invalid(
-                    &at,
-                    "a step cannot have U+FFFD in a path: it may not be a real name",
-                ));
-            }
-            let Some(rebuild) = &hit.rebuild else {
-                return Err(invalid(&at, "has no label, rebuild_command and evidence"));
-            };
-            if rebuild.label != Label::Rebuilt {
-                return Err(invalid(
-                    format!("{at}/label"),
-                    "only a folder labelled `rebuilt` can be a step",
-                ));
-            }
-            for (field, text) in [
-                ("category", &hit.category),
-                ("rebuild_command", &rebuild.rebuild_command),
-                ("evidence", &rebuild.evidence),
-                ("why", &step.why),
-            ] {
-                if text.is_empty() {
-                    return Err(invalid(format!("{at}/{field}"), "is empty"));
-                }
-            }
-            if !seen.insert(hit.path.as_str()) {
+            if !seen.insert(step.hit.path.as_str()) {
                 return Err(invalid(
                     format!("{at}/path"),
-                    format!("{:?} is in the plan twice", hit.path),
+                    format!("{:?} is in the plan twice", step.hit.path),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// The relations of a plan with a goal (see the module docs); a plan with
+    /// none must have nothing of it.
+    fn check_goal(&self) -> Result<(), PlanError> {
+        let Some(goal) = &self.goal else {
+            if self.left_out.is_some() {
+                return Err(invalid("/left_out", "is there but the plan has no goal"));
+            }
+            for (i, step) in self.steps.iter().enumerate() {
+                if step.adds_expected_freed_bytes.is_some()
+                    || step.running_expected_freed_bytes.is_some()
+                {
+                    return Err(invalid(
+                        format!("/steps/{i}"),
+                        "has adds/running numbers but the plan has no goal",
+                    ));
+                }
+            }
+            return Ok(());
+        };
+        let Some(left_out) = &self.left_out else {
+            return Err(invalid(
+                "/left_out",
+                "is missing: a plan with a goal has it",
+            ));
+        };
+        let mut running = 0u64;
+        for (i, step) in self.steps.iter().enumerate() {
+            let at = format!("/steps/{i}");
+            let (Some(adds), Some(stated)) = (
+                step.adds_expected_freed_bytes,
+                step.running_expected_freed_bytes,
+            ) else {
+                return Err(invalid(
+                    at,
+                    "needs adds_expected_freed_bytes and running_expected_freed_bytes: the plan has a goal",
+                ));
+            };
+            running = running
+                .checked_add(adds)
+                .ok_or_else(|| invalid(format!("{at}/adds_expected_freed_bytes"), "overflows"))?;
+            if stated != running {
+                return Err(invalid(
+                    format!("{at}/running_expected_freed_bytes"),
+                    format!("is {stated} but the steps up to here add up to {running}"),
+                ));
+            }
+            if step.hit.expected_freed_bytes.is_none() {
+                return Err(invalid(
+                    format!("{at}/expected_freed_bytes"),
+                    "is null: a folder whose space is unknown cannot count towards a goal, so it is never a step",
+                ));
+            }
+        }
+        if self.totals.expected_freed_bytes != Some(running) {
+            return Err(invalid(
+                "/totals/expected_freed_bytes",
+                format!(
+                    "is {:?} but the steps add up to {running}",
+                    self.totals.expected_freed_bytes
+                ),
+            ));
+        }
+        check_plain_absolute("/goal/volume", &goal.volume)?;
+        if has_replacement(&goal.volume) {
+            return Err(invalid(
+                "/goal/volume",
+                "has U+FFFD in it: it may not be a real name",
+            ));
+        }
+        if goal.free_wanted_bytes == 0 {
+            return Err(invalid("/goal/free_wanted_bytes", "must be more than 0"));
+        }
+        if goal.free_now_bytes > goal.volume_total_bytes {
+            return Err(invalid(
+                "/goal/free_now_bytes",
+                "is more than the whole volume",
+            ));
+        }
+        let expect = |field: &str, stated: u64, right: u64| {
+            if stated == right {
+                Ok(())
+            } else {
+                Err(invalid(
+                    format!("/goal/{field}"),
+                    format!("is {stated} but the other numbers make it {right}"),
+                ))
+            }
+        };
+        expect(
+            "needed_bytes",
+            goal.needed_bytes,
+            goal.free_wanted_bytes.saturating_sub(goal.free_now_bytes),
+        )?;
+        let after = goal.free_now_bytes.saturating_add(running);
+        expect(
+            "expected_free_after_bytes",
+            goal.expected_free_after_bytes,
+            after,
+        )?;
+        expect(
+            "shortfall_bytes",
+            goal.shortfall_bytes,
+            goal.free_wanted_bytes.saturating_sub(after),
+        )?;
+        if goal.reached != (after >= goal.free_wanted_bytes) {
+            return Err(invalid(
+                "/goal/reached",
+                "does not say whether free space after the steps reaches the goal",
+            ));
+        }
+        if goal.needed_bytes == 0 && !self.steps.is_empty() {
+            return Err(invalid(
+                "/steps",
+                "the goal is already met: the plan must have no steps",
+            ));
+        }
+        // The plan stops at the goal: only the last step may be the one that
+        // reaches it.
+        if let Some((_, before_last)) = self.steps.split_last() {
+            for (i, step) in before_last.iter().enumerate() {
+                let reached_here = goal
+                    .free_now_bytes
+                    .saturating_add(step.running_expected_freed_bytes.unwrap_or(0))
+                    >= goal.free_wanted_bytes;
+                if reached_here {
+                    return Err(invalid(
+                        format!("/steps/{}", i + 1),
+                        "the goal was already reached by the step before: a plan stops at the goal",
+                    ));
+                }
+            }
+        }
+        if let Some(last) = self.steps.last() {
+            if last.adds_expected_freed_bytes == Some(0) {
+                return Err(invalid(
+                    format!("/steps/{}", self.steps.len() - 1),
+                    "the last step adds nothing: a step that adds nothing is not in the plan",
+                ));
+            }
+        }
+        let mut seen: HashSet<&str> = self.steps.iter().map(|s| s.hit.path.as_str()).collect();
+        let mut goal_reached_entries = 0usize;
+        for (i, entry) in left_out.iter().enumerate() {
+            let at = format!("/left_out/{i}");
+            Self::check_hit(&at, &entry.hit)?;
+            if entry.detail.is_empty() {
+                return Err(invalid(format!("{at}/detail"), "is empty"));
+            }
+            if !seen.insert(entry.hit.path.as_str()) {
+                return Err(invalid(
+                    format!("{at}/path"),
+                    format!("{:?} is in the plan twice", entry.hit.path),
+                ));
+            }
+            match entry.reason {
+                LeftOutReason::GoalReached => {
+                    goal_reached_entries += 1;
+                    if !goal.reached {
+                        return Err(invalid(
+                            format!("{at}/reason"),
+                            "goal_reached, but the plan does not reach the goal",
+                        ));
+                    }
+                    if entry.hit.expected_freed_bytes.is_none() {
+                        return Err(invalid(
+                            format!("{at}/expected_freed_bytes"),
+                            "is null: a folder with unknown space is `unknown_space`, not `goal_reached`",
+                        ));
+                    }
+                }
+                LeftOutReason::AddsNothing => {
+                    if entry.hit.expected_freed_bytes.is_none() {
+                        return Err(invalid(
+                            format!("{at}/expected_freed_bytes"),
+                            "is null: a folder with unknown space is `unknown_space`, not `adds_nothing`",
+                        ));
+                    }
+                }
+                LeftOutReason::UnknownSpace => {
+                    if entry.hit.expected_freed_bytes.is_some() {
+                        return Err(invalid(
+                            format!("{at}/expected_freed_bytes"),
+                            "is a number, but the reason is `unknown_space`",
+                        ));
+                    }
+                }
+                LeftOutReason::OtherVolume => {}
+            }
+        }
+        if goal_reached_entries == 0 && goal.left_out_expected_freed_bytes != 0 {
+            return Err(invalid(
+                "/goal/left_out_expected_freed_bytes",
+                "is more than 0 but nothing was left out for `goal_reached`",
+            ));
         }
         Ok(())
     }
@@ -695,6 +1157,10 @@ fn why(source: &PlanSource, hit: &CleanupHit) -> String {
             "matches the cleanup target `{}` in the snapshot; a tool rebuilds it (see evidence); no check kept it when the plan was made",
             hit.category
         ),
+        PlanSource::Walk { root, .. } => format!(
+            "found by looking in {root} when the plan was made, a cleanup target `{}`; a tool rebuilds it (see evidence); no check kept it when the plan was made",
+            hit.category
+        ),
         PlanSource::Paths {
             tool_cache: Some(tool),
             ..
@@ -703,6 +1169,23 @@ fn why(source: &PlanSource, hit: &CleanupHit) -> String {
         ),
         PlanSource::Paths { .. } => "named by the caller (--path or --paths-stdin0); a tool rebuilds it (see evidence); no check kept it when the plan was made".to_string(),
     }
+}
+
+/// Why a candidate is a step of a plan with a goal: what makes it a candidate,
+/// and what it adds towards the goal.
+fn goal_why(source: &PlanSource, hit: &CleanupHit, adds: u64) -> String {
+    let base = why(source, hit);
+    let alone = hit.expected_freed_bytes.unwrap_or(0);
+    let share = match adds.cmp(&alone) {
+        std::cmp::Ordering::Greater => {
+            "; it shares data (hard links or clones) with a step before it, so with that step gone it frees more than it does alone"
+        }
+        std::cmp::Ordering::Less => {
+            "; part of what it holds is shared with a step before it or a folder that stays, so it adds less than it frees alone"
+        }
+        std::cmp::Ordering::Equal => "",
+    };
+    format!("{base}; picked for the free-space goal: after the steps before it, it adds {adds} bytes{share}")
 }
 
 /// `expected_freed_bytes` is required (a number or `null`): serde reads a
@@ -719,6 +1202,13 @@ fn check_expected_freed_present(value: &Value) -> Result<(), PlanError> {
         for (i, step) in steps.iter().enumerate() {
             if step.get("expected_freed_bytes").is_none() {
                 return Err(missing(format!("/steps/{i}/expected_freed_bytes")));
+            }
+        }
+    }
+    if let Some(left_out) = value.get("left_out").and_then(Value::as_array) {
+        for (i, entry) in left_out.iter().enumerate() {
+            if entry.get("expected_freed_bytes").is_none() {
+                return Err(missing(format!("/left_out/{i}/expected_freed_bytes")));
             }
         }
     }
@@ -958,7 +1448,7 @@ mod tests {
             scanned_at: Some("2026-12-01T10:00:00Z".to_string()),
             scan_complete: Some(true),
             targets: vec!["node_modules".to_string()],
-            limit: 100,
+            limit: Some(100),
         }
     }
 
@@ -1462,7 +1952,7 @@ mod tests {
 
     /// Every object in `value` has exactly the keys its schema lists as
     /// `properties` (the value is a maximal example: every optional field set).
-    fn same_keys(value: &Value, schema: &Value, root: &Value, at: &str) {
+    fn same_keys(value: &Value, schema: &Value, root: &Value, at: &str, may_lack: &[&str]) {
         let schema = resolve(schema, root);
         match value {
             Value::Object(map) => {
@@ -1473,7 +1963,13 @@ mod tests {
                     .unwrap_or_else(|| panic!("{at}: the schema lists no properties"))
                     .keys()
                     .collect();
-                let found: std::collections::BTreeSet<&String> = map.keys().collect();
+                let mut found: std::collections::BTreeSet<&String> = map.keys().collect();
+                // Fields only a plan with a goal has, when the value is not one.
+                found.extend(
+                    listed.iter().filter(|k| {
+                        may_lack.contains(&k.as_str()) && !map.contains_key(k.as_str())
+                    }),
+                );
                 assert_eq!(
                     listed, found,
                     "{at}: schema properties and type fields differ"
@@ -1484,6 +1980,7 @@ mod tests {
                         &schema["properties"][key],
                         root,
                         &format!("{at}/{key}"),
+                        may_lack,
                     );
                 }
             }
@@ -1492,17 +1989,14 @@ mod tests {
                     .get("items")
                     .unwrap_or_else(|| panic!("{at}: the schema has no items"));
                 for (i, item) in items.iter().enumerate() {
-                    same_keys(item, sub, root, &format!("{at}/{i}"));
+                    same_keys(item, sub, root, &format!("{at}/{i}"), may_lack);
                 }
             }
             _ => {}
         }
     }
 
-    fn maximal(source: PlanSource) -> Plan {
-        let mut linked = hit("/home/me/alias/node_modules", 100, 1);
-        linked.link = Some("/home/me/alias".to_string());
-        linked.real_path = Some("/home/me/b/node_modules".to_string());
+    fn maximal_kept() -> Kept {
         let mut kept = Kept::new(
             "/home/me/bad\u{FFFD}/node_modules",
             KeepReason::Excluded,
@@ -1514,6 +2008,14 @@ mod tests {
         kept.pattern = Some("keepme".to_string());
         kept.source = Some("--exclude".to_string());
         kept.label = Some(Label::Unknown);
+        kept
+    }
+
+    fn maximal(source: PlanSource) -> Plan {
+        let mut linked = hit("/home/me/alias/node_modules", 100, 1);
+        linked.link = Some("/home/me/alias".to_string());
+        linked.real_path = Some("/home/me/b/node_modules".to_string());
+        let kept = maximal_kept();
         Plan::build(PlanParts {
             created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
             source,
@@ -1526,6 +2028,81 @@ mod tests {
         .unwrap()
     }
 
+    fn walk_source() -> PlanSource {
+        PlanSource::Walk {
+            root: "/home/me".to_string(),
+            targets: vec!["node_modules".to_string()],
+            entries_seen: 1234,
+            unreadable_folders: 7,
+            unreadable_examples: vec!["/home/me/locked".to_string()],
+        }
+    }
+
+    fn left_out(path: &str, reason: LeftOutReason, alone: Option<u64>) -> PlanLeftOut {
+        let mut h = hit(path, 10, 1);
+        h.expected_freed_bytes = alone;
+        // Every field set, as the schema test wants.
+        h.link = Some("/home/me/link".to_string());
+        h.real_path = Some(path.to_string());
+        PlanLeftOut {
+            hit: h,
+            reason,
+            detail: "because".to_string(),
+        }
+    }
+
+    /// Two steps (adds 100 and 50, running 100 and 150), 100 free of 1000,
+    /// 230 wanted: the second step reaches it (100 + 150 = 250).
+    fn goal_plan_with(source: PlanSource) -> Plan {
+        let mut a = hit("/home/me/a/node_modules", 500, 3);
+        a.expected_freed_bytes = Some(100);
+        a.link = Some("/home/me/a-link".to_string());
+        a.real_path = Some("/home/me/a/node_modules".to_string());
+        let mut b = hit("/home/me/alias/node_modules", 60, 1);
+        b.expected_freed_bytes = Some(50);
+        b.link = Some("/home/me/alias".to_string());
+        b.real_path = Some("/home/me/b/node_modules".to_string());
+        Plan::build_goal(GoalPlanParts {
+            created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
+            source,
+            exclusions: vec![("keepme".to_string(), "--exclude".to_string())],
+            hits: &[a, b],
+            adds: &[100, 50],
+            left_out: vec![
+                left_out(
+                    "/home/me/c/node_modules",
+                    LeftOutReason::GoalReached,
+                    Some(30),
+                ),
+                left_out(
+                    "/home/me/d/node_modules",
+                    LeftOutReason::AddsNothing,
+                    Some(0),
+                ),
+                left_out("/home/me/e/node_modules", LeftOutReason::UnknownSpace, None),
+                {
+                    let mut other =
+                        left_out("/mnt/x/node_modules", LeftOutReason::OtherVolume, Some(9));
+                    other.hit.link = Some("/home/me/mnt".to_string());
+                    other.hit.real_path = Some("/mnt/x/node_modules".to_string());
+                    other
+                },
+            ],
+            kept: &[maximal_kept()],
+            not_inspected: NotInspectedCount { own: 0, other: 1 },
+            free_wanted_bytes: 230,
+            volume: "/home/me".to_string(),
+            volume_total_bytes: 1000,
+            free_now_bytes: 100,
+            left_out_expected_freed_bytes: 30,
+        })
+        .unwrap()
+    }
+
+    fn goal_plan() -> Plan {
+        goal_plan_with(walk_source())
+    }
+
     #[test]
     fn schema_properties_are_exactly_the_fields_of_the_types() {
         let schema = schema();
@@ -1535,7 +2112,269 @@ mod tests {
         };
         for source in [snapshot_source(), paths] {
             let value = json_of(&maximal(source));
-            same_keys(&value, schema, schema, "");
+            let goal_only = [
+                "goal",
+                "left_out",
+                "adds_expected_freed_bytes",
+                "running_expected_freed_bytes",
+            ];
+            same_keys(&value, schema, schema, "", &goal_only);
+        }
+        // A plan with a goal has more fields, and the snapshot source has a
+        // `limit` only when there was one.
+        for source in [walk_source(), snapshot_source()] {
+            let value = json_of(&goal_plan_with(source));
+            same_keys(&value, schema, schema, "", &[]);
+        }
+    }
+
+    #[test]
+    fn a_goal_plan_has_the_numbers_of_its_steps() {
+        let plan = goal_plan();
+        let goal = plan.goal.as_ref().unwrap();
+        assert_eq!(goal.needed_bytes, 130);
+        assert_eq!(goal.expected_free_after_bytes, 250);
+        assert!(goal.reached);
+        assert_eq!(goal.shortfall_bytes, 0);
+        assert_eq!(plan.totals.expected_freed_bytes, Some(150));
+        let running: Vec<_> = plan
+            .steps
+            .iter()
+            .map(|s| s.running_expected_freed_bytes)
+            .collect();
+        assert_eq!(running, [Some(100), Some(150)]);
+        assert_eq!(plan.left_out.as_ref().unwrap().len(), 4);
+        let again = Plan::parse(plan.to_json_pretty().as_bytes()).unwrap();
+        assert_eq!(again, plan);
+    }
+
+    #[test]
+    fn a_goal_plan_that_falls_short_says_by_how_much() {
+        let mut a = hit("/a/node_modules", 500, 1);
+        a.expected_freed_bytes = Some(40);
+        let plan = Plan::build_goal(GoalPlanParts {
+            created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
+            source: walk_source(),
+            exclusions: vec![],
+            hits: &[a],
+            adds: &[40],
+            left_out: vec![],
+            kept: &[],
+            not_inspected: NotInspectedCount::default(),
+            free_wanted_bytes: 500,
+            volume: "/a".to_string(),
+            volume_total_bytes: 1000,
+            free_now_bytes: 100,
+            left_out_expected_freed_bytes: 0,
+        })
+        .unwrap();
+        let goal = plan.goal.unwrap();
+        assert!(!goal.reached);
+        assert_eq!(goal.shortfall_bytes, 360);
+        assert_eq!(goal.expected_free_after_bytes, 140);
+    }
+
+    #[test]
+    fn a_goal_that_is_already_met_has_no_steps_and_a_step_would_be_refused() {
+        let plan = Plan::build_goal(GoalPlanParts {
+            created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
+            source: walk_source(),
+            exclusions: vec![],
+            hits: &[],
+            adds: &[],
+            left_out: vec![left_out(
+                "/a/node_modules",
+                LeftOutReason::GoalReached,
+                Some(5),
+            )],
+            kept: &[],
+            not_inspected: NotInspectedCount::default(),
+            free_wanted_bytes: 50,
+            volume: "/a".to_string(),
+            volume_total_bytes: 1000,
+            free_now_bytes: 100,
+            left_out_expected_freed_bytes: 5,
+        })
+        .unwrap();
+        let goal = plan.goal.as_ref().unwrap();
+        assert!(goal.reached);
+        assert_eq!(goal.needed_bytes, 0);
+        let mut a = hit("/a/node_modules", 5, 1);
+        a.expected_freed_bytes = Some(5);
+        let err = Plan::build_goal(GoalPlanParts {
+            created_at: "2026-12-23T12:00:00Z".parse().unwrap(),
+            source: walk_source(),
+            exclusions: vec![],
+            hits: &[a],
+            adds: &[5],
+            left_out: vec![],
+            kept: &[],
+            not_inspected: NotInspectedCount::default(),
+            free_wanted_bytes: 50,
+            volume: "/a".to_string(),
+            volume_total_bytes: 1000,
+            free_now_bytes: 100,
+            left_out_expected_freed_bytes: 0,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("already met"), "{err}");
+    }
+
+    #[test]
+    fn the_reader_refuses_a_goal_plan_whose_numbers_do_not_fit() {
+        let good = json_of(&goal_plan());
+        assert!(parse_value(&good).is_ok());
+        type Change = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, Change, &str)> = vec![
+            (
+                "running sum",
+                Box::new(|v| v["steps"][1]["running_expected_freed_bytes"] = json!(151)),
+                "/steps/1/running_expected_freed_bytes",
+            ),
+            (
+                "total",
+                Box::new(|v| v["totals"]["expected_freed_bytes"] = json!(149)),
+                "/totals/expected_freed_bytes",
+            ),
+            (
+                "needed",
+                Box::new(|v| v["goal"]["needed_bytes"] = json!(129)),
+                "/goal/needed_bytes",
+            ),
+            (
+                "after",
+                Box::new(|v| v["goal"]["expected_free_after_bytes"] = json!(251)),
+                "/goal/expected_free_after_bytes",
+            ),
+            (
+                "shortfall",
+                Box::new(|v| v["goal"]["shortfall_bytes"] = json!(1)),
+                "/goal/shortfall_bytes",
+            ),
+            (
+                "reached",
+                Box::new(|v| v["goal"]["reached"] = json!(false)),
+                "/goal/reached",
+            ),
+            (
+                "wanted is zero",
+                Box::new(|v| v["goal"]["free_wanted_bytes"] = json!(0)),
+                "/goal/free_wanted_bytes",
+            ),
+            (
+                "free is more than the volume",
+                Box::new(|v| v["goal"]["free_now_bytes"] = json!(1001)),
+                "/goal/free_now_bytes",
+            ),
+            (
+                "no left_out",
+                Box::new(|v| {
+                    v.as_object_mut().unwrap().remove("left_out");
+                }),
+                "/left_out",
+            ),
+            (
+                "no adds",
+                Box::new(|v| {
+                    v["steps"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("adds_expected_freed_bytes");
+                }),
+                "/steps/0",
+            ),
+            (
+                "unknown step",
+                Box::new(|v| {
+                    v["steps"][0]["expected_freed_bytes"] = Value::Null;
+                    v["totals"]["expected_freed_bytes"] = Value::Null;
+                }),
+                "/steps/0/expected_freed_bytes",
+            ),
+            (
+                "unknown space with a number",
+                Box::new(|v| v["left_out"][2]["expected_freed_bytes"] = json!(3)),
+                "/left_out/2/expected_freed_bytes",
+            ),
+            (
+                "left out twice",
+                Box::new(|v| v["left_out"][1]["path"] = json!("/home/me/a/node_modules")),
+                "/left_out/1/path",
+            ),
+            (
+                "goal_reached with unknown space",
+                Box::new(|v| v["left_out"][0]["expected_freed_bytes"] = Value::Null),
+                "/left_out/0/expected_freed_bytes",
+            ),
+            (
+                "left-out amount without a left-out folder",
+                Box::new(|v| {
+                    let left = v["left_out"].as_array_mut().unwrap();
+                    left.remove(0);
+                }),
+                "/goal/left_out_expected_freed_bytes",
+            ),
+        ];
+        for (name, change, at) in cases {
+            let mut v = good.clone();
+            change(&mut v);
+            let err = parse_value(&v).expect_err(name);
+            assert!(err.to_string().contains(at), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_goal_plan_must_stop_at_the_goal_and_end_with_a_step_that_adds() {
+        // Step 1 alone already reaches the goal (100 + 100 >= 150).
+        let mut v = json_of(&goal_plan());
+        v["goal"]["free_wanted_bytes"] = json!(150);
+        v["goal"]["needed_bytes"] = json!(50);
+        let err = parse_value(&v).unwrap_err();
+        assert!(err.to_string().contains("stops at the goal"), "{err}");
+        // A last step that adds nothing.
+        let mut v = json_of(&goal_plan());
+        v["steps"][1]["adds_expected_freed_bytes"] = json!(0);
+        v["steps"][1]["running_expected_freed_bytes"] = json!(100);
+        v["totals"]["expected_freed_bytes"] = json!(100);
+        v["goal"]["expected_free_after_bytes"] = json!(200);
+        v["goal"]["free_wanted_bytes"] = json!(220);
+        v["goal"]["needed_bytes"] = json!(120);
+        v["goal"]["shortfall_bytes"] = json!(20);
+        v["goal"]["reached"] = json!(false);
+        let err = parse_value(&v).unwrap_err();
+        assert!(err.to_string().contains("adds nothing"), "{err}");
+    }
+
+    #[test]
+    fn a_plan_without_a_goal_has_nothing_of_one() {
+        let mut v = json_of(&sample());
+        v["left_out"] = json!([]);
+        assert!(parse_value(&v).is_err());
+        let mut v = json_of(&sample());
+        v["steps"][0]["adds_expected_freed_bytes"] = json!(1);
+        assert!(parse_value(&v).is_err());
+        // `cleanup --plan` output has no new fields at all.
+        let v = json_of(&sample());
+        assert!(v.get("goal").is_none() && v.get("left_out").is_none());
+        assert!(v["steps"][0].get("adds_expected_freed_bytes").is_none());
+    }
+
+    #[test]
+    fn left_out_reasons_are_the_schema_enum() {
+        let schema = schema();
+        let names: Vec<&str> = schema["$defs"]["LeftOut"]["properties"]["reason"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        let types: Vec<&str> = LeftOutReason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(names, types);
+        for reason in LeftOutReason::ALL {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                json!(reason.as_str())
+            );
         }
     }
 

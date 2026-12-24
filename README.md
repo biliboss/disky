@@ -86,6 +86,7 @@ disky find "*.log"                 # find by glob
 disky stats --physical             # totals
 disky list                         # snapshot IDs + sizes
 
+disky plan --free 30G                           # plan to get ~30 GiB FREE (deletes nothing)
 disky cleanup --snapshot @latest                # dry-run preview
 disky cleanup --target node_modules --apply --reversible   # → ~/.Trash
 ```
@@ -114,7 +115,9 @@ Every query command honours `--format`:
 Errors land on stderr as RFC 9457 problem details with stable `type` URIs.
 Exit codes: `0` ok · `1` generic · `2` usage · `3` io · `4` not-found ·
 `5` partial-scan · `6` lock-held · `7` low-space (`disky guard`: a state,
-not an error: stdout has the report, stderr stays empty).
+not an error: stdout has the report, stderr stays empty) · `8` out-of-reach
+(`disky plan --free`: the goal cannot be reached; the plan is on stdout, stderr
+stays empty).
 
 ### Composing commands
 

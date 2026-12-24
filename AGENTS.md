@@ -277,8 +277,11 @@ disky schema --plan > plan.schema.json                # for any validator
   `--apply` and `--reversible`; the file must not exist (a plan never replaces
   a file or follows a link, exit 3 otherwise; nothing is printed then);
   `--tool-cache uv|pnpm` with `--plan` is exit 2 (disky never removes those
-  caches, so there is nothing to plan). A future `disky plan --free 30G`
-  builds on `plan::Plan::build`.
+  caches, so there is nothing to plan). `disky plan --free 30G`
+  builds on it (`plan::Plan::build_goal`).
+- **Goal plans:** `disky plan --free` (next section) writes the same document
+  with a `goal`, `left_out` and per-step `adds_expected_freed_bytes` /
+  `running_expected_freed_bytes`; `cleanup --plan` files have none of them.
 - **Shape:** `kind:"plan"`, `format_version` (`MAJOR.MINOR`), `created_at`
   (RFC 3339 UTC), `disky_version`, `source` (`snapshot`: db path, scan root,
   `scanned_at`, targets, limit; or `paths`: what was named, `tool_cache`),
@@ -342,6 +345,192 @@ disky schema --plan > plan.schema.json                # for any validator
   (dev-dependency: a small pure-Rust validator, so the schema is judged by
   code that is not ours). Adding a field means adding it to the type, to the
   schema and to a test case; one of the tests fails if any of them is missing.
+
+## Plan with a goal (`disky plan --free SIZE`)
+
+"Get this volume near SIZE free." An ordered plan that deletes nothing; there
+is no `--apply` and no way to delete in this command. Code is
+`src/free_plan.rs` (choosing, text, `--out`) on top of `src/plan.rs` (the
+document), `src/find_targets.rs` (the look at the disk) and the same listing,
+checks and `disk_use::measure` as `cleanup`.
+
+```
+disky plan --free 30G                   # look in $HOME now, nothing stored
+disky plan --free 30G --root ~/work     # another folder (its volume is the goal's)
+disky plan --free 30G --snapshot @latest   # candidates from a snapshot
+disky plan --free 30G --out plan.json   # also write the JSON (never overwrites)
+disky plan --free 30G --format json     # the plan itself on stdout
+```
+
+- **`--free` is the free space WANTED**, not the amount to free: 637 MiB free
+  and `--free 30G` means about 29.4 GiB are needed. The help, the text and the
+  plan (`goal`: `free_wanted_bytes`, `free_now_bytes`, `needed_bytes`,
+  `expected_free_after_bytes`, `reached`, `shortfall_bytes`) all say so. Parsed
+  by `guard::parse_size` (units G, GiB, M, MiB, binary; no second parser; a
+  value that overflows is exit 2), free space read by `volume::probe`. Already
+  at or above the goal: empty plan, exit 0. A goal bigger than the whole volume
+  is out of reach and the text says so.
+- **Exit codes:** 0 = goal reached (or already met); **8 `out-of-reach`** =
+  the plan is still printed in full, with `goal.reached: false` and the
+  shortfall; stderr empty (a state like 7).
+- **The volume** is the one holding the folder searched (`--root`, default
+  `$HOME`) or the snapshot's scan root (on macOS `/` means
+  `/System/Volumes/Data`, where the files are). A candidate whose real path is
+  on another device (a volume mounted inside the folder; the walk enters it
+  like `disky scan`) is **never a step**: it is in `left_out` with reason
+  `other_volume`, its space not counted.
+- **Where candidates come from.** No flag: `find_targets::Searcher` walks the
+  folder now, reading folder names only (no `stat` per file, no database) and
+  keeping paths whose name is a cleanup target; it does not enter a candidate
+  that may be removed whole, `.git`, or what `cleanup` never touches
+  (`ALWAYS_SKIP_SUBSTRINGS`), and does not follow links. The paths go through
+  `cleanup_paths::list_paths_searching`, the same checks as `cleanup --path`.
+  **A candidate that is kept is searched inside**, so the walk finds what a
+  snapshot of the same tree finds: a person's `~/build`, `~/dist` or `~/target`
+  holding projects, a `node_modules` nobody can rebuild holding a nested one. The
+  rule is not a list of names: whatever the checks keep for a reason about the
+  folder itself (everything but `link_to_other_volume`, `path_is_link`,
+  `changed_since_listing`, `relative_path`:
+  `KeepReason::holds_for_everything_inside`) has its inside searched, and what is
+  found there goes through the same checks, to any depth. A folder that passes
+  (a step, or left out) is not entered: it is removed whole, and walking a big
+  `node_modules` or `target` is the cost to avoid. **The one difference from a
+  snapshot:** the snapshot also lists what is inside such a folder (`kept` as
+  `unknown_origin` for npm's nested `node_modules`, a `build` inside cargo's
+  `target`), the walk does not; `tests/plan_free.rs` compares steps, `left_out`
+  and `kept` of both on one tree full of traps and filters exactly that.
+  **Cost of the search (by level, one pool).** The listing works level by
+  level (`cleanup_paths::list_paths_searching`, `check_level`): the paths named
+  are one level, what searching the kept ones found is the next, and so on. Each
+  level runs the checks of `check_before_delete` in the same order, each over the
+  folders that passed the one before, so git is asked about a whole level in
+  batches of 64 per repository (`cleanup::git_findings`,
+  `unfinished_work_many`), as a snapshot listing asks, not once per folder; a
+  test holds a level to the answers of `check_before_delete` folder by folder.
+  A `Searcher` makes ONE thread pool for all its walks (a pool per walk started
+  a thread per CPU each time: 18 000 threads for one pnpm project), and a search
+  inside a kept folder reads up to 2 000 entries on the calling thread before it
+  uses the pool, since most hold a handful. A pnpm project with 1 500 nested
+  `node_modules` (Linux, dev build): 1.4 s → 0.14 s; 20 of them: 18–27 s →
+  2.8–3.1 s (the same plan from a snapshot: 2.2 s). What is left is the checks,
+  not git or the walk: about 40 `readlink` and 20 `stat` per candidate
+  (`keep::check` canonicalises each path), the same for a snapshot. Tests count
+  git calls (`cleanup_paths`: 70 folders found inside one kept folder are two
+  calls), never seconds. The text shows 3 examples per reason and "and N more
+  (all in the JSON plan)", so 1 500 kept folders are about 17 lines.
+  **Folders it could not read** (permission denied, an I/O error: on macOS
+  without Full Disk Access it is common) are counted: the `walk` source has
+  `unreadable_folders` and up to 5 `unreadable_examples` (path order), and the
+  text says that candidates there are missing and more space may be there than
+  the plan counts. A folder that vanished while walking is no error and no
+  count. A snapshot does not record what its scan could not read (`scan` skips
+  it silently, and was not changed), so a plan from a snapshot says so in one
+  line of text, not in the JSON. `--snapshot REF`: `cleanup::list` with **no
+  limit** (the `source.limit` field is absent). A snapshot's numbers are never
+  trusted: every `expected_freed_bytes` is measured when the plan is made
+  (`disk_use::measure`), so a folder that grew counts what it holds now and a
+  folder that is gone is reported as kept. The text says how old the snapshot is
+  (`scanned_at`). `.diskyignore` files and `--exclude` work as in `cleanup`.
+- **Choosing (`free_plan::select`).** Let R be the space still missing. What a
+  step gives is what it adds AFTER the steps before it ("marginal"), so the
+  steps add up to the total. Folders that share data (a hard link or an APFS
+  clone family between candidates, one folder inside another; see
+  `Measured::sharing_groups`) cannot be judged alone (two folders holding
+  clones of one file free about 0 and 0 alone, the whole file together), so they
+  form one **unit**; units share nothing, so what they give adds up. The rule:
+  1. a unit that frees nothing is left out (`adds_nothing`); a folder whose
+     space could not be measured is left out (`unknown_space`): an unknown
+     number never counts towards the goal;
+  2. while the goal is not reached: if some unit gives at least R, take the one
+     that gives the LEAST of those (tightest fit); else take the unit that gives
+     the MOST;
+  3. inside a unit, folders go in the order of what each frees alone, biggest
+     first, stopping at the first after which the goal is reached; a folder that
+     adds 0 itself but is needed (the first of two clones) is a step with
+     `adds_expected_freed_bytes: 0`; a trailing folder that adds nothing is left
+     out.
+  4. **Nothing is more than needed.** Then the steps are looked at once more in
+     a fixed order, the folder that frees the LEAST alone first (ties by path),
+     and each is dropped when the rest, counted again with
+     `disk_use::Removal` (adding and taking out one folder at a time, shared
+     files in mind; never by subtracting), still reaches the goal. A goal that
+     cannot be reached keeps its total: only a step that adds nothing to it goes.
+     What is dropped is `left_out`: `goal_reached`, or `adds_nothing` out of
+     reach. What stays is a set where removing any one folder loses the goal (or,
+     out of reach, space): only the last step reaches the goal, and a step that
+     adds 0 is needed by a later one, which is the only time the text says
+     "frees nothing alone: it shares data with the next steps". One pass is
+     enough because removing a folder never frees less. Without it, a unit
+     {b: 2 MB, m: 12 KiB sharing with b and p, p+q: links of one 4 MB file} for a
+     goal of 3 MB took all four folders (6 MB); p and q alone give 4 MB.
+  So: few and big steps first, the last no bigger than needed, none that a later
+  one made useless. It is greedy, not optimal (it does not search for the
+  cheapest subset), on purpose: a person can check it by reading the plan. Cost:
+  linear in the files of the folders (a unit of 2 000 folders hard-linked to one
+  cache file is chosen in about 10 ms in a debug build; `plan --free` over such
+  a tree end to end: 0.7 s). The "alone" number of a step
+  (`expected_freed_bytes`) is still there; `adds_expected_freed_bytes` and
+  `running_expected_freed_bytes` are the new ones.
+- **What is left out is visible.** `left_out` (count and space in the text;
+  full entries in the JSON) holds what passed every check and is not a step:
+  `goal_reached` (not needed; `goal.left_out_expected_freed_bytes` is what they
+  would add if they also went, measured as one set), `adds_nothing`,
+  `unknown_space`, `other_volume`. `kept` stays what a check refused (links,
+  exclusions, git, in use, unknown origin, ...), grouped by reason in the text.
+  Neither is in `totals`.
+- **A nearly full disk.** `disky plan` writes **nothing** unless `--out`: the
+  look at the folder is read only (verified with `strace`: no file opened for
+  writing), a snapshot is opened read only, git runs with `--no-optional-locks`,
+  and the process table is read. It needs no temporary file. Making a snapshot
+  (`disky scan`) does: a DuckDB file of about 200 bytes per file and folder
+  (measured: 186 000 entries, 36 MiB; the smallest file is 1.8 MiB), hundreds of
+  MB for a home folder: that is why no snapshot is made for you. `--out` is the
+  one write: if the volume of the file has less free space than the plan needs,
+  nothing is written and the error names the bytes needed (exit 3); a write that
+  fails half way removes what it wrote. Choose a file on another volume. The
+  tests run a plan as a process that may not write more than 1 KiB to a file
+  (`ulimit -f`, the nearest thing to a full disk an ordinary user can make: a
+  tmpfs/loop mount needs root, `unshare -Urm` is refused here) and check that
+  the plan still comes out, that `--out` leaves no file, and that the tree is
+  unchanged. A real ENOSPC is not tested.
+- **The plan format** (`src/plan.rs`, `schema/plan.schema.json`, still 1.0, not
+  released): optional `goal` and `left_out` (both or neither), per-step
+  `adds_expected_freed_bytes` and `running_expected_freed_bytes` (both present
+  exactly when there is a goal), a `walk` source `{root, targets,
+  entries_seen, unreadable_folders, unreadable_examples}`, `source.limit` optional. The reader checks: the running sums,
+  that `totals.expected_freed_bytes` is the last running sum, the goal
+  arithmetic (needed, after, shortfall, reached), that the plan stops at the
+  goal (only the last step may reach it; a goal already met has no steps), that
+  the last step adds something, that no step has unknown space, the left-out
+  reasons against their numbers. `cleanup --plan` output is byte-for-byte what
+  it was. The drift tests include a maximal goal plan.
+- **Still a plan is data, never permission**, and **an estimate, never a
+  promise** (APFS/Time Machine snapshots, open files, compression, Linux
+  reflinks are not seen); the text ends with both lines. Nothing applies a plan
+  in this crate.
+- **Test hook:** `DISKY_TEST_FREE_BYTES` (a number) makes `disky plan` believe
+  the volume has that much free space; only the tests use it, it changes what
+  the plan says is missing and nothing else. It is read only in a build with
+  debug assertions (`cargo build`, `cargo test`), never in a release binary
+  (`cargo install`, the tarballs): there it does nothing.
+- **Tests:** unit tests in `src/free_plan.rs` (the choice, against a model with
+  shared data; a property test on 3 000 random models: reached means taking any
+  one step away loses the goal, out of reach means every step adds to the total,
+  only the last step reaches the goal; 2 000 folders in one unit),
+  `src/find_targets.rs` (unreadable, vanished, a searched folder named like a
+  target), `src/plan.rs`, `src/disk_use.rs` (`sharing_groups`; `Removal` equals
+  counting the set again, 400 random sets with links, clones, folders inside
+  folders); `tests/plan_free.rs` runs the binary in throwaway folders:
+  goal reached exactly (+/- 1 byte), fewer steps than candidates, out of reach,
+  already reached, no candidates, hard-linked pair (chosen as a unit, first adds
+  about 0), a big file that stays through a link elsewhere, (macOS) cloned pair
+  and a mounted image as another volume, excluded/tracked/in-use/unknown origin
+  never steps, odd names, stale snapshot, a snapshot with 130 candidates (no
+  limit), bad and huge `--free`, `--out`, no `--apply`; every run compares a full
+  listing of the tree before and after, and every plan is checked with `boon`
+  and `Plan::parse`; the walk and a snapshot of one tree full of traps give the
+  same steps, `left_out` and `kept` (but for what is inside a candidate); an
+  unreadable folder is counted; a unit where two folders alone reach the goal.
 
 ## Guard (v0.12.0)
 
@@ -820,11 +1009,15 @@ Errors in machine mode are emitted to **stderr** as RFC 9457 problem details:
 (`https://disky.dev/errors/<slug>`) is the stable dispatch key — agents should
 match on `type`, not the localized `detail` string.
 
-**Exception: exit 7 (`low-space`) is a state, not an error.** `disky guard`
-prints its normal output on stdout (the `guard` record says `low: true`) and
-leaves stderr empty; there is no problem-details payload to match on. Dispatch
-on the exit code (or the `low` field), not on `type`. The `low-space` entry in
-`disky schema` carries `"state": true`.
+**Exception: exit 7 (`low-space`) and exit 8 (`out-of-reach`) are states, not
+errors.** `disky guard` prints its normal output on stdout (the `guard` record
+says `low: true`) and leaves stderr empty; `disky plan --free` prints the plan
+on stdout (`goal.reached` is `false`, `goal.shortfall_bytes` says by how much)
+and leaves stderr empty. There is no problem-details payload to match on.
+Dispatch on the exit code (or the `low` / `goal.reached` field), not on `type`.
+The two entries in `disky schema` carry `"state": true`. For `plan`, exit 0
+means the goal is reached or was already met; a script tells the two apart by
+`goal.needed_bytes == 0`.
 
 ### Exit code taxonomy
 
@@ -838,6 +1031,7 @@ on the exit code (or the `low` field), not on `type`. The `low-space` entry in
 | 5 | `partial-scan` | Scan reached EOF with skipped entries (reserved) |
 | 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
 | 7 | `low-space` | `disky guard`: free space is below the threshold. A state, not an error: nothing on stderr |
+| 8 | `out-of-reach` | `disky plan --free`: the goal cannot be reached with what disky may remove. A state, not an error: the plan is on stdout, nothing on stderr |
 
 ## Snapshots
 

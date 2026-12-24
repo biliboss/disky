@@ -106,6 +106,18 @@ fn commands() -> Value {
             "targets": TARGETS.iter().map(|(n, b)| json!({"name": n, "basenames": b})).collect::<Vec<_>>()
         },
         {
+            "name": "plan",
+            "args": {
+                "free": "size (--free SIZE, required; units G, GiB, M, MiB, binary): the free space WANTED on the volume, NOT the amount to free. With 637 MiB free and `--free 30G` the plan looks for about 29.4 GiB. Already at or above it: an empty plan, exit 0.",
+                "root": "path? (--root DIR): look in DIR for candidates right now, writing nothing (default $HOME). The volume that holds DIR is the volume of the goal. Conflicts with --snapshot.",
+                "snapshot": "@latest|<id>|<path>? (--snapshot REF): take the candidates from a snapshot instead; its scan root is the volume of the goal and the plan says how old it is. Read only. There is no limit: every candidate is accounted for. Every space number is measured now, not read from the snapshot.",
+                "target": "string[] (comma-separated, default all)",
+                "exclude": "string[] (repeatable --exclude PATTERN, this run only), same as cleanup; .diskyignore files are read as in cleanup",
+                "out": "path? (--out FILE): also write the plan (JSON) to FILE, which must not exist (never replaces a file or follows a link). The only thing `plan` writes: on a full disk choose a file on another volume; when the volume has less free space than the plan needs, nothing is written and the error says how many bytes it needs (exit 3)."
+            },
+            "output": "The plan itself (kind='plan', see `plan_schema`) with --format json; one line with ndjson; short text otherwise. There is no --apply and no way to delete: a plan is data, not permission. Candidates are the folders `cleanup` would list, through the same checks (links, exclusions, labels, git, processes); the volume is the one holding the folder searched or the snapshot's scan root, and a candidate on another volume is never a step: it is in `left_out` with reason `other_volume`. Steps are chosen by what each adds after the steps before it (hard links and APFS clones handled): the tightest single folder that reaches the goal, else the biggest first. `steps` are in the order to do them, each with `adds_expected_freed_bytes` and `running_expected_freed_bytes`; the plan stops at the goal. `left_out` holds what passed every check but is not a step (`goal_reached`, `adds_nothing`, `unknown_space`, `other_volume`); `kept` holds what a check refused. A folder whose space could not be measured never counts. `goal` says free_now, wanted, needed, expected_free_after, reached, shortfall. Exit 0: goal reached or already met. Exit 8: out of reach (the plan is still printed; stderr empty). An estimate, never a promise."
+        },
+        {
             "name": "guard",
             "args": { "threshold": "size? (e.g. 20G, 512MiB) — overrides the saved threshold for this run only; accepted by every guard command" },
             "output": "kind='guard' record {free_bytes:u64, total_bytes:u64, threshold_bytes:u64, low:bool}. Read-only. Exit 0 at or above the threshold, exit 7 (low-space, a state: stderr stays empty) below it. All guard commands: --format ndjson prints one bare record per line."
@@ -157,7 +169,7 @@ fn records() -> Value {
         "Scalar":     { "bytes": "u64", "files": "u64" },
         "Snapshot":   { "path": "string", "id": "string?", "bytes": "u64" },
         "CleanupHit":      { "category": "string", "path": "string", "bytes": "u64 (what the files claim; see the cleanup output)", "files": "u64", "expected_freed_bytes": "u64|null (freed if only this folder goes; null: could not be measured)", "label": "string (always 'rebuilt': only those are listed as records)", "rebuild_command": "string (what puts it back; text for people, never run by disky)", "evidence": "string (what was found on disk)", "link": "string? (outermost symlink on the way to path, same volume only)", "real_path": "string? (where path really is; present with link)" },
-        "Plan": { "note": "see `plan_schema` (JSON Schema, draft 2020-12) in this document or `disky schema --plan`. Top level: kind='plan', format_version (MAJOR.MINOR), created_at, disky_version, source, bytes_basis, exclusions, steps (CleanupHit + why), kept (Kept + path_lossy), not_inspected, totals {steps, files, bytes, expected_freed_bytes}." },
+        "Plan": { "note": "see `plan_schema` (JSON Schema, draft 2020-12) in this document or `disky schema --plan`. Top level: kind='plan', format_version (MAJOR.MINOR), created_at, disky_version, source (a walk source also says unreadable_folders and unreadable_examples: folders it could not read), bytes_basis, goal? and left_out? (both or neither: only `disky plan --free` writes them), exclusions, steps (CleanupHit + why; with a goal also adds_expected_freed_bytes and running_expected_freed_bytes), kept (Kept + path_lossy), not_inspected, totals {steps, files, bytes, expected_freed_bytes}." },
         "NotInspectedCount": { "own": "u64 (processes of the current user that refused inspection)", "other": "u64 (other users' processes that refused; also counts ones whose owner is unknown)" },
         "Kept":            { "path": "string", "reason": "link_to_other_volume|path_is_link|unresolvable|changed_since_listing|relative_path|excluded|in_use|in_use_unknown|git_tracked|git_unknown|unknown_origin|not_rebuildable", "detail": "string (for in_use: names up to 3 processes with pid, then 'and N more'; for unknown_origin: what was looked for)", "label": "string? (unknown_origin: 'unknown'; not_rebuildable: 'gone_for_ever')", "link": "string? (the symlink on the way to path)", "real_path": "string? (where path really is)", "volume": "string? (mount point of the volume holding real_path)", "pattern": "string? (excluded: the pattern as written)", "source": "string? (excluded: the .diskyignore file, or --exclude)" },
         "CategorySummary": { "category": "string", "paths": "u64", "bytes": "u64", "files": "u64", "expected_freed_bytes": "u64|null (freed if all the folders of the category go)" },
@@ -194,8 +206,8 @@ mod tests {
             .iter()
             .map(|e| e["code"].as_i64().unwrap())
             .collect();
-        // ExitCode 0..=7 inclusive
-        for c in 0..=7 {
+        // ExitCode 0..=8 inclusive
+        for c in 0..=8 {
             assert!(codes.contains(&c), "missing error code {} in schema", c);
         }
     }
@@ -243,6 +255,7 @@ fn errors() -> Value {
         { "code": 4, "slug": "not-found",    "type": "https://disky.dev/errors/not-found",    "retryable": false },
         { "code": 5, "slug": "partial-scan", "type": "https://disky.dev/errors/partial-scan", "retryable": false },
         { "code": 6, "slug": "lock-held",    "type": "https://disky.dev/errors/lock-held",    "retryable": true  },
-        { "code": 7, "slug": "low-space",    "type": "https://disky.dev/errors/low-space",    "retryable": false, "state": true, "note": "a state, not an error: `disky guard` prints its output on stdout and leaves stderr empty (no problem-details payload); dispatch on the exit code or the guard record's `low` field" }
+        { "code": 7, "slug": "low-space",    "type": "https://disky.dev/errors/low-space",    "retryable": false, "state": true, "note": "a state, not an error: `disky guard` prints its output on stdout and leaves stderr empty (no problem-details payload); dispatch on the exit code or the guard record's `low` field" },
+        { "code": 8, "slug": "out-of-reach", "type": "https://disky.dev/errors/out-of-reach", "retryable": false, "state": true, "note": "a state, not an error: `disky plan --free` prints the plan on stdout (goal.reached is false, goal.shortfall_bytes says by how much) and leaves stderr empty. Exit 0 means the goal is reached by the plan or already met; 8 means it is not reachable with what disky may remove." }
     ])
 }

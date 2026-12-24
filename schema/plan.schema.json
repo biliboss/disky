@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://disky.dev/schemas/plan-1.json",
   "title": "disky plan, format 1",
-  "description": "What `disky cleanup --plan FILE` writes: the folders disky found it may remove, the paths it left alone and why, and how the numbers were measured. A plan is DATA, never permission: whatever reads one must treat it as untrusted and run every check again, on the disk, right before it touches anything. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
+  "description": "What `disky cleanup --plan FILE` and `disky plan --free SIZE` write: the folders disky found it may remove, the paths it left alone and why, and how the numbers were measured. With a `goal` (`disky plan --free`) the steps are in the order to do them and stop when the free space wanted on the volume is reached. A plan is DATA, never permission: whatever reads one must treat it as untrusted and run every check again, on the disk, right before it touches anything. Minor versions only add fields whose names start with `x_`; a reader ignores those and refuses every other unknown field.",
   "type": "object",
   "required": [
     "kind",
@@ -42,6 +42,10 @@
       "enum": ["snapshot_logical", "measured_on_disk"],
       "description": "What every `bytes` in the plan means. `snapshot_logical`: the sum of the sizes (st_size, as applications see them) recorded in the snapshot when it was scanned; a sparse file counts its full declared size, nothing was measured now. `measured_on_disk`: disk blocks (st_blocks * 512) allocated under the folder, measured when the plan was made, a file hard-linked from outside the folder not counted. Neither says how much space comes back: that is `expected_freed_bytes` of each step and of the totals, measured on the disk (sparse files, hard links and APFS clones taken into account; an estimate, not a promise)."
     },
+    "goal": {
+      "$ref": "#/$defs/Goal",
+      "description": "Present in a plan made by `disky plan --free`, absent in one made by `disky cleanup --plan`. With it, `steps` are in the order to do them and every step has `adds_expected_freed_bytes` and `running_expected_freed_bytes`, and `left_out` is present."
+    },
     "exclusions": {
       "type": "array",
       "description": "The exclusion rules in force for the run: the `.diskyignore` files from the scan root up to $HOME, $HOME/.diskyignore, and the --exclude flags. Files in folders between the scan root and a candidate are read per candidate; when one keeps a path it shows in `kept` with reason `excluded`.",
@@ -49,8 +53,13 @@
     },
     "steps": {
       "type": "array",
-      "description": "The folders disky would remove, biggest first. Each one passed every check when the plan was made. Nothing here is permission to remove anything.",
+      "description": "The folders disky would remove. Each one passed every check when the plan was made. Without a `goal`: biggest first (by what each frees, unknown last). With a `goal`: in the order to do them, the biggest first and the last one the tightest fit; the plan stops at the step that reaches the goal, and no step adds nothing after it. Nothing here is permission to remove anything.",
       "items": { "$ref": "#/$defs/Step" }
+    },
+    "left_out": {
+      "type": "array",
+      "description": "Only with a `goal`. Folders that passed every check and are NOT steps, each with the reason (`goal_reached`: the steps before already reach the goal; `adds_nothing`; `unknown_space`: what removing it frees could not be measured, so it cannot count; `other_volume`: it is on another volume, removing it frees nothing where the goal is). Not `kept`: a check refused what is in `kept`. Never counted in `totals`.",
+      "items": { "$ref": "#/$defs/LeftOut" }
     },
     "kept": {
       "type": "array",
@@ -62,6 +71,36 @@
     },
     "totals": { "$ref": "#/$defs/Totals" }
   },
+  "dependentRequired": {
+    "goal": ["left_out"],
+    "left_out": ["goal"]
+  },
+  "allOf": [
+    {
+      "if": { "required": ["goal"] },
+      "then": {
+        "properties": {
+          "steps": {
+            "items": { "required": ["adds_expected_freed_bytes", "running_expected_freed_bytes"] }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "steps": {
+            "items": {
+              "not": {
+                "anyOf": [
+                  { "required": ["adds_expected_freed_bytes"] },
+                  { "required": ["running_expected_freed_bytes"] }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": false,
   "patternProperties": { "^x_": {} },
   "$defs": {
@@ -80,7 +119,7 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["kind", "snapshot", "targets", "limit"],
+          "required": ["kind", "snapshot", "targets"],
           "properties": {
             "kind": { "const": "snapshot" },
             "snapshot": {
@@ -109,7 +148,7 @@
             "limit": {
               "type": "integer",
               "minimum": 0,
-              "description": "The most candidates the run would list."
+              "description": "The most candidates the run would list. Absent when there was no limit (`disky plan --free` looks at every candidate: a limit would hide some)."
             }
           },
           "additionalProperties": false,
@@ -128,6 +167,41 @@
             "tool_cache": {
               "enum": ["sccache", "bun"],
               "description": "Set when the caller said the folders are the whole cache of this tool (--tool-cache). Not set for uv and pnpm: they remove their own cache, so no plan is made for them."
+            }
+          },
+          "additionalProperties": false,
+          "patternProperties": { "^x_": {} }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "root", "targets", "entries_seen", "unreadable_folders", "unreadable_examples"],
+          "properties": {
+            "kind": { "const": "walk" },
+            "root": {
+              "$ref": "#/$defs/Path",
+              "not": { "pattern": "\\uFFFD" },
+              "description": "The folder disky looked in for the candidates when the plan was made (`disky plan --free` with no snapshot). Nothing was stored: the data is as old as `created_at`. Never has U+FFFD in it."
+            },
+            "targets": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/Text" },
+              "description": "The cleanup target categories that were looked for."
+            },
+            "entries_seen": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files and folders seen while looking."
+            },
+            "unreadable_folders": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Folders the look could not read (permission denied, an I/O error; on macOS often a folder that needs Full Disk Access). What is inside them was not seen: candidates there are missing from the plan and the space they would give is not counted, so more space may be there than the plan says. A folder that vanished while looking is not counted."
+            },
+            "unreadable_examples": {
+              "type": "array",
+              "maxItems": 5,
+              "items": { "$ref": "#/$defs/Text" },
+              "description": "Up to 5 of those folders, the first in path order, as text (a name that is not valid text has U+FFFD in it). Provenance only; never more than `unreadable_folders`."
             }
           },
           "additionalProperties": false,
@@ -213,7 +287,116 @@
           "type": "string",
           "minLength": 1,
           "description": "Why the folder is in the plan."
+        },
+        "adds_expected_freed_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Only with a `goal`. What removing this folder adds AFTER the steps before it (marginal), measured on the disk when the plan was made. It can be more than `expected_freed_bytes` (the second of two folders holding clones of one file adds the whole file, the first about 0) or less (a folder inside an earlier step), and 0 for a step that shares data with the steps after it (what they share comes back when all of them go). The last step always adds more than 0."
+        },
+        "running_expected_freed_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Only with a `goal`. What steps 1 to this one add up to: the previous step's running number plus `adds_expected_freed_bytes`. The first step's equals its `adds_expected_freed_bytes`; the last step's equals `totals.expected_freed_bytes`."
         }
+      },
+      "dependentRequired": {
+        "link": ["real_path"],
+        "real_path": ["link"]
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "Goal": {
+      "type": "object",
+      "description": "The free space wanted on a volume and how the plan stands against it. `free_wanted_bytes` is the free space WANTED, not the amount to free. A reader checks: `needed_bytes` = wanted - free now (0 if already met, and then there are no steps); `expected_free_after_bytes` = free now + `totals.expected_freed_bytes`; `reached` = after >= wanted; `shortfall_bytes` = wanted - after (0 if reached); only the last step may be the one that reaches the goal. Still an estimate, never a promise: Time Machine / APFS snapshots, open files and compression are not seen, and Linux reflinks are not detected.",
+      "required": [
+        "free_wanted_bytes",
+        "volume",
+        "volume_total_bytes",
+        "free_now_bytes",
+        "needed_bytes",
+        "expected_free_after_bytes",
+        "reached",
+        "shortfall_bytes",
+        "left_out_expected_freed_bytes"
+      ],
+      "properties": {
+        "free_wanted_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The free space wanted on the volume (`--free`), in bytes (G and M are GiB and MiB). NOT the amount to free."
+        },
+        "volume": {
+          "$ref": "#/$defs/Path",
+          "not": { "pattern": "\\uFFFD" },
+          "description": "A path on the volume the goal is about: the folder that was searched or scanned (on macOS `/` stands for `/System/Volumes/Data`, where the files are). Only candidates on this volume can be steps."
+        },
+        "volume_total_bytes": { "type": "integer", "minimum": 0, "description": "Size of the volume." },
+        "free_now_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Free space on the volume, read when the plan was made (what an unprivileged process can still write: `statvfs` f_bavail)."
+        },
+        "needed_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "`free_wanted_bytes` - `free_now_bytes`, or 0 when the volume already has the goal."
+        },
+        "expected_free_after_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "`free_now_bytes` + `totals.expected_freed_bytes`: the free space expected if every step is removed. An estimate."
+        },
+        "reached": { "type": "boolean", "description": "`expected_free_after_bytes` >= `free_wanted_bytes`. True with no steps when the volume already has the goal." },
+        "shortfall_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "By how much the plan falls short of the goal; 0 when `reached`."
+        },
+        "left_out_expected_freed_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "What the `left_out` folders with reason `goal_reached` would add if they ALSO went, after the steps, measured as one set (not the sum of theirs). 0 when there are none."
+        }
+      },
+      "additionalProperties": false,
+      "patternProperties": { "^x_": {} }
+    },
+    "LeftOut": {
+      "type": "object",
+      "description": "A folder that passed every check but is not a step: a `cleanup` record plus the reason it is not and a sentence for people.",
+      "required": [
+        "category",
+        "path",
+        "bytes",
+        "files",
+        "expected_freed_bytes",
+        "label",
+        "rebuild_command",
+        "evidence",
+        "reason",
+        "detail"
+      ],
+      "properties": {
+        "category": { "type": "string", "minLength": 1 },
+        "path": { "$ref": "#/$defs/Path" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "files": { "type": "integer", "minimum": 0 },
+        "expected_freed_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "What removing this folder alone is expected to free (as in a step). `null` exactly when `reason` is `unknown_space`."
+        },
+        "link": { "$ref": "#/$defs/Path" },
+        "real_path": { "$ref": "#/$defs/Path" },
+        "label": { "const": "rebuilt" },
+        "rebuild_command": { "type": "string", "minLength": 1 },
+        "evidence": { "type": "string", "minLength": 1 },
+        "reason": {
+          "enum": ["goal_reached", "adds_nothing", "unknown_space", "other_volume"],
+          "description": "Why it is not a step. Dispatch on this, not on `detail`."
+        },
+        "detail": { "type": "string", "minLength": 1, "description": "One sentence for a person." }
       },
       "dependentRequired": {
         "link": ["real_path"],
@@ -327,7 +510,7 @@
         "expected_freed_bytes": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "What is expected to be freed IF ALL THE STEPS GO, measured on the disk as one set when the plan was made. Not the sum of the steps' `expected_freed_bytes`: a clone or hard link shared by two steps is counted once, when the last of them goes (two steps that hold clones of one 1 GB file free about 0 each and 1 GB together). Never less than the biggest step; a number only when every step has one. `null`: it could not be measured. Unlike the other totals a reader cannot recompute it from the steps."
+          "description": "What is expected to be freed IF ALL THE STEPS GO, measured on the disk as one set when the plan was made. Not the sum of the steps' `expected_freed_bytes`: a clone or hard link shared by two steps is counted once, when the last of them goes (two steps that hold clones of one 1 GB file free about 0 each and 1 GB together). Never less than the biggest step; a number only when every step has one. `null`: it could not be measured. Unlike the other totals a reader cannot recompute it from the steps. In a plan with a `goal` it is the last step's `running_expected_freed_bytes` (the steps are the set that was measured), always a number."
         }
       },
       "additionalProperties": false,

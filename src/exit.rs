@@ -13,6 +13,7 @@ pub enum ExitCode {
     PartialScan = 5,
     LockHeld = 6,
     LowSpace = 7,
+    OutOfReach = 8,
 }
 
 impl ExitCode {
@@ -27,6 +28,7 @@ impl ExitCode {
             ExitCode::PartialScan => "partial-scan",
             ExitCode::LockHeld => "lock-held",
             ExitCode::LowSpace => "low-space",
+            ExitCode::OutOfReach => "out-of-reach",
         }
     }
 }
@@ -84,6 +86,12 @@ impl DiskyError {
         Self::new(ExitCode::LowSpace, "low space", detail)
     }
 
+    /// `disky plan --free`: the goal cannot be reached with what disky may
+    /// remove. A state, like [`DiskyError::low_space`]: the plan is printed.
+    pub fn out_of_reach(detail: impl Into<String>) -> Self {
+        Self::new(ExitCode::OutOfReach, "goal out of reach", detail)
+    }
+
     pub fn generic(detail: impl Into<String>) -> Self {
         Self::new(ExitCode::Generic, "error", detail)
     }
@@ -113,6 +121,8 @@ mod tests {
         assert_eq!(ExitCode::PartialScan.slug(), "partial-scan");
         assert_eq!(ExitCode::LockHeld.slug(), "lock-held");
         assert_eq!(ExitCode::LowSpace.slug(), "low-space");
+        assert_eq!(ExitCode::OutOfReach.slug(), "out-of-reach");
+        assert_eq!(ExitCode::OutOfReach as i32, 8);
     }
 
     #[test]

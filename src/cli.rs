@@ -219,6 +219,44 @@ pub enum Command {
         plan: Option<String>,
     },
 
+    /// Plan how to get a volume to a free-space goal: `disky plan --free 30G`
+    /// means "I want about 30 GiB FREE on this volume" (the free space wanted,
+    /// NOT the amount to free). Prints the folders to remove, in order, with
+    /// the space each adds, stopping at the goal, what was left alone and why,
+    /// and by how much the goal is missed if it cannot be reached. Deletes
+    /// nothing and has no `--apply`. Exit 0: goal reached (or already met);
+    /// exit 8: out of reach (the plan is still printed).
+    Plan {
+        /// Free space WANTED on the volume, like `30G` or `512MiB` (units G,
+        /// GiB, M, MiB; G and M are binary). Not the amount to free: with 5 GiB
+        /// free and `--free 30G` the plan looks for about 25 GiB.
+        #[arg(long, value_name = "SIZE")]
+        free: String,
+        /// Folder to look in for candidates, right now, storing nothing (the
+        /// volume that holds it is the volume of the goal). Default: $HOME.
+        /// Writes nothing, so it works on a nearly full disk.
+        #[arg(long, value_name = "DIR", conflicts_with = "snapshot")]
+        root: Option<String>,
+        /// Take the candidates from a snapshot instead (@latest, an ID or a
+        /// path); its scan root is the volume of the goal. The plan says how
+        /// old it is. Every space number is still measured now.
+        #[arg(short, long, value_name = "REF", help = SNAPSHOT_HELP)]
+        snapshot: Option<String>,
+        /// Comma-separated target categories (default: all known)
+        #[arg(short, long, value_delimiter = ',')]
+        target: Vec<String>,
+        /// Leave alone a folder whose name contains PATTERN, or a folder
+        /// given as an absolute path or `~/…`, for this run only. Same syntax
+        /// as a `.diskyignore` line. Repeat the flag for more.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Also write the plan to FILE as JSON. The file must not exist yet
+        /// (a plan never replaces a file or follows a link). On a full disk,
+        /// choose a file on another volume. See `disky schema --plan`.
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+    },
+
     /// Keep free disk space above a threshold. With no subcommand, show the
     /// state: `free 10.6 / 228 GiB · LOW`. Exit 0 at or above the threshold,
     /// exit 7 below it. Read-only: it never deletes.

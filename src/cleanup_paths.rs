@@ -18,8 +18,9 @@
 //! folder is removed, so the number a hook prints is what was freed.
 
 use crate::cleanup::{
-    check_before_delete, check_before_delete_measuring, measure_hits, sort_hits, CleanupHit,
-    Expected, FreshCheck, Listing, NotInspectedCount, Origin, TARGETS,
+    check_before_delete_measuring, check_rules_and_label, checked_path, git_findings, measure_hits,
+    sort_hits_with_positions, unfinished_work_many, CleanupHit, Expected, FreshCheck, Listing,
+    ListingMeasure, NotInspectedCount, Origin, TARGETS,
 };
 use crate::disk_use::{self, FolderUse};
 use crate::git_check::GitCheck;
@@ -30,7 +31,7 @@ use crate::rebuild::{Label, Rebuild, Verdict};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The whole cache of a tool that fills it again by itself. These folders have
 /// no lockfile beside them for [`crate::rebuild`] to find, so the caller names
@@ -193,42 +194,33 @@ fn measured(path: &str, usage: io::Result<FolderUse>) -> Result<FolderUse, Kept>
     })
 }
 
-/// Run the checks on every path, nothing removed. A path that passes is a
-/// candidate (`hits`, biggest first, with the bytes it frees); one that does
-/// not is in `kept` with the reason. The process table is read once, only if a
-/// path got that far.
-pub fn list_paths(
-    paths: &[String],
+/// One folder of a level: a candidate that passed, or why it was kept, and
+/// whether its inside is worth searching (the reason is about the folder itself,
+/// not about where it is).
+type LevelVerdict = Result<CleanupHit, (Kept, bool)>;
+
+/// Every check of [`check_before_delete`] on all of `level`, in the same order,
+/// each check over the folders that passed the one before: the links, then the
+/// ignore files and the label (a few `stat` calls each), then git for the
+/// whole level at once, then what git neither tracks nor ignores for the
+/// `build` and `dist` among them, then the processes. The answers come in the
+/// order of `level`.
+// `Kept` is the whole answer, returned once per folder: boxing it adds noise.
+#[allow(clippy::result_large_err)]
+fn check_level(
+    level: &[String],
     origin: Origin,
     rules: &Exclusions,
-    take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
+    usage: &dyn Fn(&Path) -> Usage,
     git: &GitCheck,
-) -> Listing {
-    let mut listing = Listing {
-        hits: Vec::new(),
-        kept: Vec::new(),
-        not_inspected: NotInspectedCount::default(),
-        expected: Expected::default(),
-    };
-    let taken: RefCell<Option<Result<ProcessSnapshot, SnapshotError>>> = RefCell::new(None);
-    let usage = |dir: &Path| -> Usage {
-        let mut taken = taken.borrow_mut();
-        match taken.get_or_insert_with(take_snapshot) {
-            Ok(snapshot) => snapshot.check(dir),
-            Err(e) => Usage::Unknown(e.reason.clone()),
-        }
-    };
-    let mut seen: Vec<&str> = Vec::new();
-    let mut candidates: Vec<CleanupHit> = Vec::new();
-    for path in paths {
-        let path = path.as_str();
-        if seen.contains(&path) {
-            continue;
-        }
-        seen.push(path);
+) -> Vec<LevelVerdict> {
+    let mut verdicts: Vec<Option<LevelVerdict>> = (0..level.len()).map(|_| None).collect();
+    // Passed so far: (position in `level`, the folder).
+    let mut alive: Vec<(usize, CleanupHit)> = Vec::new();
+    for (i, path) in level.iter().enumerate() {
         let mut hit = CleanupHit {
             category: category_of(Path::new(path), origin),
-            path: path.to_string(),
+            path: path.clone(),
             bytes: 0,
             files: 0,
             expected_freed_bytes: None,
@@ -244,18 +236,131 @@ pub fn list_paths(
                 }
             }
             Checked::Keep(kept) => {
-                listing.kept.push(kept);
+                verdicts[i] = Some(Err((kept, false)));
                 continue;
             }
         }
-        match check_before_delete(&hit, origin, rules, &usage, git) {
+        match check_rules_and_label(&hit, origin, rules) {
+            Ok(rebuilt) => {
+                hit.rebuild = rebuilt;
+                alive.push((i, hit));
+            }
             Err(kept) => {
-                listing.kept.push(kept);
-                continue;
+                let search = !kept.reason.holds_for_everything_inside();
+                verdicts[i] = Some(Err((kept, search)));
             }
-            Ok(rebuilt) => hit.rebuild = rebuilt,
         }
-        candidates.push(hit);
+    }
+    let keep_for = |verdicts: &mut Vec<Option<LevelVerdict>>, i: usize, kept: Kept| {
+        let search = !kept.reason.holds_for_everything_inside();
+        verdicts[i] = Some(Err((kept, search)));
+    };
+    let findings = git_findings(
+        origin,
+        git,
+        &alive
+            .iter()
+            .map(|(_, hit)| PathBuf::from(checked_path(hit)))
+            .collect::<Vec<_>>(),
+    );
+    let mut after_git: Vec<(usize, CleanupHit)> = Vec::new();
+    for ((i, hit), finding) in alive.into_iter().zip(findings) {
+        match keep::from_git(&hit.path, finding) {
+            Some(kept) => keep_for(&mut verdicts, i, kept),
+            None => after_git.push((i, hit)),
+        }
+    }
+    let unfinished =
+        unfinished_work_many(&after_git.iter().map(|(_, h)| h).collect::<Vec<_>>(), git);
+    for ((i, hit), kept) in after_git.into_iter().zip(unfinished) {
+        match kept {
+            Some(kept) => keep_for(&mut verdicts, i, kept),
+            None => match keep::from_usage(&hit.path, usage(Path::new(checked_path(&hit)))) {
+                Some(kept) => keep_for(&mut verdicts, i, kept),
+                None => verdicts[i] = Some(Ok(hit)),
+            },
+        }
+    }
+    verdicts
+        .into_iter()
+        .map(|v| v.expect("every folder got a verdict"))
+        .collect()
+}
+
+/// Run the checks on every path, nothing removed. A path that passes is a
+/// candidate (`hits`, biggest first, with the bytes it frees); one that does
+/// not is in `kept` with the reason. The process table is read once, only if a
+/// path got that far.
+pub fn list_paths(
+    paths: &[String],
+    origin: Origin,
+    rules: &Exclusions,
+    take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
+    git: &GitCheck,
+) -> Listing {
+    list_paths_searching(paths, origin, rules, take_snapshot, git, &|_| Vec::new())
+}
+
+/// [`list_paths`], and a path that is kept for a reason about the folder itself
+/// ([`KeepReason::holds_for_everything_inside`] is false) is searched: what
+/// `search_inside` returns for it (candidates strictly inside, which the caller
+/// found by name) goes through the same checks, and so on until nothing new
+/// comes up. A folder that is kept because of where it is (a link) is not.
+pub fn list_paths_searching(
+    paths: &[String],
+    origin: Origin,
+    rules: &Exclusions,
+    take_snapshot: &dyn Fn() -> Result<ProcessSnapshot, SnapshotError>,
+    git: &GitCheck,
+    search_inside: &dyn Fn(&str) -> Vec<String>,
+) -> Listing {
+    let mut listing = Listing {
+        hits: Vec::new(),
+        kept: Vec::new(),
+        not_inspected: NotInspectedCount::default(),
+        expected: Expected::default(),
+        measure: None,
+    };
+    let taken: RefCell<Option<Result<ProcessSnapshot, SnapshotError>>> = RefCell::new(None);
+    let usage = |dir: &Path| -> Usage {
+        let mut taken = taken.borrow_mut();
+        match taken.get_or_insert_with(take_snapshot) {
+            Ok(snapshot) => snapshot.check(dir),
+            Err(e) => Usage::Unknown(e.reason.clone()),
+        }
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut level: Vec<String> = Vec::new();
+    for path in paths {
+        if seen.insert(path.clone()) {
+            level.push(path.clone());
+        }
+    }
+    let mut candidates: Vec<CleanupHit> = Vec::new();
+    // Level by level: the paths named, then what searching the kept ones found,
+    // then what searching THOSE found. Each level is checked as a whole, so git
+    // is asked about a repository's folders in a few calls (as a snapshot
+    // listing does) and not once per folder, while every folder still gets the
+    // same checks in the same order, and the first that keeps it ends it.
+    while !level.is_empty() {
+        let verdicts = check_level(&level, origin, rules, &usage, git);
+        let mut next: Vec<String> = Vec::new();
+        for (path, verdict) in level.iter().zip(verdicts) {
+            match verdict {
+                Ok(hit) => candidates.push(hit),
+                Err((kept, search)) => {
+                    if search {
+                        for found in search_inside(path) {
+                            if seen.insert(found.clone()) {
+                                next.push(found);
+                            }
+                        }
+                    }
+                    listing.kept.push(kept);
+                }
+            }
+        }
+        level = next;
     }
     // Measured once, as one set, after the checks: a folder that was kept is
     // never measured, and a clone or hard link shared by two candidates is
@@ -278,7 +383,12 @@ pub fn list_paths(
     if let Some(Ok(snapshot)) = taken.borrow().as_ref() {
         listing.not_inspected = NotInspectedCount::of(snapshot);
     }
-    sort_hits(&mut listing.hits);
+    let (hits, position) = sort_hits_with_positions(std::mem::take(&mut listing.hits), position);
+    listing.hits = hits;
+    listing.measure = Some(ListingMeasure {
+        measured: std::sync::Arc::new(measure),
+        position,
+    });
     listing
 }
 
@@ -396,6 +506,7 @@ pub fn apply_paths(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::cleanup::check_before_delete;
     use crate::keep::KeepReason;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
@@ -534,6 +645,160 @@ mod tests {
         );
         assert!(listing.hits.is_empty());
         assert_eq!(reasons(&listing), [(path, KeepReason::InUseUnknown)]);
+    }
+
+    /// A `git` that counts its own calls, then runs the real one.
+    fn counting_git(w: &World) -> (GitCheck, PathBuf) {
+        let log = w.root.join("calls.log");
+        let wrapper = w.root.join("counting-git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho call >> {}\nexec git \"$@\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (GitCheck::with_program(&wrapper), log)
+    }
+
+    /// The cost that made `plan --free` slow on a pnpm project: a kept folder
+    /// with many folders inside to search. Each LEVEL is asked of git as a whole
+    /// (a batch of 64 per call), not once per folder. Counted in calls, never in
+    /// seconds.
+    #[test]
+    fn what_a_search_finds_is_asked_of_git_by_level_not_one_call_per_folder() {
+        let w = World::new();
+        let repo = w.home().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .env("HOME", w.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        // `build` with no evidence: kept at the label, before git is asked.
+        let build = repo.join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        let mut inside: Vec<String> = Vec::new();
+        for n in 0..70 {
+            let project = build.join(format!("p{n}"));
+            std::fs::create_dir_all(project.join("node_modules/x")).unwrap();
+            std::fs::write(project.join("package.json"), "{}").unwrap();
+            std::fs::write(project.join("package-lock.json"), "{}").unwrap();
+            std::fs::write(project.join("node_modules/.package-lock.json"), "{}").unwrap();
+            std::fs::write(project.join("node_modules/x/a.js"), b"1").unwrap();
+            inside.push(project.join("node_modules").display().to_string());
+        }
+        let build_path = build.display().to_string();
+        let searched = std::cell::RefCell::new(Vec::new());
+        let (git, log) = counting_git(&w);
+        let listing = list_paths_searching(
+            std::slice::from_ref(&build_path),
+            Origin::Rules,
+            &w.rules(&[]),
+            &free,
+            &git,
+            &|path| {
+                searched.borrow_mut().push(path.to_string());
+                if path == build_path {
+                    inside.clone()
+                } else {
+                    Vec::new()
+                }
+            },
+        );
+        assert_eq!(listing.hits.len(), 70, "{:?}", reasons(&listing));
+        assert_eq!(
+            reasons(&listing),
+            [(build_path.clone(), KeepReason::UnknownOrigin)]
+        );
+        assert_eq!(*searched.borrow(), [build_path]);
+        let calls = std::fs::read_to_string(&log).unwrap().lines().count();
+        // 70 folders, 64 per batch: two calls, where one per folder was 70.
+        assert_eq!(calls, 2);
+    }
+
+    /// The listing checks a level as a whole; `check_before_delete` checks one
+    /// folder. Folder by folder they must give the same answer, for every way a
+    /// folder can be kept or pass: tracked files, a repository inside, an
+    /// untracked `build`, no evidence, an exclusion, a repository that git
+    /// cannot read.
+    #[test]
+    fn a_level_is_checked_like_each_folder_alone() {
+        let w = World::new();
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("HOME", w.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e.x")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e.x")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let repo = w.home().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q"]);
+        let mut paths = vec![
+            w.npm_project("repo/clear", 10),
+            w.npm_project("repo/tracked", 10),
+            w.npm_project("repo/inner", 10),
+            w.npm_project("repo/skip-me", 10),
+            w.npm_project("outside", 10),
+        ];
+        run(&repo, &["add", "-f", "tracked/node_modules"]);
+        run(&repo, &["commit", "-q", "-m", "i"]);
+        std::fs::create_dir_all(repo.join("inner/node_modules/.git")).unwrap();
+        // A gradle `build`, never told to git.
+        let build = repo.join("grad/build");
+        std::fs::create_dir_all(build.join("classes")).unwrap();
+        std::fs::write(repo.join("grad/build.gradle"), b"plugins {}").unwrap();
+        std::fs::write(build.join("classes/Main.class"), b"x").unwrap();
+        paths.push(build.display().to_string());
+        paths.push(repo.join("no-evidence/node_modules").display().to_string());
+        std::fs::create_dir_all(repo.join("no-evidence/node_modules")).unwrap();
+        let rules = w.rules(&["skip-me"]);
+        for git in [GitCheck::new(), GitCheck::with_program("/nonexistent/git")] {
+            let listing = list_paths(&paths, Origin::Rules, &rules, &free, &git);
+            let by_level: std::collections::BTreeMap<String, Option<KeepReason>> = paths
+                .iter()
+                .map(|p| {
+                    let kept = listing.kept.iter().find(|k| &k.path == p).map(|k| k.reason);
+                    (p.clone(), kept)
+                })
+                .collect();
+            for path in &paths {
+                let mut hit = CleanupHit {
+                    category: category_of(Path::new(path), Origin::Rules),
+                    path: path.clone(),
+                    bytes: 0,
+                    files: 0,
+                    expected_freed_bytes: None,
+                    link: None,
+                    real_path: None,
+                    rebuild: None,
+                };
+                if let Checked::Clear { via: Some(via) } = keep::check(path) {
+                    hit.link = Some(via.link);
+                    hit.real_path = Some(via.real_path);
+                }
+                let alone =
+                    check_before_delete(&hit, Origin::Rules, &rules, &|_| Usage::Free, &git)
+                        .err()
+                        .map(|k| k.reason);
+                assert_eq!(by_level[path], alone, "{path}");
+            }
+            let kept = by_level.values().filter(|r| r.is_some()).count();
+            assert!(kept >= 4 && kept < paths.len(), "{by_level:?}");
+        }
     }
 
     #[test]

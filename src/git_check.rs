@@ -132,7 +132,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many candidates [`Lookahead`] asks about in one go, at most.
-const BATCH: usize = 64;
+pub(crate) const BATCH: usize = 64;
 
 /// What git says about one folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +220,12 @@ impl GitCheck {
         self.check_many_with(&[path.to_path_buf()], timeout, false)
             .pop()
             .expect("one answer per path")
+    }
+
+    /// [`GitCheck::check_many`] for the caches of tools that prune them
+    /// themselves (see [`GitCheck::check_whole_cache`]).
+    pub fn check_whole_cache_many(&self, paths: &[PathBuf], timeout: Duration) -> Vec<Finding> {
+        self.check_many_with(paths, timeout, false)
     }
 
     /// Many folders: the answers come in the same order. Folders in the same

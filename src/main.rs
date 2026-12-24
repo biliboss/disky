@@ -45,7 +45,9 @@ fn main() -> ProcExit {
             let derr = classify(err);
             // `disky guard` already printed the state on stdout; exit 7 alone
             // carries "low", so no problem-details payload on stderr.
-            if derr.code != ExitCode::LowSpace {
+            // `disky plan --free` printed the plan on stdout; exit 8 alone
+            // carries "out of reach" (the plan says by how much).
+            if derr.code != ExitCode::LowSpace && derr.code != ExitCode::OutOfReach {
                 emit_error(&derr, format);
             }
             ProcExit::from(derr.code as u8)
@@ -99,6 +101,204 @@ fn write_plan(file: &str, parts: disky::plan::PlanParts<'_>) -> anyhow::Result<d
         error
     })?;
     Ok(plan)
+}
+
+struct PlanFreeArgs {
+    free: String,
+    root: Option<String>,
+    snapshot: Option<String>,
+    target: Vec<String>,
+    exclude: Vec<String>,
+    out: Option<String>,
+    format: Format,
+}
+
+/// Free and total space of the volume holding `volume`.
+///
+/// In a build with debug assertions only (`cargo build`, `cargo test`; never a
+/// release binary, so `cargo install disky` and the tarballs ignore it), the
+/// tests set `DISKY_TEST_FREE_BYTES` to pretend the volume has that much free:
+/// it only changes what the plan says is missing, and a plan never acts on it.
+fn free_space_of(volume: &std::path::Path) -> Result<disky::guard::Space, DiskyError> {
+    #[allow(unused_mut)]
+    let mut space = disky::guard::disk_space(volume)?;
+    #[cfg(debug_assertions)]
+    if let Some(text) = std::env::var_os("DISKY_TEST_FREE_BYTES") {
+        let free: u64 = text
+            .to_str()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| DiskyError::generic("DISKY_TEST_FREE_BYTES is not a number"))?;
+        space.free = free;
+        space.total = space.total.max(free);
+    }
+    Ok(space)
+}
+
+/// `disky plan --free SIZE` (see `disky::free_plan`): nothing is deleted.
+fn plan_free(args: PlanFreeArgs) -> anyhow::Result<()> {
+    use disky::cleanup::Origin;
+    use disky::free_plan::{goal_volume_path, make_plan, GoalRun};
+    use disky::git_check::GitCheck;
+    use disky::in_use::{self, ProcessSnapshot};
+    use disky::keep::Kept;
+    use disky::plan::{PlanSource, NOT_TEXT_DETAIL};
+
+    let wanted = disky::guard::parse_size(&args.free)?;
+    let targets: Vec<String> = if args.target.is_empty() {
+        cleanup::default_target_names()
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else {
+        args.target
+    };
+    let created_at = chrono::Utc::now();
+    let (source, volume, rules, listing, kept_extra) = match &args.snapshot {
+        Some(spec) => {
+            let snapshot_path = snapshots::resolve(spec)?;
+            let conn = db::open_read_only(&snapshot_path)?;
+            let meta = db::read_scan_meta(&conn);
+            let scan_root = meta
+                .as_ref()
+                .map(|m| std::path::PathBuf::from(&m.root))
+                .filter(|root| root.is_absolute())
+                .ok_or_else(|| {
+                    DiskyError::generic(
+                        "the snapshot has no absolute scan root (an old `disky scan .`), so disky cannot tell which volume it is about; scan again or use --root",
+                    )
+                })?;
+            let rules = disky::ignore::Exclusions::load(Some(&scan_root), &args.exclude)?;
+            // No limit: a limit would hide candidates the plan must account for.
+            let listing = cleanup::list(&conn, &targets, usize::MAX, &rules)?;
+            let snapshot_file = scan::absolute_root(&snapshot_path).map_err(|e| {
+                DiskyError::io(format!("cannot resolve the snapshot {snapshot_path}: {e}"))
+            })?;
+            let scanned_at = meta
+                .as_ref()
+                .and_then(|m| chrono::DateTime::<chrono::Utc>::from_timestamp(m.started_at, 0))
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let source = PlanSource::Snapshot {
+                snapshot: snapshot_file,
+                scan_root: meta.as_ref().map(|m| m.root.clone()),
+                scanned_at,
+                scan_complete: meta.as_ref().map(|m| m.completed),
+                targets: targets.clone(),
+                limit: None,
+            };
+            (source, scan_root, rules, listing, Vec::new())
+        }
+        None => {
+            // `.diskyignore` is read from each folder up to $HOME: without
+            // HOME that cannot be done.
+            let home = match std::env::var_os("HOME") {
+                Some(h) if !h.is_empty() => std::path::PathBuf::from(h),
+                _ => {
+                    return Err(DiskyError::io(
+                        "HOME is not set, so the .diskyignore files cannot be read and there is no default folder to look in; pass --root",
+                    )
+                    .into())
+                }
+            };
+            let root = match &args.root {
+                Some(r) => std::path::PathBuf::from(r),
+                None => home,
+            };
+            let root_arg = root.to_str().ok_or_else(|| {
+                DiskyError::io(format!(
+                    "{} is not valid text, so a plan cannot name it",
+                    root.display()
+                ))
+            })?;
+            let root = std::path::PathBuf::from(
+                scan::absolute_root(root_arg)
+                    .map_err(|e| DiskyError::io(format!("cannot resolve {root_arg}: {e}")))?,
+            );
+            let rules = disky::ignore::Exclusions::load(Some(&root), &args.exclude)?;
+            let searcher = disky::find_targets::Searcher::new(&targets);
+            let mut found = searcher.search(&root)?;
+            let mut paths = std::mem::take(&mut found.folders);
+            paths.sort();
+            let git = GitCheck::new();
+            // A candidate that is kept for what it is (a person's `build`
+            // folder, a `node_modules` nobody can rebuild) is searched too, so
+            // the walk finds what a snapshot of the same tree finds.
+            let inside = std::cell::RefCell::new(found);
+            let listing = disky::cleanup_paths::list_paths_searching(
+                &paths,
+                Origin::Rules,
+                &rules,
+                &|| ProcessSnapshot::take(in_use::DEFAULT_TIMEOUT),
+                &git,
+                &|folder| {
+                    let mut more = searcher.search_inside(std::path::Path::new(folder));
+                    let mut folders = std::mem::take(&mut more.folders);
+                    folders.sort();
+                    inside.borrow_mut().absorb(more);
+                    folders
+                },
+            );
+            let found = inside.into_inner();
+            let kept_extra: Vec<Kept> = found
+                .not_text
+                .iter()
+                .map(|p| Kept::unresolvable(p, NOT_TEXT_DETAIL.to_string()))
+                .collect();
+            let root_text = root
+                .to_str()
+                .filter(|r| !r.contains('\u{FFFD}'))
+                .ok_or_else(|| {
+                    DiskyError::io(format!(
+                        "{} is not valid text, so a plan cannot name it",
+                        root.display()
+                    ))
+                })?;
+            let source = PlanSource::Walk {
+                root: root_text.to_string(),
+                targets: targets.clone(),
+                entries_seen: found.entries_seen,
+                unreadable_folders: found.unreadable.count,
+                unreadable_examples: found.unreadable.examples,
+            };
+            (source, root, rules, listing, kept_extra)
+        }
+    };
+    let volume = goal_volume_path(&volume);
+    let space = free_space_of(&volume)?;
+    let plan = make_plan(GoalRun {
+        created_at,
+        source,
+        exclusions: rules.in_force(),
+        wanted,
+        volume,
+        space,
+        listing,
+        kept_extra,
+    })?;
+    let json = plan.to_json_pretty();
+    if let Some(file) = &args.out {
+        disky::free_plan::write_out(file, &plan)?;
+    }
+    match args.format {
+        Format::Json => print!("{json}"),
+        Format::Ndjson => println!(
+            "{}",
+            serde_json::to_string(&plan).expect("a plan always serialises")
+        ),
+        Format::Text => print!(
+            "{}",
+            disky::free_plan::text(&plan, chrono::Utc::now(), args.out.as_deref())
+        ),
+    }
+    let goal = plan.goal.as_ref().expect("a goal plan");
+    if goal.reached {
+        Ok(())
+    } else {
+        Err(DiskyError::out_of_reach(format!(
+            "the goal of {} bytes free is out of reach by {} bytes (the plan is on stdout)",
+            goal.free_wanted_bytes, goal.shortfall_bytes
+        ))
+        .into())
+    }
 }
 
 /// The line the text report ends with after a plan was written.
@@ -504,7 +704,7 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                                 scanned_at,
                                 scan_complete: scan_meta.as_ref().map(|m| m.completed),
                                 targets: targets.clone(),
-                                limit,
+                                limit: Some(limit),
                             },
                             exclusions: rules.in_force(),
                             hits: &hits,
@@ -554,6 +754,24 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
             if let (Some(file), Some(plan_made), false) = (&plan, &plan_made, format.is_machine()) {
                 plan_written_note(file, plan_made);
             }
+        }
+        Command::Plan {
+            free,
+            root,
+            snapshot,
+            target,
+            exclude,
+            out,
+        } => {
+            return plan_free(PlanFreeArgs {
+                free,
+                root,
+                snapshot,
+                target,
+                exclude,
+                out,
+                format,
+            });
         }
         Command::Diff { a, b, limit } => {
             let path_a = snapshots::resolve(&a)?;

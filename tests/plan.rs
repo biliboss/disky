@@ -9,6 +9,8 @@
 
 mod common;
 
+use common::{assert_plan_is_sound, Validator};
+
 use disky::plan::{check_plain_absolute, BytesBasis, Plan, PlanError, PlanSource};
 use serde_json::{json, Value};
 use std::fs;
@@ -18,73 +20,6 @@ use std::process::{Command, Output, Stdio};
 
 fn disky_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_disky"))
-}
-
-/// The schema file, compiled by a validator that is not ours.
-struct Validator {
-    schemas: boon::Schemas,
-    whole: boon::SchemaIndex,
-    path: boon::SchemaIndex,
-}
-
-const SCHEMA_URL: &str = "https://disky.dev/schemas/plan-1.json";
-
-impl Validator {
-    fn new() -> Self {
-        let document: Value = serde_json::from_str(
-            &fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/plan.schema.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let mut compiler = boon::Compiler::new();
-        compiler.enable_format_assertions();
-        compiler.add_resource(SCHEMA_URL, document).unwrap();
-        let mut schemas = boon::Schemas::new();
-        let whole = compiler.compile(SCHEMA_URL, &mut schemas).unwrap();
-        let path = compiler
-            .compile(&format!("{SCHEMA_URL}#/$defs/Path"), &mut schemas)
-            .unwrap();
-        Validator {
-            schemas,
-            whole,
-            path,
-        }
-    }
-
-    fn check(&self, document: &Value) -> Result<(), String> {
-        self.schemas
-            .validate(document, self.whole)
-            .map_err(|e| format!("{e:#}"))
-    }
-
-    fn accepts_path(&self, path: &str) -> bool {
-        self.schemas
-            .validate(&Value::String(path.to_string()), self.path)
-            .is_ok()
-    }
-}
-
-fn read_plan_text(file: &Path) -> String {
-    fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
-}
-
-/// Everything a plan written by the binary must satisfy: the independent
-/// schema check, our own reader, and a byte-exact round trip.
-fn assert_plan_is_sound(validator: &Validator, file: &Path) -> (Plan, Value) {
-    let text = read_plan_text(file);
-    let value: Value = serde_json::from_str(&text).expect("plan is JSON");
-    if let Err(why) = validator.check(&value) {
-        panic!("the schema refuses a plan the binary wrote: {why}\n{text}");
-    }
-    let plan = Plan::parse(text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    assert_eq!(
-        plan.to_json_pretty(),
-        text,
-        "write -> read -> write changed the plan"
-    );
-    (plan, value)
 }
 
 struct Sandbox {
@@ -446,7 +381,7 @@ fn a_snapshot_plan_has_the_steps_and_every_kept_path_with_its_reason() {
             assert_eq!(*scan_complete, Some(true));
             assert!(scanned_at.is_some());
             assert!(targets.contains(&"node_modules".to_string()));
-            assert_eq!(*limit, 100);
+            assert_eq!(*limit, Some(100));
         }
         other => panic!("{other:?}"),
     }
