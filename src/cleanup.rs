@@ -2088,7 +2088,7 @@ pub(crate) fn unfinished_work_many(hits: &[&CleanupHit], git: &GitCheck) -> Vec<
     out
 }
 
-fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {
     let trash = dirs::home_dir()
         .ok_or_else(|| anyhow::anyhow!("home dir unavailable"))?
         .join(".Trash");

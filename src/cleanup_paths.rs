@@ -19,8 +19,8 @@
 
 use crate::cleanup::{
     check_before_delete_measuring, check_rules_and_label, checked_path, git_findings, measure_hits,
-    sort_hits_with_positions, unfinished_work_many, CleanupHit, Expected, FreshCheck, Listing,
-    ListingMeasure, NotInspectedCount, Origin, TARGETS,
+    sort_hits_with_positions, unfinished_work_many, ApplyMode, CleanupHit, Expected, FreshCheck,
+    Listing, ListingMeasure, NotInspectedCount, Origin, TARGETS,
 };
 use crate::disk_use::{self, FolderUse};
 use crate::git_check::GitCheck;
@@ -415,10 +415,141 @@ pub struct PathsApplied {
     pub failed: Vec<RemoveFailure>,
 }
 
+/// The last word before a folder is removed: asked once, after every check
+/// passed and the folder was measured, so it sees the folder as it is now.
+#[derive(Debug)]
+pub enum Gate {
+    /// Remove it.
+    Remove,
+    /// Leave it alone, for this reason (reported as kept).
+    Hold(Kept),
+    /// Stop everything: nothing more may be removed (the caller could not
+    /// record what it is about to do).
+    Abort(String),
+    /// A dry run: all the checks ran, the folder stays and is reported as one
+    /// that would go.
+    Stay,
+}
+
+/// What happened to one folder in [`apply_one`].
+#[derive(Debug)]
+pub enum StepEnd {
+    /// Removed (or moved to the Trash: `trashed_to`). `done` carries `bytes`,
+    /// `files` and `expected_freed_bytes` as measured right before.
+    Removed {
+        done: CleanupHit,
+        trashed_to: Option<String>,
+    },
+    /// Dry run ([`Gate::Stay`]): would be removed; measured as `done` above.
+    WouldRemove(CleanupHit),
+    /// A check kept it, or the gate held it.
+    Kept(Kept),
+    /// The removal failed, part-way or at the start.
+    Failed(RemoveFailure),
+    /// Not there any more when the removal came.
+    Gone,
+    /// The gate stopped the run ([`Gate::Abort`]); nothing was removed.
+    Aborted(String),
+}
+
+/// Remove, or move to the Trash, ONE folder that [`list_paths`] (or a plan)
+/// named, after every check: the links ([`keep::recheck`]), then
+/// `check_before_delete` with a fresh read of the processes for that path, then
+/// the measuring, then `gate`. This is the only place a `--path` or plan folder
+/// is removed: [`apply_paths`] and `disky apply` both call it.
+pub fn apply_one(
+    h: &CleanupHit,
+    origin: Origin,
+    mode: ApplyMode,
+    rules: &Exclusions,
+    fresh: &FreshCheck<'_>,
+    git: &GitCheck,
+    gate: &mut dyn FnMut(&CleanupHit, &FolderUse) -> Gate,
+) -> StepEnd {
+    if matches!(origin, Origin::ToolCache(tool) if tool.removed_by_the_tool()) {
+        // The command line refuses this first; this keeps the library from
+        // ever removing a folder that only the tool may prune.
+        return StepEnd::Kept(Kept::new(
+            &h.path,
+            KeepReason::UnknownOrigin,
+            format!(
+                "{} removes its own cache; disky never removes this folder",
+                category_of(Path::new(&h.path), origin)
+            ),
+        ));
+    }
+    if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
+        return StepEnd::Kept(kept);
+    }
+    let checked = h.real_path.as_deref().unwrap_or(&h.path);
+    // The measuring (slow on a big folder) goes before the look at the
+    // processes, which stays the last check before the removal. It reads the
+    // folder as it is now, so it leaves out what this run already removed.
+    let before = match check_before_delete_measuring(h, origin, rules, fresh, git, || {
+        disk_use::measure_folder(Path::new(checked))
+    }) {
+        Ok((_, before)) => before,
+        Err(kept) => return StepEnd::Kept(kept),
+    };
+    let before = match measured(&h.path, before) {
+        Ok(u) => u,
+        Err(kept) => return StepEnd::Kept(kept),
+    };
+    let mut done = h.clone();
+    done.bytes = before.allocated;
+    done.files = before.files;
+    done.expected_freed_bytes = before.freed;
+    match gate(h, &before) {
+        Gate::Remove => {}
+        Gate::Hold(kept) => return StepEnd::Kept(kept),
+        Gate::Abort(why) => return StepEnd::Aborted(why),
+        Gate::Stay => return StepEnd::WouldRemove(done),
+    }
+    let (result, trashed_to) = match mode {
+        ApplyMode::Delete => (std::fs::remove_dir_all(&h.path), None),
+        ApplyMode::Trash => match crate::cleanup::move_to_trash(&h.path) {
+            Ok(dest) => (Ok(()), Some(dest.display().to_string())),
+            Err(e) => (
+                Err(match e.downcast::<io::Error>() {
+                    Ok(io) => io,
+                    Err(other) => io::Error::other(format!("{other:#}")),
+                }),
+                None,
+            ),
+        },
+    };
+    match result {
+        Ok(()) => StepEnd::Removed { done, trashed_to },
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !Path::new(checked).exists() => {
+            StepEnd::Gone
+        }
+        Err(e) => {
+            let left = match disk_use::measure_folder(Path::new(checked)) {
+                Ok(u) => Some(u),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(FolderUse {
+                    files: 0,
+                    allocated: 0,
+                    freed: Some(0),
+                }),
+                Err(_) => None,
+            };
+            StepEnd::Failed(RemoveFailure {
+                path: h.path.clone(),
+                error: e.to_string(),
+                bytes_removed: before
+                    .allocated
+                    .saturating_sub(left.map_or(before.allocated, |u| u.allocated)),
+                expected_freed_bytes: match (before.freed, left.and_then(|u| u.freed)) {
+                    (Some(before), Some(left)) => Some(before.saturating_sub(left)),
+                    _ => None,
+                },
+            })
+        }
+    }
+}
+
 /// Remove the paths [`list_paths`] returned. Each is checked again just
-/// before: the links ([`keep::recheck`]), then `check_before_delete` with a
-/// fresh read of the processes for that path. A removal that fails does not
-/// stop the others.
+/// before ([`apply_one`]). A removal that fails does not stop the others.
 pub fn apply_paths(
     hits: &[CleanupHit],
     origin: Origin,
@@ -427,76 +558,22 @@ pub fn apply_paths(
     git: &GitCheck,
 ) -> PathsApplied {
     let mut applied = PathsApplied::default();
-    if matches!(origin, Origin::ToolCache(tool) if tool.removed_by_the_tool()) {
-        // The command line refuses this first; this keeps the library from
-        // ever removing a folder that only the tool may prune.
-        for h in hits {
-            applied.kept.push(Kept::new(
-                &h.path,
-                KeepReason::UnknownOrigin,
-                format!(
-                    "{} removes its own cache; disky never removes this folder",
-                    category_of(Path::new(&h.path), origin)
-                ),
-            ));
-        }
-        return applied;
-    }
     for h in hits {
-        if let Some(kept) = keep::recheck(&h.path, h.link.as_deref(), h.real_path.as_deref()) {
-            applied.kept.push(kept);
-            continue;
-        }
-        let checked = h.real_path.as_deref().unwrap_or(&h.path);
-        // The measuring (slow on a big folder) goes before the look at the
-        // processes, which stays the last check before the removal. It reads the
-        // folder as it is now, so it leaves out what this run already removed.
-        let before = match check_before_delete_measuring(h, origin, rules, fresh, git, || {
-            disk_use::measure_folder(Path::new(checked))
-        }) {
-            Ok((_, before)) => before,
-            Err(kept) => {
-                applied.kept.push(kept);
-                continue;
-            }
-        };
-        let before = match measured(&h.path, before) {
-            Ok(u) => u,
-            Err(kept) => {
-                applied.kept.push(kept);
-                continue;
-            }
-        };
-        match std::fs::remove_dir_all(&h.path) {
-            Ok(()) => {
-                let mut done = h.clone();
-                done.bytes = before.allocated;
-                done.files = before.files;
-                done.expected_freed_bytes = before.freed;
-                applied.removed.push(done);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !Path::new(checked).exists() => {}
-            Err(e) => {
-                let left = match disk_use::measure_folder(Path::new(checked)) {
-                    Ok(u) => Some(u),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Some(FolderUse {
-                        files: 0,
-                        allocated: 0,
-                        freed: Some(0),
-                    }),
-                    Err(_) => None,
-                };
-                applied.failed.push(RemoveFailure {
-                    path: h.path.clone(),
-                    error: e.to_string(),
-                    bytes_removed: before
-                        .allocated
-                        .saturating_sub(left.map_or(before.allocated, |u| u.allocated)),
-                    expected_freed_bytes: match (before.freed, left.and_then(|u| u.freed)) {
-                        (Some(before), Some(left)) => Some(before.saturating_sub(left)),
-                        _ => None,
-                    },
-                });
+        match apply_one(
+            h,
+            origin,
+            ApplyMode::Delete,
+            rules,
+            fresh,
+            git,
+            &mut |_, _| Gate::Remove,
+        ) {
+            StepEnd::Removed { done, .. } => applied.removed.push(done),
+            StepEnd::Kept(kept) => applied.kept.push(kept),
+            StepEnd::Failed(failure) => applied.failed.push(failure),
+            StepEnd::Gone => {}
+            StepEnd::WouldRemove(_) | StepEnd::Aborted(_) => {
+                unreachable!("the gate of apply_paths only says Remove")
             }
         }
     }
