@@ -464,7 +464,12 @@ mod tests {
         assert_eq!(hit.rebuild.as_ref().unwrap().rebuild_command, "npm ci");
         assert_eq!(hit.files, 2);
         assert!(hit.bytes >= 100_000, "{}", hit.bytes);
-        assert_eq!(hit.bytes, disk_use::measure_folder(Path::new(&path)).unwrap().allocated);
+        assert_eq!(
+            hit.bytes,
+            disk_use::measure_folder(Path::new(&path))
+                .unwrap()
+                .allocated
+        );
     }
 
     #[test]
@@ -619,7 +624,9 @@ mod tests {
         assert_eq!(listing.hits.len(), 1, "{:?}", listing.kept);
         let applied = apply_paths(&listing.hits, Origin::Rules, &rules, &|_| Usage::Free, &git);
         // What is left, measured the way the listing measured the whole.
-        let left = disk_use::measure_folder(Path::new(&path)).unwrap().allocated;
+        let left = disk_use::measure_folder(Path::new(&path))
+            .unwrap()
+            .allocated;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(applied.removed.is_empty());
         assert_eq!(applied.failed.len(), 1);

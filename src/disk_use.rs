@@ -58,7 +58,7 @@
 //!   with the file system object. Useful for finding which files are pure
 //!   clones of each other (as they will have the same clone-id)";
 //! - `ATTR_CMNEXT_CLONE_REFCNT`: the number of full clones. The man page says
-//!   the files that share all blocks with this one; **measured on macOS 26 (CI)
+//!   the files that share all blocks with this one; **measured on macOS 15 (CI, arm64 and x86_64)
 //!   it counts the file itself**: a fresh file has 1, a file and one clone have
 //!   2 each, a clone of a clone makes 3.
 //!
@@ -200,7 +200,10 @@ pub fn measure(folders: &[&Path]) -> Measured {
             walk_folder(i, folder, meta, &ids).map_err(|e| (e.kind(), e.to_string()))
         })
         .collect();
-    Measured { walks, duplicate_of }
+    Measured {
+        walks,
+        duplicate_of,
+    }
 }
 
 /// [`measure`] for one folder: what is freed if it alone goes.
@@ -291,9 +294,10 @@ fn tally(walks: &[&Acc]) -> (u64, u64) {
         allocated += inode.allocated;
         freed += inode.private;
         if let Some(clone) = inode.clone {
-            let group = groups
-                .entry((id.0, clone.id))
-                .or_insert((0, clone.members, inode.allocated));
+            let group =
+                groups
+                    .entry((id.0, clone.id))
+                    .or_insert((0, clone.members, inode.allocated));
             group.0 += 1;
             group.2 = group.2.min(inode.allocated);
         }
@@ -322,7 +326,10 @@ fn walk_folder(
     if !meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is not a folder (a link is not followed)", folder.display()),
+            format!(
+                "{} is not a folder (a link is not followed)",
+                folder.display()
+            ),
         ));
     }
     let walk = Walk {
@@ -385,7 +392,10 @@ fn visit<'scope>(scope: &rayon::Scope<'scope>, dir: PathBuf, walk: &'scope Walk<
             }
         }
     }
-    walk.acc.lock().expect("no panic holds the lock").merge(local);
+    walk.acc
+        .lock()
+        .expect("no panic holds the lock")
+        .merge(local);
     for sub in subfolders {
         scope.spawn(move |scope| visit(scope, sub, walk));
     }
@@ -409,12 +419,10 @@ fn count_file(acc: &mut Acc, path: &Path, meta: &std::fs::Metadata) {
     };
     // Never more than the blocks the file takes.
     let private = attributes.map_or(allocated, |a| a.private.min(allocated));
-    let clone = attributes
-        .filter(|a| a.members > 1)
-        .map(|a| CloneGroup {
-            id: a.clone_id,
-            members: a.members,
-        });
+    let clone = attributes.filter(|a| a.members > 1).map(|a| CloneGroup {
+        id: a.clone_id,
+        members: a.members,
+    });
     if (meta.nlink() <= 1 || !meta.is_file()) && clone.is_none() {
         acc.plain_allocated += allocated;
         acc.plain_freed += private;
@@ -610,7 +618,10 @@ mod tests {
         std::fs::hard_link(inside.join("a"), inside.join("b")).unwrap();
         let used = measure_folder(&inside).unwrap();
         assert_eq!(used.files, 2);
-        assert!(used.freed.unwrap() >= MIB && used.freed.unwrap() < 2 * MIB, "{used:?}");
+        assert!(
+            used.freed.unwrap() >= MIB && used.freed.unwrap() < 2 * MIB,
+            "{used:?}"
+        );
         assert_eq!(used.freed, Some(used.allocated));
     }
 
@@ -697,7 +708,11 @@ mod tests {
             .unwrap();
         assert!(measured.alone(0).is_err());
         assert!(measured.alone(1).unwrap().freed.is_some());
-        assert_eq!(measured.freed_together(&[0, 1]), None, "a hole is not a sum");
+        assert_eq!(
+            measured.freed_together(&[0, 1]),
+            None,
+            "a hole is not a sum"
+        );
         assert!(measured.freed_together(&[1]).is_some());
     }
 

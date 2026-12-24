@@ -709,7 +709,12 @@ fn why(source: &PlanSource, hit: &CleanupHit) -> String {
 /// missing one as `null`, which would say "could not be measured" for a plan
 /// that never said so.
 fn check_expected_freed_present(value: &Value) -> Result<(), PlanError> {
-    let missing = |at: String| invalid(at, "is missing (a number, or null when it could not be measured)");
+    let missing = |at: String| {
+        invalid(
+            at,
+            "is missing (a number, or null when it could not be measured)",
+        )
+    };
     if let Some(steps) = value.get("steps").and_then(Value::as_array) {
         for (i, step) in steps.iter().enumerate() {
             if step.get("expected_freed_bytes").is_none() {

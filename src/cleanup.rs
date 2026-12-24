@@ -287,6 +287,57 @@ mod tests {
         }
     }
 
+    fn hit_at(category: &str, path: &std::path::Path, claimed: u64) -> CleanupHit {
+        let mut h = hit(category, claimed, 1);
+        h.path = path.to_string_lossy().into_owned();
+        h
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_measured_is_unknown_never_zero_and_never_the_claimed_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let there = tmp.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        std::fs::write(there.join("f"), vec![1u8; 100_000]).unwrap();
+        let hits = vec![
+            hit_at("node_modules", &there, 1),
+            hit_at("node_modules", &tmp.path().join("gone"), 9_000_000_000),
+        ];
+        let measured = measure_hits(&hits);
+        let mut hits = hits;
+        for (i, h) in hits.iter_mut().enumerate() {
+            h.expected_freed_bytes = measured.alone(i).ok().and_then(|u| u.freed);
+        }
+        assert!(hits[0].expected_freed_bytes.unwrap() >= 100_000);
+        assert_eq!(hits[1].expected_freed_bytes, None);
+
+        let expected = Expected::together(&hits, &measured, &[0, 1]);
+        assert_eq!(expected.total, None, "a sum with a hole is no number");
+        assert_eq!(expected.known, hits[0].expected_freed_bytes.unwrap());
+        assert_eq!(expected.raw(), expected.known, "not the 9 GB it claims");
+        assert_eq!(expected.by_category["node_modules"], None);
+        assert_eq!(Expected::added_up(&hits).total, None);
+        assert_eq!(
+            summarise(&hits, &expected)[0].expected_freed_bytes,
+            None,
+            "the category is unknown too"
+        );
+        // Unknown goes last, whatever it claims.
+        sort_hits(&mut hits);
+        assert!(hits[0].expected_freed_bytes.is_some() && hits[1].expected_freed_bytes.is_none());
+    }
+
+    #[test]
+    fn rows_are_sorted_by_what_they_free_not_by_what_they_claim() {
+        let mut hits = vec![hit("a", 5_000, 1), hit("b", 10, 1), hit("c", 7_000, 1)];
+        hits[0].expected_freed_bytes = Some(0);
+        hits[1].expected_freed_bytes = Some(9_999);
+        hits[2].expected_freed_bytes = None;
+        sort_hits(&mut hits);
+        let order: Vec<&str> = hits.iter().map(|h| h.category.as_str()).collect();
+        assert_eq!(order, ["b", "a", "c"]);
+    }
+
     #[test]
     fn default_target_names_covers_all_categories() {
         let names = default_target_names();
@@ -1916,8 +1967,7 @@ pub(crate) fn check_before_delete(
     fresh: &FreshCheck<'_>,
     git: &GitCheck,
 ) -> Result<Option<Rebuild>, Kept> {
-    check_before_delete_measuring(h, origin, rules, fresh, git, || ())
-        .map(|(rebuilt, ())| rebuilt)
+    check_before_delete_measuring(h, origin, rules, fresh, git, || ()).map(|(rebuilt, ())| rebuilt)
 }
 
 /// [`check_before_delete`] that also runs `measure` once the folder has passed
