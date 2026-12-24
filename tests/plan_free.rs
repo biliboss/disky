@@ -1380,7 +1380,10 @@ fn a_folder_that_cannot_be_read_is_counted_named_and_said_in_the_text() {
         .unwrap()
         .is_empty());
     let out = sb.plan_output(Some(BASE_FREE), &["--free", "1000G", "--format", "text"]);
-    assert!(!String::from_utf8(out.stdout).unwrap().contains("WARNING"));
+    // (Another warning, about processes disky may not inspect, is not this one.)
+    assert!(!String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("could not be read"));
 }
 
 #[test]

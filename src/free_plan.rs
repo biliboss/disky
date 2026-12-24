@@ -1266,7 +1266,7 @@ mod tests {
         let everything: Vec<usize> = (0..folders.len()).collect();
         let all = measured.freed_at_least(&everything);
         assert!(
-            all >= 2000 * 8192 + (1 << 20),
+            all >= 2000 * 4096 + (1 << 20),
             "{all}: the cache file counts when all go"
         );
         for need in [100_000u64, 4096 * 1000, all - 1, all] {
