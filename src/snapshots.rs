@@ -19,11 +19,27 @@ pub fn snapshot_dir() -> PathBuf {
 pub fn new_snapshot_path() -> Result<String> {
     let dir = snapshot_dir();
     fs::create_dir_all(&dir)?;
-    let ts = Local::now().format("%Y-%m-%d_%H-%M").to_string();
-    Ok(dir
-        .join(format!("{}.db", ts))
+    Ok(unused_snapshot_path(&dir, Local::now())
         .to_string_lossy()
         .into_owned())
+}
+
+/// `<dir>/<YYYY-MM-DD_HH-MM>.db` for `now`, or for the next minute that has no
+/// snapshot yet. An ID has minute resolution and `scan` rebuilds the tables of
+/// the file it opens, so reusing the name of a snapshot made a moment ago would
+/// destroy it (scan, clean up, scan again to `diff` is a one-minute job). The
+/// name stays a canonical ID, so ordering (`@latest`, `@latest~N`), `forget` and
+/// `predict` read it as before; the time the scan really ran is in its
+/// `scan_meta`.
+fn unused_snapshot_path(dir: &Path, now: DateTime<Local>) -> PathBuf {
+    let mut at = now;
+    loop {
+        let candidate = dir.join(format!("{}.db", at.format("%Y-%m-%d_%H-%M")));
+        if !candidate.exists() {
+            return candidate;
+        }
+        at += chrono::Duration::minutes(1);
+    }
 }
 
 pub fn latest_snapshot() -> Option<String> {
@@ -138,6 +154,28 @@ mod tests {
         assert!(parse_id("2026-05-15_11-56").is_some());
         assert!(parse_id("not-a-date").is_none());
         assert!(parse_id("2026-13-99_99-99").is_none());
+    }
+
+    #[test]
+    fn a_second_scan_in_the_same_minute_gets_the_next_free_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 24, 23, 59, 30).unwrap();
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+
+        let first = unused_snapshot_path(dir.path(), now);
+        assert_eq!(name(first.clone()), "2026-12-24_23-59.db");
+        fs::write(&first, b"first").unwrap();
+
+        let second = unused_snapshot_path(dir.path(), now);
+        assert_eq!(name(second.clone()), "2026-12-25_00-00.db");
+        fs::write(&second, b"second").unwrap();
+
+        let third = unused_snapshot_path(dir.path(), now);
+        assert_eq!(name(third), "2026-12-25_00-01.db");
+        // Nothing was replaced, and every name is a canonical ID in scan order.
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert!(parse_id("2026-12-25_00-01").is_some());
     }
 
     #[test]

@@ -544,6 +544,12 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   evidence under each folder.
 
 ### Fixed
+- `disky scan` with no `--db` no longer replaces the snapshot of the same
+  minute. A snapshot ID is the minute of the scan and `scan` rebuilds the tables
+  of the file it opens, so scan, clean up, scan again within one minute (the
+  "scan before, scan after, `disky diff`" job) destroyed the first snapshot.
+  The second scan now takes the next free minute: IDs stay canonical and in scan
+  order; the true time is in the snapshot. A `--db` you name is still rebuilt.
 - `disky cleanup` no longer deletes or moves a folder that holds files git
   tracks. A folder called `build`, `dist`, `vendor` or `target` can be source
   that is committed, and a copy that skipped such folders by name lost tracked

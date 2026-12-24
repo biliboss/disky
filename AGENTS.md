@@ -1279,6 +1279,8 @@ means the goal is reached or was already met; a script tells the two apart by
 
 Auto-saved to `~/Library/Application Support/disky/YYYY-MM-DD_HH-MM.db` via `dirs::data_local_dir()`.
 
+The ID is the minute of the scan. A second scan with no `--db` in a minute that already has a snapshot takes the next free minute (`snapshots::unused_snapshot_path`), so it never replaces the first: `scan` rebuilds the tables of the file it opens, and an old version of this code did exactly that. The true time is in the snapshot's `scan_meta`. A `--db <file>` you name is yours: it is rebuilt.
+
 ## CI
 
 `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo build --release` on `macos-latest` AND `ubuntu-latest`.

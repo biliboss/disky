@@ -288,6 +288,45 @@ fn scan_emit_bundle_includes_top_and_stats() {
     assert!(!v["ext"].as_array().unwrap().is_empty());
 }
 
+/// `disky scan` with no `--db` names the snapshot after the minute. Two scans
+/// within one minute (scan, clean up, scan again, then `diff`) must make two
+/// snapshots: the second used to rebuild the tables of the first.
+#[test]
+fn two_scans_in_one_minute_are_two_snapshots() {
+    let tree = temp_dir();
+    let home = temp_dir();
+    fs::write(tree.join("one.bin"), vec![0u8; 4096]).unwrap();
+    let disky = |args: &[&str]| {
+        let out = Command::new(disky_bin())
+            .env("HOME", &*home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env_remove("DISKY_CONFIG_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null)
+    };
+    let tree_arg = tree.to_str().unwrap();
+
+    disky(&["scan", tree_arg]);
+    fs::write(tree.join("two.bin"), vec![0u8; 8192]).unwrap();
+    disky(&["scan", tree_arg]);
+
+    let list = disky(&["list", "--format", "json"]);
+    assert_eq!(list["records"].as_array().unwrap().len(), 2, "{list}");
+    let files_in = |reference: &str| {
+        let stats = disky(&["stats", "--snapshot", reference, "--format", "json"]);
+        stats["record"]["files"].as_u64().unwrap()
+    };
+    assert_eq!(
+        files_in("@latest~1"),
+        1,
+        "the first snapshot is still there"
+    );
+    assert_eq!(files_in("@latest"), 2);
+}
+
 #[test]
 fn cleanup_reversible_moves_to_trash() {
     let dir = temp_dir();
