@@ -1271,7 +1271,7 @@ means the goal is reached or was already met; a script tells the two apart by
 | 2 | `usage` | Bad CLI usage (emitted by clap) |
 | 3 | `io` | I/O or permission error |
 | 4 | `not-found` | Snapshot / path not found |
-| 5 | `partial-scan` | Scan reached EOF with skipped entries (reserved) |
+| 5 | `partial-scan` | `disky scan` stopped with Ctrl-C: the snapshot is kept, marked partial (`src/main.rs`) |
 | 6 | `lock-held` | Snapshot DB locked by another process, or another `guard run` in progress |
 | 7 | `low-space` | `disky guard`: free space is below the threshold. A state, not an error: nothing on stderr |
 | 8 | `out-of-reach` | `disky plan --free`: the goal cannot be reached with what disky may remove. A state, not an error: the plan is on stdout, nothing on stderr |
