@@ -59,7 +59,11 @@ impl Sandbox {
     /// `<work>/<project>/node_modules`, with the files npm leaves (so that
     /// disky labels it `rebuilt`) and nothing else; the caller adds files.
     fn candidate(&self, project: &str) -> PathBuf {
-        let project_dir = self.work().join(project);
+        self.candidate_under(&self.work(), project)
+    }
+
+    fn candidate_under(&self, base: &Path, project: &str) -> PathBuf {
+        let project_dir = base.join(project);
         let folder = project_dir.join("node_modules");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join(".package-lock.json"), "{}").unwrap();
@@ -548,26 +552,91 @@ fn a_clone_of_a_clone_is_one_more_copy_of_the_same_data() {
     assert_between("all three", total_of(&report), CLONE, CLONE + 3 * SLACK);
 }
 
-/// The estimate against the disk: 256 MiB file and a clone, one candidate each.
-/// Deleting the first frees about nothing, the second the whole file, and the
-/// free space of the volume moves the same way.
+/// A disk image formatted as APFS and mounted in the sandbox: a volume of its
+/// own, so that nothing else the tests do (they run in parallel and write and
+/// delete hundreds of MB) moves its free space. Detached when dropped.
+struct ApfsImage {
+    mount: PathBuf,
+}
+
+impl ApfsImage {
+    fn attach(sb: &Sandbox) -> Option<ApfsImage> {
+        let image = sb.root.join("apfs.dmg");
+        let mount = sb.root.join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let hdiutil = |args: &[&str], last: &Path| {
+            Command::new("hdiutil")
+                .args(args)
+                .arg(last)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let made = hdiutil(
+            &[
+                "create",
+                "-size",
+                "900m",
+                "-fs",
+                "APFS",
+                "-volname",
+                "DiskyApfs",
+            ],
+            &image,
+        );
+        let attached = made
+            && Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if !attached {
+            common::tool_missing(
+                "hdiutil",
+                &["hdiutil"],
+                "could not make and mount an APFS image",
+            );
+            return None;
+        }
+        Some(ApfsImage { mount })
+    }
+}
+
+impl Drop for ApfsImage {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.mount)
+            .output();
+    }
+}
+
+/// The estimate against the disk: 256 MiB file and a clone, one candidate each,
+/// on a volume of their own (an APFS disk image). Deleting the first frees about
+/// nothing, the second the whole file, and the free space of the volume moves
+/// the same way.
 #[test]
 fn the_estimate_matches_the_free_space_the_volume_really_gains() {
     if !on_macos("free space") {
         return;
     }
     const BIG: u64 = 256 * MIB;
-    const TOLERANCE: u64 = 48 * MIB;
+    const TOLERANCE: u64 = 16 * MIB;
     let sb = Sandbox::new();
-    let one = sb.candidate("one");
-    let two = sb.candidate("two");
+    let Some(image) = ApfsImage::attach(&sb) else {
+        return;
+    };
+    let one = sb.candidate_under(&image.mount, "one");
+    let two = sb.candidate_under(&image.mount, "two");
     fs::write(one.join("big.bin"), noise(BIG as usize)).unwrap();
     if !clone_file(&one.join("big.bin"), &two.join("big.bin")) {
         return;
     }
-    let free = || disky::volume::free_bytes(Some(&sb.work())).expect("statvfs");
+    let free = || disky::volume::free_bytes(Some(&image.mount)).expect("statvfs");
     let settle = |before: u64, at_least: u64| {
-        // APFS reports a freed block seconds after the delete (the CI runner
+        // APFS reports a freed block seconds after the delete (a shared runner
         // showed 0 for 1 s and then the whole file): wait at least 3 s, then
         // until the gain is `at_least` and stops changing (two equal readings).
         let mut last = None;
@@ -586,7 +655,7 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
     let report = sb.json(&[&one], &["--apply"]);
     let gained = settle(before, 0);
     common::ran(&format!(
-        "free space, first of two clones removed: run said {:?}, volume gained {gained}",
+        "free space of an APFS image, first of two clones removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &one)
     ));
     assert_between("run says", total_of(&report), 0, SLACK);
@@ -596,7 +665,7 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
     let report = sb.json(&[&two], &["--apply"]);
     let gained = settle(before, BIG - TOLERANCE);
     common::ran(&format!(
-        "free space, last clone removed: run said {:?}, volume gained {gained}",
+        "free space of an APFS image, last clone removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &two)
     ));
     assert_between("run says", total_of(&report), BIG, BIG + SLACK);
