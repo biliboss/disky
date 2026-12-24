@@ -129,6 +129,46 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
 
 ## [Unreleased]
 
+### Added (a plan to reach a free-space goal)
+- **`disky plan --free 30G`**: "I want about 30 GiB free on this volume". An
+  ordered plan that deletes nothing and has no `--apply`. `--free` is the free
+  space WANTED, not the amount to free (637 MiB free and `--free 30G` means
+  about 29.4 GiB are needed). The plan lists the folders to remove in the order
+  to do them, what each adds after the steps before it and the running total,
+  how to rebuild each, stops at the step that reaches the goal, says what it
+  left out and why, and, when the goal cannot be reached, by how much it falls
+  short. Already at the goal: an empty plan, exit 0.
+- Where the candidates come from: with no flag, a look at `$HOME` right now
+  (`--root DIR` for another folder); it reads folder names only and **writes
+  nothing, so it works on a nearly full disk**. `--snapshot REF` uses a snapshot
+  instead (read only; the plan says how old it is, and every space number is
+  still measured now, so a stale snapshot cannot invent space). Candidates go
+  through the same checks as `cleanup` (links, `.diskyignore`/`--exclude`,
+  labels, git, processes). There is no `--limit`: nothing is hidden.
+- How steps are chosen: by what a step adds AFTER the earlier ones, so hard
+  links and APFS clones count right (two folders holding clones of one file add
+  about 0 and the whole file, not 0 and 0). Folders that share data are taken as
+  one unit; of the units, the tightest single one that reaches the goal, else
+  the biggest first. Space that could not be measured never counts.
+- **Exit 8 `out-of-reach`**: the goal cannot be reached. A state like exit 7:
+  the plan is on stdout, stderr is empty. Exit 0 means reached (or already met).
+- Plan format 1.0 (still unreleased, changed in place): optional `goal`
+  (`free_wanted_bytes`, `free_now_bytes`, `needed_bytes`,
+  `expected_free_after_bytes`, `reached`, `shortfall_bytes`, ...), `left_out`
+  (candidates that passed every check and are not steps, with a reason:
+  `goal_reached`, `adds_nothing`, `unknown_space`, `other_volume`; not the same
+  as `kept`, which is what a check refused), per-step
+  `adds_expected_freed_bytes` and `running_expected_freed_bytes`, and a `walk`
+  source. The reader checks the running sums, the goal arithmetic and that the
+  plan stops at the goal. `cleanup --plan` files are unchanged. The snapshot
+  source's `limit` is absent when there was none.
+- `--out FILE` also writes the plan (same rules as `cleanup --plan`: never
+  replaces a file). It is the only thing `plan` writes; if the volume has less
+  free space than the plan needs, nothing is written and the error says how
+  many bytes it needs.
+- `parse_size` (`disky guard`) refuses a fractional size that overflows
+  (`99999999999999999999.5G`) instead of saturating.
+
 ### Added
 - **`disky cleanup --plan FILE` writes a plan.** One format for people, agents
   and code: the folders disky found it may remove (`steps`: path, real path,
