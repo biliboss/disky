@@ -506,7 +506,7 @@ pub fn cleanup(report: &CleanupReport<'_>, format: Format) -> Result<()> {
         );
         if expected.total.is_none() {
             println!(
-                "(a folder could not be measured, so the total is unknown; at least {} is known)",
+                "(the total could not be measured in full, so it is unknown; at least {} is known)",
                 format_size(expected.known, BINARY)
             );
         }

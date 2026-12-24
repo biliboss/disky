@@ -73,7 +73,16 @@ files, compression are not seen; **Linux reflinks (btrfs, xfs, zfs) are not
 detected** (`FIEMAP_EXTENT_SHARED` says an extent is shared, not by whom, and
 nothing here can test it); a clone changed after cloning that stays while its
 unchanged siblings go makes the shared part count as freed (too high: nothing in
-the attributes tells). Sorting and the text headline use it (unknown last);
+the attributes tells). **macOS before 14** has no `CLONE_REFCNT` (first in
+xnu-10002; the README supports 12+): the request is asked again without it
+(`disk_use::Level`: full, no refcount, private size only; learnt once per
+device per run). The private size is always used when it came back, so a row
+is still exact for "only this folder goes" (a folder holding every copy of a
+clone shows a floor), the shared part of a clone group is never added, and a
+set with such a file has NO total (`null`; `--raw` and the text note print the
+sure part). Full blocks are counted only when the volume's file system name
+(`statfs`) is not `apfs`; on APFS with no answer it is `null`, never the
+blocks. Sorting and the text headline use it (unknown last);
 `--raw` prints it (when null, what could be measured), which is what the guard
 hooks report as freed. Measuring cost: 100 000 small files in one folder, 0.34 s
 for the whole `--path` listing on Linux (dev build, warm cache); on macOS the
@@ -82,7 +91,9 @@ Tests: unit tests in `src/disk_use.rs`, `tests/freed_space.rs` (everywhere:
 sparse, hard links, plan, text; macOS only, real `cp -c` clones: one copy a
 candidate, all copies, original outside or deleted, modified, clone of a clone,
 and the free space of the volume before and after; a skip is a SKIPPED line in
-the CI notes) and a guard hook test.
+the CI notes), the macOS unit tests of `src/disk_use.rs` (every request level
+against real `cp -c` clones, an HFS+ disk image, APFS answering nothing) and a
+guard hook test.
 
 **Kept paths** (`src/keep.rs`): every candidate goes through `keep::check`
 when listed and `keep::recheck` right before each delete/move. A symlink on

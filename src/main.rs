@@ -250,7 +250,7 @@ fn cleanup_paths(args: CleanupPathsArgs) -> anyhow::Result<()> {
                 .sum::<u64>();
         println!("{total}");
         if expected.total.is_none() {
-            eprintln!("unmeasured: a folder could not be measured; the number above counts only what could be");
+            eprintln!("unmeasured: the total could not be measured in full; the number above counts only what is sure");
         }
         let one_line = |text: &str| text.replace(['\n', '\r'], " ");
         for k in &kept {

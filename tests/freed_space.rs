@@ -566,22 +566,24 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
         return;
     }
     let free = || disky::volume::free_bytes(Some(&sb.work())).expect("statvfs");
-    let settle = |before: u64, at_least: u64| {
-        // The volume reports a freed block a moment after the delete.
-        let mut gained = 0;
-        for _ in 0..20 {
-            gained = free().saturating_sub(before);
-            if gained >= at_least {
-                break;
-            }
+    let settle = |before: u64| {
+        // The volume reports a freed block a moment after the delete: read until
+        // the gain stops changing (two equal readings in a row).
+        let mut last = None;
+        for _ in 0..30 {
             std::thread::sleep(std::time::Duration::from_millis(500));
+            let gained = free().saturating_sub(before);
+            if last == Some(gained) {
+                return gained;
+            }
+            last = Some(gained);
         }
-        gained
+        last.unwrap_or(0)
     };
 
     let before = free();
     let report = sb.json(&[&one], &["--apply"]);
-    let gained = settle(before, 1);
+    let gained = settle(before);
     common::ran(&format!(
         "free space, first of two clones removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &one)
@@ -591,7 +593,7 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
 
     let before = free();
     let report = sb.json(&[&two], &["--apply"]);
-    let gained = settle(before, BIG - TOLERANCE);
+    let gained = settle(before);
     common::ran(&format!(
         "free space, last clone removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &two)

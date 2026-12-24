@@ -178,14 +178,7 @@ impl Expected {
             });
         }
         let total = measured.freed_together(&all);
-        let known = total.unwrap_or_else(|| {
-            let measurable: Vec<usize> = all
-                .iter()
-                .copied()
-                .filter(|i| measured.alone(*i).is_ok_and(|u| u.freed.is_some()))
-                .collect();
-            measured.freed_together(&measurable).unwrap_or(0)
-        });
+        let known = total.unwrap_or_else(|| measured.freed_at_least(&all));
         Expected {
             total,
             known,

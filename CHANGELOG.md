@@ -188,6 +188,16 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   the key is present, the total is not below the biggest step, a step measured
   in blocks does not free more than its blocks. The total is not recomputed
   from the steps (it is not their sum).
+- **macOS before 14 does not fail open.** `ATTR_CMNEXT_CLONE_REFCNT` first
+  exists in xnu-10002 (macOS 14); on macOS 12 and 13 `getattrlist` answers
+  `EINVAL` to a request that has it. disky then asks again without it, then
+  for the private size alone (once per device per run). The private size is
+  always used when it comes back: each row stays exact for "only this folder
+  goes", the shared part of a clone group is never added, and a set holding
+  data that is shared with copies that cannot be counted has `null` as its
+  total (`--raw` prints what is sure). All the blocks are counted only on a
+  volume whose file system is not APFS (`statfs`); an APFS volume that says
+  nothing is `null`.
 - `disk_use::measure`: the one function that measures folders for cleanup (it
   replaces `cleanup_paths::disk_usage`).
 

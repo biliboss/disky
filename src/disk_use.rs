@@ -63,8 +63,8 @@
 //!   counts the file itself**: a fresh file has 1, a file and one clone have
 //!   2 each, a clone of a clone makes 3.
 //!
-//! What a macOS CI runner showed (8 MiB file `A`; see the tests in
-//! `tests/clones.rs`, which run the same cases on every CI run):
+//! What a macOS CI runner showed (8 MiB file `A`; the tests of this module and
+//! of `tests/freed_space.rs` run the same cases on every CI run):
 //!
 //! | case | `private` | clone id | refcnt |
 //! |---|---|---|---|
@@ -81,9 +81,45 @@
 //! size: the shared part is never counted for them. The call does not follow
 //! links (`FSOPT_NOFOLLOW`) and runs only for regular files.
 //!
-//! Other tools: `du` and `ncdu` add up `st_blocks` (clones counted in full);
-//! GrandPerspective and DaisyDisk read file sizes. The attributes above are
-//! the ones Apple's `getattrlist(2)` documents for this question.
+//! ## Which macOS knows what
+//!
+//! From the public xnu sources (`bsd/sys/attr.h`, one tag per release):
+//!
+//! | attribute | in `attr.h` of | not yet in | macOS |
+//! |---|---|---|---|
+//! | `ATTR_CMNEXT_PRIVATESIZE` | `xnu-3789.70.16` (the oldest checked) | | 10.12 |
+//! | `ATTR_CMNEXT_CLONEID` | `xnu-6153.101.6` | `xnu-6153.11.26` | 10.15 |
+//! | `ATTR_CMNEXT_CLONE_REFCNT` | `xnu-10002.1.13` | `xnu-8792.41.9`, `xnu-8792.61.2`, `xnu-8792.81.2`, `xnu-8796.101.5`, `xnu-8796.121.2`, `xnu-8796.141.3` (macOS 13) | **14** |
+//!
+//! (Darwin 22 / macOS 13 is `xnu-8792` and `xnu-8796`, Darwin 23 / macOS 14 is
+//! `xnu-10002`; the man page `getattrlist.2` documents the refcount from
+//! `xnu-10002.1.13` too, not in `xnu-8796.141.3`.)
+//!
+//! So on macOS 12 and 13 (the README supports 12+) the refcount does not exist
+//! and `ATTR_CMNEXT_VALIDMASK` does not include its bit: an unknown bit makes
+//! `getattrlist` answer `EINVAL` to the WHOLE request. A request that fails
+//! that way is asked again with less (`Level`: full, without the refcount,
+//! private size only), once per device and per [`measure`] call, so 100 000
+//! files do not make two calls each. What each level can say:
+//!
+//! - **Full** (macOS 14+): everything above.
+//! - **Without the refcount** (macOS 12, 13), or **private size only**: the
+//!   private size is always used when it came back. It is exact for "only this
+//!   file goes" (`FolderUse::freed`). Who else shares the rest is not known, so
+//!   the shared part of a group of clones is NEVER added, and a set that holds a
+//!   file with a private size below its blocks has no total
+//!   ([`Measured::freed_together`] is `None`; [`Measured::freed_at_least`] is
+//!   the sure part). A folder alone that holds all the copies of a clone (none
+//!   outside) is therefore a floor too: the data it would free shows as 0.
+//! - **Nothing came back**: on a volume whose file system name (`statfs`
+//!   `f_fstypename`) is not `apfs` (HFS+, exFAT, a share) there are no clones
+//!   and every block counts. On APFS, or when the name cannot be read, it is
+//!   unknown (`None`), never the blocks. The decision is `decide`; it depends
+//!   on the volume, never on an error code.
+//!
+//! Not looked at: whether it is a clone of a file on another device (cannot be:
+//! clones live on one volume). Other tools: `du` and `ncdu` add up `st_blocks`,
+//! which counts a clone in full.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -119,6 +155,8 @@ struct Inode {
     allocated: u64,
     private: u64,
     clone: Option<CloneGroup>,
+    /// Shares data with files that cannot be counted (no refcount).
+    shares_unknown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +171,8 @@ struct Acc {
     files: u64,
     plain_allocated: u64,
     plain_freed: u64,
+    /// A plain file shares data with files that cannot be counted.
+    plain_shares_unknown: bool,
     inodes: HashMap<Id, Inode>,
     /// Other asked folders found inside this one.
     contains: Vec<usize>,
@@ -146,6 +186,7 @@ impl Acc {
         self.files += other.files;
         self.plain_allocated += other.plain_allocated;
         self.plain_freed += other.plain_freed;
+        self.plain_shares_unknown |= other.plain_shares_unknown;
         for (id, inode) in other.inodes {
             self.inodes
                 .entry(id)
@@ -174,6 +215,13 @@ pub struct Measured {
 /// A folder that cannot be read all the way is an error for that folder (its
 /// number would be a guess); the others are not affected.
 pub fn measure(folders: &[&Path]) -> Measured {
+    measure_at(folders, Level::Full)
+}
+
+/// [`measure`] asking the system for no more than `ceiling`: the tests use it
+/// to run, against real clones, what a macOS without the refcount would do.
+fn measure_at(folders: &[&Path], ceiling: Level) -> Measured {
+    let probe = CloneProbe::new(ceiling);
     let mut ids: HashMap<Id, usize> = HashMap::new();
     let mut duplicate_of = vec![None; folders.len()];
     let mut roots: Vec<io::Result<std::fs::Metadata>> = Vec::new();
@@ -198,7 +246,7 @@ pub fn measure(folders: &[&Path]) -> Measured {
         .zip(folders.par_iter())
         .enumerate()
         .map(|(i, (meta, folder))| {
-            walk_folder(i, folder, meta, &ids).map_err(|e| (e.kind(), e.to_string()))
+            walk_folder(i, folder, meta, &ids, &probe).map_err(|e| (e.kind(), e.to_string()))
         })
         .collect();
     Measured {
@@ -224,18 +272,20 @@ impl Measured {
     /// Folder `i` measured on its own: what is freed if only it goes.
     pub fn alone(&self, i: usize) -> io::Result<FolderUse> {
         let acc = self.acc(i)?;
-        let (allocated, freed) = tally(&[acc]);
+        let counted = tally(&[acc]);
         Ok(FolderUse {
             files: acc.files,
-            allocated,
-            freed: (!acc.clone_unknown).then_some(freed),
+            allocated: counted.allocated,
+            freed: (!acc.clone_unknown).then_some(counted.freed),
         })
     }
 
     /// What is freed if every folder in `which` (indexes into the folders given
     /// to [`measure`]) goes: a file with hard links counts when all its links
     /// are inside the set, clones when all of them are. `None` when any of the
-    /// folders could not be measured in full.
+    /// folders could not be measured in full, and when a file shares data with
+    /// copies that could not be counted (a macOS before 14 gives no refcount):
+    /// then only [`Measured::freed_at_least`] is known.
     pub fn freed_together(&self, which: &[usize]) -> Option<u64> {
         let mut accs = Vec::new();
         for &i in which {
@@ -247,7 +297,22 @@ impl Measured {
                 accs.push(acc);
             }
         }
-        Some(tally(&accs).1)
+        let counted = tally(&accs);
+        (!counted.freed_is_a_floor).then_some(counted.freed)
+    }
+
+    /// What is surely freed if every folder in `which` goes: the same count as
+    /// [`Measured::freed_together`] over the folders that could be measured in
+    /// full, never more than the truth (shared data only counts when every
+    /// copy is known to go).
+    pub fn freed_at_least(&self, which: &[usize]) -> u64 {
+        let accs: Vec<&Acc> = which
+            .iter()
+            .filter(|&&i| !self.covered_by_another(i, which))
+            .filter_map(|&i| self.acc(i).ok())
+            .filter(|acc| !acc.clone_unknown)
+            .collect();
+        tally(&accs).freed
     }
 
     fn acc(&self, i: usize) -> io::Result<&Acc> {
@@ -271,14 +336,24 @@ impl Measured {
     }
 }
 
-/// `(allocated, freed)` for the walks taken together.
-fn tally(walks: &[&Acc]) -> (u64, u64) {
+/// What the walks taken together add up to.
+struct Tally {
+    allocated: u64,
+    freed: u64,
+    /// Some file counted shares data with files nobody could count, so `freed`
+    /// is a floor, not the number.
+    freed_is_a_floor: bool,
+}
+
+fn tally(walks: &[&Acc]) -> Tally {
     let mut allocated = 0;
     let mut freed = 0;
+    let mut freed_is_a_floor = false;
     let mut merged: HashMap<Id, (u64, &Inode)> = HashMap::new();
     for walk in walks {
         allocated += walk.plain_allocated;
         freed += walk.plain_freed;
+        freed_is_a_floor |= walk.plain_shares_unknown;
         for (id, inode) in &walk.inodes {
             merged
                 .entry(*id)
@@ -294,6 +369,7 @@ fn tally(walks: &[&Acc]) -> (u64, u64) {
         }
         allocated += inode.allocated;
         freed += inode.private;
+        freed_is_a_floor |= inode.shares_unknown;
         if let Some(clone) = inode.clone {
             let group =
                 groups
@@ -308,12 +384,17 @@ fn tally(walks: &[&Acc]) -> (u64, u64) {
             freed += size; // the last of the clones goes: the data goes
         }
     }
-    (allocated, freed)
+    Tally {
+        allocated,
+        freed,
+        freed_is_a_floor,
+    }
 }
 
 struct Walk<'a> {
     me: usize,
     ids: &'a HashMap<Id, usize>,
+    probe: &'a CloneProbe,
     acc: Mutex<Acc>,
 }
 
@@ -322,6 +403,7 @@ fn walk_folder(
     folder: &Path,
     meta: io::Result<std::fs::Metadata>,
     ids: &HashMap<Id, usize>,
+    probe: &CloneProbe,
 ) -> io::Result<Acc> {
     let meta = meta?;
     if !meta.is_dir() {
@@ -336,6 +418,7 @@ fn walk_folder(
     let walk = Walk {
         me,
         ids,
+        probe,
         acc: Mutex::new(Acc::default()),
     };
     {
@@ -388,7 +471,7 @@ fn visit<'scope>(scope: &rayon::Scope<'scope>, dir: PathBuf, walk: &'scope Walk<
                     subfolders.push(entry.path());
                 } else {
                     local.files += 1;
-                    count_file(&mut local, &entry.path(), &meta);
+                    count_file(&mut local, &entry.path(), &meta, walk.probe);
                 }
             }
         }
@@ -403,30 +486,32 @@ fn visit<'scope>(scope: &rayon::Scope<'scope>, dir: PathBuf, walk: &'scope Walk<
 }
 
 /// One file that is not a folder: plain, or one that needs the whole set.
-fn count_file(acc: &mut Acc, path: &Path, meta: &std::fs::Metadata) {
+fn count_file(acc: &mut Acc, path: &Path, meta: &std::fs::Metadata, probe: &CloneProbe) {
     let allocated = meta.blocks() * 512;
     // Only a regular file with data can share it. A link, a device, an empty
     // or an all-hole file has nothing to share.
-    let attributes = if meta.is_file() && allocated > 0 {
-        match clone_attributes(path) {
-            Ok(attributes) => attributes,
-            Err(_) => {
-                acc.clone_unknown = true;
-                None
-            }
-        }
+    let decision = if meta.is_file() && allocated > 0 {
+        clone_decision(probe, meta.dev(), path).unwrap_or(Decision::Unknown)
     } else {
-        None
+        Decision::Plain
     };
     // Never more than the blocks the file takes.
-    let private = attributes.map_or(allocated, |a| a.private.min(allocated));
-    let clone = attributes.filter(|a| a.members > 1).map(|a| CloneGroup {
-        id: a.clone_id,
-        members: a.members,
-    });
+    let (private, clone, shares_unknown) = match decision {
+        Decision::Plain => (allocated, None, false),
+        Decision::Known { private, group } => (private.min(allocated), group, false),
+        Decision::PrivateSize { private } => {
+            let private = private.min(allocated);
+            (private, None, private < allocated)
+        }
+        Decision::Unknown => {
+            acc.clone_unknown = true;
+            (allocated, None, false)
+        }
+    };
     if (meta.nlink() <= 1 || !meta.is_file()) && clone.is_none() {
         acc.plain_allocated += allocated;
         acc.plain_freed += private;
+        acc.plain_shares_unknown |= shares_unknown;
         return;
     }
     acc.inodes
@@ -438,40 +523,264 @@ fn count_file(acc: &mut Acc, path: &Path, meta: &std::fs::Metadata) {
             allocated,
             private,
             clone,
+            shares_unknown,
         });
 }
 
-/// What `getattrlist` says about the data of a file on APFS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-struct CloneAttributes {
-    /// Bytes no clone or snapshot holds: freed at once if the file goes.
-    private: u64,
-    clone_id: u64,
-    /// Files with this clone id, itself included.
-    members: u64,
-}
+// ───────────────────────── what the system says about clones ─────────────────
 
-// Not in the `libc` crate (0.2.186); value from xnu `bsd/sys/attr.h`.
-#[cfg(target_os = "macos")]
+// Not all in the `libc` crate (0.2.186); values from xnu `bsd/sys/attr.h`.
+const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
 const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
 
-/// `Ok(None)`: this file system does not say (not APFS, or not macOS).
-/// `Err`: it should say and the call failed: the number is unknown.
+/// What one `getattrlist` request asks for. A macOS that does not know an
+/// attribute bit answers `EINVAL` to the WHOLE request, so a request that is too
+/// ambitious gets nothing, not even the parts the system has. `CLONE_REFCNT`
+/// first appears in xnu-10002 (macOS 14); the others are older (see the module
+/// docs). Every level asks for less than the one above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    /// No request works on this volume.
+    Nothing = 0,
+    /// `PRIVATESIZE`.
+    PrivateOnly = 1,
+    /// `PRIVATESIZE` and `CLONEID`.
+    NoRefcount = 2,
+    /// `PRIVATESIZE`, `CLONEID` and `CLONE_REFCNT`.
+    Full = 3,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Level {
+    fn from_u8(n: u8) -> Level {
+        match n {
+            0 => Level::Nothing,
+            1 => Level::PrivateOnly,
+            2 => Level::NoRefcount,
+            _ => Level::Full,
+        }
+    }
+
+    fn lower(self) -> Level {
+        Level::from_u8((self as u8).saturating_sub(1))
+    }
+
+    /// The `forkattr` bits of the request.
+    fn fork_bits(self) -> u32 {
+        match self {
+            Level::Nothing => 0,
+            Level::PrivateOnly => ATTR_CMNEXT_PRIVATESIZE,
+            Level::NoRefcount => ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID,
+            Level::Full => ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT,
+        }
+    }
+}
+
+/// What came back for one file, whatever the request asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Reply {
+    /// Bytes no clone or snapshot holds: freed at once if the file goes.
+    private: Option<u64>,
+    clone_id: Option<u64>,
+    /// Files with this clone id, itself included.
+    refcount: Option<u64>,
+}
+
+/// Can the volume of a file hold clones at all?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Volume {
+    Apfs,
+    /// A file system that has no clones (HFS+, exFAT, a network share, ...).
+    NoClones,
+    /// `statfs` failed: nobody knows.
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn volume_from_type_name(name: &[u8]) -> Volume {
+    if name == b"apfs" {
+        Volume::Apfs
+    } else {
+        Volume::NoClones
+    }
+}
+
+/// What a file's numbers are, decided from the reply and the volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Decision {
+    /// The volume cannot hold clones: every block is the file's own.
+    Plain,
+    /// The system gave the whole answer. `group` is the clone group (files that
+    /// share all their data) when it has more than the file itself.
+    Known {
+        private: u64,
+        group: Option<CloneGroup>,
+    },
+    /// The private size came back but not who shares the rest (no refcount): it
+    /// is exact for "only this file goes", and the shared part can never be
+    /// counted.
+    PrivateSize { private: u64 },
+    /// A volume that can hold clones said nothing: not measurable.
+    Unknown,
+}
+
+/// The one place that decides what a reply means. Never "all the blocks"
+/// because a call failed or an attribute is missing: only for a volume that
+/// really cannot hold clones.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn decide(reply: Reply, volume: Volume) -> Decision {
+    match reply {
+        Reply {
+            private: Some(private),
+            clone_id: Some(id),
+            refcount: Some(members),
+        } => Decision::Known {
+            private,
+            group: (members > 1).then_some(CloneGroup { id, members }),
+        },
+        Reply {
+            private: Some(private),
+            ..
+        } => Decision::PrivateSize { private },
+        Reply { private: None, .. } => match volume {
+            Volume::NoClones => Decision::Plain,
+            Volume::Apfs | Volume::Unknown => Decision::Unknown,
+        },
+    }
+}
+
+/// Is this the answer of a system that does not know the request (as opposed
+/// to a failure of this file)?
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn request_not_understood(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOSYS)
+    )
+}
+
+/// What works on each device, learnt on the way and kept for one
+/// [`measure`] call: 100 000 files ask once, not twice each.
+struct CloneProbe {
+    ceiling: Level,
+    devices: std::sync::RwLock<HashMap<u64, std::sync::Arc<Device>>>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Device {
+    level: std::sync::atomic::AtomicU8,
+    volume: std::sync::OnceLock<Volume>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl CloneProbe {
+    fn new(ceiling: Level) -> CloneProbe {
+        CloneProbe {
+            ceiling,
+            devices: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn device(&self, dev: u64) -> std::sync::Arc<Device> {
+        if let Some(device) = self
+            .devices
+            .read()
+            .expect("no panic holds the lock")
+            .get(&dev)
+        {
+            return device.clone();
+        }
+        self.devices
+            .write()
+            .expect("no panic holds the lock")
+            .entry(dev)
+            .or_insert_with(|| {
+                std::sync::Arc::new(Device {
+                    level: std::sync::atomic::AtomicU8::new(self.ceiling as u8),
+                    volume: std::sync::OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Device {
+    fn level(&self) -> Level {
+        Level::from_u8(self.level.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Ask with the best request this device is known to answer. A request the
+    /// system does not understand lowers the level for the whole device (never
+    /// raises it) and asks again with less; any other error is the file's.
+    fn ask(&self, mut request: impl FnMut(Level) -> io::Result<Reply>) -> io::Result<Reply> {
+        loop {
+            let level = self.level();
+            if level == Level::Nothing {
+                return Ok(Reply::default());
+            }
+            match request(level) {
+                Err(e) if request_not_understood(&e) => {
+                    self.level
+                        .fetch_min(level.lower() as u8, std::sync::atomic::Ordering::Relaxed);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// What the system says about the data of `path` (a regular file with data).
 #[cfg(not(target_os = "macos"))]
-fn clone_attributes(_path: &Path) -> io::Result<Option<CloneAttributes>> {
-    Ok(None)
+fn clone_decision(_probe: &CloneProbe, _dev: u64, _path: &Path) -> io::Result<Decision> {
+    // No clones are known here: the blocks are the file's own. (Reflinks of
+    // btrfs / xfs / zfs are not seen, see the module docs.)
+    Ok(Decision::Plain)
 }
 
 #[cfg(target_os = "macos")]
-fn clone_attributes(path: &Path) -> io::Result<Option<CloneAttributes>> {
+fn clone_decision(probe: &CloneProbe, dev: u64, path: &Path) -> io::Result<Decision> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let path = CString::new(path.as_os_str().as_bytes())
+    let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL byte"))?;
-    // PRIVATESIZE, CLONEID and the flags are asked with the refcount, the
-    // combination the CI probe ran; ATTR_CMN_RETURNED_ATTRS says which came back.
+    let device = probe.device(dev);
+    let reply = device.ask(|level| request(&c_path, level))?;
+    // Only a reply without the private size needs the volume.
+    let volume = if reply.private.is_none() {
+        *device.volume.get_or_init(|| volume_of(&c_path))
+    } else {
+        Volume::Unknown
+    };
+    Ok(decide(reply, volume))
+}
+
+#[cfg(target_os = "macos")]
+fn volume_of(path: &std::ffi::CStr) -> Volume {
+    // SAFETY: `statfs` is plain data (zero is valid); `path` is NUL-terminated.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return Volume::Unknown;
+    }
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    volume_from_type_name(&name)
+}
+
+/// One `getattrlist` call: `FSOPT_ATTR_CMN_EXTENDED` makes `forkattr` the
+/// extended common attributes (xnu `bsd/sys/attr.h`); `FSOPT_NOFOLLOW` never
+/// follows a link.
+#[cfg(target_os = "macos")]
+fn request(path: &std::ffi::CStr, level: Level) -> io::Result<Reply> {
     let mut wanted = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -479,17 +788,13 @@ fn clone_attributes(path: &Path) -> io::Result<Option<CloneAttributes>> {
         volattr: 0,
         dirattr: 0,
         fileattr: 0,
-        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE
-            | libc::ATTR_CMNEXT_CLONEID
-            | libc::ATTR_CMNEXT_EXT_FLAGS
-            | ATTR_CMNEXT_CLONE_REFCNT,
+        forkattr: level.fork_bits(),
     };
     #[repr(C, align(8))]
     struct Buffer([u8; 128]);
     let mut buffer = Buffer([0; 128]);
     // SAFETY: `path` is a NUL-terminated string that outlives the call;
-    // `wanted` and `buffer` are valid for the sizes given. FSOPT_NOFOLLOW: a
-    // link is not followed.
+    // `wanted` and `buffer` are valid for the sizes given.
     let status = unsafe {
         libc::getattrlist(
             path.as_ptr(),
@@ -500,31 +805,22 @@ fn clone_attributes(path: &Path) -> io::Result<Option<CloneAttributes>> {
         )
     };
     if status != 0 {
-        let error = io::Error::last_os_error();
-        // A volume that has no such attributes (HFS+, exFAT, a network share)
-        // cannot hold clones: its blocks are the answer.
-        return match error.raw_os_error() {
-            Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) => Ok(None),
-            _ => Err(error),
-        };
+        return Err(io::Error::last_os_error());
     }
-    Ok(parse_clone_attributes(&buffer.0))
+    parse_reply(&buffer.0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "getattrlist: unreadable reply"))
 }
 
 /// The buffer `getattrlist` fills for `ATTR_CMN_RETURNED_ATTRS` in `commonattr`
-/// and the four extended attributes in `forkattr`:
+/// and the extended attributes in `forkattr`:
 ///
 /// `u32` length; `attribute_set_t` (five `u32`: common, volume, directory, file,
 /// fork) of what came back; then, in the order of their bits, `PRIVATESIZE`
-/// (`u64`, `0x8`), `CLONEID` (`u64`, `0x100`), `EXT_FLAGS` (`u64`, `0x200`),
-/// `CLONE_REFCNT` (`u32`, `0x1000`). `None` unless the private size, the clone
-/// id and the refcount all came back (the volume does not track clones).
+/// (`u64`, `0x8`), `CLONEID` (`u64`, `0x100`), `CLONE_REFCNT` (`u32`, `0x1000`),
+/// each only when its bit is in the returned set. A part that did not come back
+/// is `None`; `None` for the whole when the buffer is not what it says.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_clone_attributes(buffer: &[u8]) -> Option<CloneAttributes> {
-    const PRIVATESIZE: u32 = 0x0000_0008;
-    const CLONEID: u32 = 0x0000_0100;
-    const EXT_FLAGS: u32 = 0x0000_0200;
-    const CLONE_REFCNT: u32 = 0x0000_1000;
+fn parse_reply(buffer: &[u8]) -> Option<Reply> {
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_ne_bytes(buffer.get(at..at + 4)?.try_into().ok()?))
     };
@@ -537,32 +833,23 @@ fn parse_clone_attributes(buffer: &[u8]) -> Option<CloneAttributes> {
     }
     let returned_fork = word(4 + 4 * 4)?;
     let mut at = 4 + 5 * 4;
-    let mut private = None;
-    let mut clone_id = None;
-    let mut refcnt = None;
-    if returned_fork & PRIVATESIZE != 0 {
-        private = Some(wide(at)?);
+    let mut reply = Reply::default();
+    if returned_fork & ATTR_CMNEXT_PRIVATESIZE != 0 {
+        reply.private = Some(wide(at)?);
         at += 8;
     }
-    if returned_fork & CLONEID != 0 {
-        clone_id = Some(wide(at)?);
+    if returned_fork & ATTR_CMNEXT_CLONEID != 0 {
+        reply.clone_id = Some(wide(at)?);
         at += 8;
     }
-    if returned_fork & EXT_FLAGS != 0 {
-        at += 8;
-    }
-    if returned_fork & CLONE_REFCNT != 0 {
-        refcnt = Some(u64::from(word(at)?));
+    if returned_fork & ATTR_CMNEXT_CLONE_REFCNT != 0 {
+        reply.refcount = Some(u64::from(word(at)?));
         at += 4;
     }
     if at > length {
         return None;
     }
-    Some(CloneAttributes {
-        private: private?,
-        clone_id: clone_id?,
-        members: refcnt?,
-    })
+    Some(reply)
 }
 
 #[cfg(all(test, unix))]
@@ -724,7 +1011,7 @@ mod tests {
     }
 
     /// The buffer of the macOS call, built by hand: the parser is the same on
-    /// every system, and the real call is tested on macOS in `tests/clones.rs`.
+    /// every system, and the real call is tested on macOS below.
     fn buffer(fork: u32, values: &[u8]) -> Vec<u8> {
         let mut b = vec![0u8; 4];
         for word in [0x8000_0000u32, 0, 0, 0, fork] {
@@ -737,25 +1024,504 @@ mod tests {
     }
 
     #[test]
-    fn the_clone_attributes_buffer_is_read_in_the_order_of_the_bits() {
+    fn the_reply_buffer_is_read_in_the_order_of_the_bits() {
         let mut values = Vec::new();
         values.extend(8_388_608u64.to_ne_bytes()); // private size
         values.extend(3_094_740u64.to_ne_bytes()); // clone id
-        values.extend(0x43u64.to_ne_bytes()); // flags
         values.extend(2u32.to_ne_bytes()); // refcount
-        let b = buffer(0x1308, &values);
-        assert_eq!(b.len(), 52, "the length the macOS probe printed");
+        let b = buffer(0x1108, &values);
         assert_eq!(
-            parse_clone_attributes(&b),
-            Some(CloneAttributes {
-                private: 8_388_608,
-                clone_id: 3_094_740,
-                members: 2
+            parse_reply(&b),
+            Some(Reply {
+                private: Some(8_388_608),
+                clone_id: Some(3_094_740),
+                refcount: Some(2)
             })
         );
-        // Something missing, or a buffer shorter than it says: no answer.
-        assert_eq!(parse_clone_attributes(&buffer(0x0008, &values[..8])), None);
-        assert_eq!(parse_clone_attributes(&b[..40]), None);
-        assert_eq!(parse_clone_attributes(&[]), None);
+        // A part that did not come back is None; the others are still read.
+        assert_eq!(
+            parse_reply(&buffer(0x0108, &values[..16])),
+            Some(Reply {
+                private: Some(8_388_608),
+                clone_id: Some(3_094_740),
+                refcount: None
+            })
+        );
+        assert_eq!(
+            parse_reply(&buffer(0x0008, &values[..8])),
+            Some(Reply {
+                private: Some(8_388_608),
+                clone_id: None,
+                refcount: None
+            })
+        );
+        assert_eq!(parse_reply(&buffer(0, &[])), Some(Reply::default()));
+        // A buffer shorter than it says, or than its bits say: unreadable.
+        assert_eq!(parse_reply(&buffer(0x1108, &values[..8])), None);
+        assert_eq!(parse_reply(&b[..40]), None);
+        assert_eq!(parse_reply(&[]), None);
+    }
+
+    const FULL: Reply = Reply {
+        private: Some(0),
+        clone_id: Some(7),
+        refcount: Some(2),
+    };
+
+    #[test]
+    fn a_full_answer_gives_the_private_size_and_the_clone_group() {
+        for volume in [Volume::Apfs, Volume::NoClones, Volume::Unknown] {
+            assert_eq!(
+                decide(FULL, volume),
+                Decision::Known {
+                    private: 0,
+                    group: Some(CloneGroup { id: 7, members: 2 })
+                }
+            );
+        }
+        // Refcount 1: nobody shares it.
+        let alone = Reply {
+            private: Some(4096),
+            clone_id: Some(8),
+            refcount: Some(1),
+        };
+        assert_eq!(
+            decide(alone, Volume::Apfs),
+            Decision::Known {
+                private: 4096,
+                group: None
+            }
+        );
+    }
+
+    #[test]
+    fn without_the_refcount_the_private_size_is_still_used() {
+        // What a macOS before 14 gives: private size and clone id, no refcount.
+        let no_refcount = Reply {
+            refcount: None,
+            ..FULL
+        };
+        // Or the private size alone.
+        let private_only = Reply {
+            clone_id: None,
+            refcount: None,
+            ..FULL
+        };
+        for reply in [no_refcount, private_only] {
+            for volume in [Volume::Apfs, Volume::NoClones, Volume::Unknown] {
+                assert_eq!(
+                    decide(reply, volume),
+                    Decision::PrivateSize { private: 0 },
+                    "{reply:?} on {volume:?} is never all the blocks"
+                );
+            }
+        }
+        // Not even a refcount without the rest makes it a group.
+        let odd = Reply {
+            private: Some(5),
+            clone_id: None,
+            refcount: Some(3),
+        };
+        assert_eq!(
+            decide(odd, Volume::Apfs),
+            Decision::PrivateSize { private: 5 }
+        );
+    }
+
+    #[test]
+    fn no_answer_at_all_is_unknown_on_apfs_and_plain_only_where_clones_do_not_exist() {
+        let nothing = Reply::default();
+        assert_eq!(decide(nothing, Volume::Apfs), Decision::Unknown);
+        assert_eq!(decide(nothing, Volume::Unknown), Decision::Unknown);
+        assert_eq!(decide(nothing, Volume::NoClones), Decision::Plain);
+        // Without the private size the rest is no answer either.
+        let id_only = Reply {
+            private: None,
+            clone_id: Some(1),
+            refcount: Some(2),
+        };
+        assert_eq!(decide(id_only, Volume::Apfs), Decision::Unknown);
+    }
+
+    #[test]
+    fn the_volume_is_apfs_by_the_name_the_system_gives_it() {
+        assert_eq!(volume_from_type_name(b"apfs"), Volume::Apfs);
+        for other in [
+            &b"hfs"[..],
+            b"exfat",
+            b"msdos",
+            b"smbfs",
+            b"nfs",
+            b"",
+            b"APFS",
+        ] {
+            assert_eq!(volume_from_type_name(other), Volume::NoClones);
+        }
+    }
+
+    fn einval() -> io::Error {
+        io::Error::from_raw_os_error(libc::EINVAL)
+    }
+
+    #[test]
+    fn a_request_the_system_does_not_understand_asks_again_with_less_and_remembers() {
+        let probe = CloneProbe::new(Level::Full);
+        let device = probe.device(1);
+        let mut asked = Vec::new();
+        // A system that knows the private size and the clone id, not the refcount.
+        let answer = |asked: &mut Vec<Level>, level: Level| {
+            asked.push(level);
+            if level > Level::NoRefcount {
+                Err(einval())
+            } else {
+                Ok(Reply {
+                    private: Some(1),
+                    clone_id: Some(2),
+                    refcount: None,
+                })
+            }
+        };
+        let reply = device.ask(|l| answer(&mut asked, l)).unwrap();
+        assert_eq!(reply.private, Some(1));
+        assert_eq!(asked, [Level::Full, Level::NoRefcount]);
+        // The next file on the device does not try the failed request again.
+        asked.clear();
+        device.ask(|l| answer(&mut asked, l)).unwrap();
+        assert_eq!(asked, [Level::NoRefcount]);
+        // Another device learns for itself.
+        asked.clear();
+        probe.device(2).ask(|l| answer(&mut asked, l)).unwrap();
+        assert_eq!(asked, [Level::Full, Level::NoRefcount]);
+    }
+
+    #[test]
+    fn the_levels_go_down_to_the_private_size_and_then_to_nothing() {
+        let probe = CloneProbe::new(Level::Full);
+        let device = probe.device(1);
+        let mut asked = Vec::new();
+        let reply = device
+            .ask(|level| {
+                asked.push(level);
+                if level == Level::PrivateOnly {
+                    Ok(Reply {
+                        private: Some(9),
+                        ..Reply::default()
+                    })
+                } else {
+                    Err(einval())
+                }
+            })
+            .unwrap();
+        assert_eq!(reply.private, Some(9));
+        assert_eq!(asked, [Level::Full, Level::NoRefcount, Level::PrivateOnly]);
+
+        // Nothing works: an empty reply (the volume decides what it means), and
+        // no more calls for this device.
+        let device = probe.device(2);
+        let mut calls = 0;
+        for _ in 0..3 {
+            let reply = device
+                .ask(|_| {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+                })
+                .unwrap();
+            assert_eq!(reply, Reply::default());
+        }
+        assert_eq!(calls, 3, "one try per level, once");
+    }
+
+    #[test]
+    fn an_error_of_the_file_is_not_a_reason_to_ask_for_less() {
+        let probe = CloneProbe::new(Level::Full);
+        let device = probe.device(1);
+        let mut calls = 0;
+        let error = device
+            .ask(|_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            })
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(calls, 1);
+        assert_eq!(device.level(), Level::Full);
+    }
+
+    #[test]
+    fn the_ceiling_is_where_asking_starts() {
+        let probe = CloneProbe::new(Level::NoRefcount);
+        let mut asked = Vec::new();
+        probe
+            .device(1)
+            .ask(|level| {
+                asked.push(level);
+                Ok(Reply::default())
+            })
+            .unwrap();
+        assert_eq!(asked, [Level::NoRefcount]);
+        assert_eq!(
+            Level::Full.fork_bits(),
+            ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT
+        );
+        assert_eq!(Level::NoRefcount.fork_bits() & ATTR_CMNEXT_CLONE_REFCNT, 0);
+        assert_eq!(Level::PrivateOnly.fork_bits(), ATTR_CMNEXT_PRIVATESIZE);
+    }
+
+    /// A walk of one file that shares data with copies nobody could count:
+    /// alone it is exact, together the number is only a floor.
+    #[test]
+    fn data_shared_with_uncounted_copies_makes_the_total_unknown_and_never_the_full_blocks() {
+        let measured = Measured {
+            walks: vec![Ok(Acc {
+                files: 1,
+                plain_allocated: 1000,
+                plain_freed: 10,
+                plain_shares_unknown: true,
+                ..Acc::default()
+            })],
+            duplicate_of: vec![None],
+        };
+        let alone = measured.alone(0).unwrap();
+        assert_eq!((alone.allocated, alone.freed), (1000, Some(10)));
+        assert_eq!(measured.freed_together(&[0]), None);
+        assert_eq!(measured.freed_at_least(&[0]), 10, "not the 1000 blocks");
+    }
+
+    #[test]
+    fn on_this_system_a_file_with_nothing_shared_is_exact_at_every_level() {
+        let t = tmp();
+        let folder = t.path().join("f");
+        write(&folder.join("a"), 3 * MIB as usize);
+        for level in [Level::Full, Level::NoRefcount, Level::PrivateOnly] {
+            let measured = measure_at(&[folder.as_path()], level);
+            let freed = measured.freed_together(&[0]).unwrap();
+            assert_eq!(Some(freed), measured.alone(0).unwrap().freed, "{level:?}");
+            assert!(freed >= 3 * MIB, "{level:?}: {freed}");
+        }
+    }
+}
+
+/// Real APFS clones (`cp -c`) on a macOS runner, at every level of the request:
+/// the fallback for a macOS that does not know the refcount is run against the
+/// same files as the full request, so it is exercised and not only reasoned.
+/// The numbers go to the CI notes (`DISKY_TEST_NOTES`).
+#[cfg(all(test, target_os = "macos"))]
+mod apfs_clones {
+    use super::*;
+    use std::io::Write;
+    use std::process::Command;
+
+    const SIZE: u64 = 16 << 20;
+    const SLACK: u64 = 256 * 1024;
+
+    fn note(line: &str) {
+        eprintln!("{line}");
+        if let Some(path) = std::env::var_os("DISKY_TEST_NOTES") {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "- {line}");
+            }
+        }
+    }
+
+    fn noise() -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..SIZE as usize)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Three folders, `original/f`, `one/f` (a clone of it) and `two/f` (a clone
+    /// of the clone), made with the system's `cp -c`.
+    struct Trio {
+        _dir: tempfile::TempDir,
+        folders: [PathBuf; 3],
+    }
+
+    fn trio() -> Trio {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let folders = ["original", "one", "two"].map(|n| root.join(n));
+        for f in &folders {
+            std::fs::create_dir(f).unwrap();
+        }
+        std::fs::write(folders[0].join("f"), noise()).unwrap();
+        for (from, to) in [(0, 1), (1, 2)] {
+            let done = Command::new("cp")
+                .arg("-c")
+                .arg(folders[from].join("f"))
+                .arg(folders[to].join("f"))
+                .status()
+                .unwrap();
+            assert!(done.success(), "cp -c needs APFS");
+        }
+        Trio { _dir: dir, folders }
+    }
+
+    fn refs(folders: &[PathBuf]) -> Vec<&Path> {
+        folders.iter().map(|f| f.as_path()).collect()
+    }
+
+    fn near(what: &str, got: u64, want: u64) {
+        assert!(
+            (want..=want + SLACK).contains(&got),
+            "{what}: {got} is not {want} (+{SLACK})"
+        );
+    }
+
+    #[test]
+    fn the_full_request_counts_the_data_once_when_every_copy_goes() {
+        let t = trio();
+        let m = measure_at(&refs(&t.folders), Level::Full);
+        for i in 0..3 {
+            near("alone", m.alone(i).unwrap().freed.unwrap(), 0);
+        }
+        near("two of three", m.freed_together(&[1, 2]).unwrap(), 0);
+        near("all three", m.freed_together(&[0, 1, 2]).unwrap(), SIZE);
+        note(&format!(
+            "RAN: clone request, full (private + clone id + refcount): each copy alone {:?}, two of three {:?}, all three {:?}",
+            m.alone(1).unwrap().freed,
+            m.freed_together(&[1, 2]),
+            m.freed_together(&[0, 1, 2])
+        ));
+    }
+
+    /// What a macOS before 14 does: private size and clone id, no refcount (and
+    /// the private size alone, below it). One copy alone is still exact; the
+    /// total with shared data is unknown, never the full blocks.
+    #[test]
+    fn without_the_refcount_a_clone_is_never_counted_as_its_full_blocks() {
+        for level in [Level::NoRefcount, Level::PrivateOnly] {
+            let t = trio();
+            let m = measure_at(&refs(&t.folders), level);
+            for i in 0..3 {
+                let alone = m.alone(i).unwrap();
+                near("alone", alone.freed.unwrap(), 0);
+                assert!(alone.allocated >= SIZE, "SIZE still claims its blocks");
+            }
+            assert_eq!(m.freed_together(&[1, 2]), None, "{level:?}");
+            assert_eq!(m.freed_together(&[0, 1, 2]), None, "{level:?}");
+            assert!(m.freed_at_least(&[0, 1, 2]) <= 3 * SLACK, "{level:?}");
+            note(&format!(
+                "RAN: clone request without the refcount ({level:?}): each copy alone {:?}, two of three {:?} (unknown), all three {:?} (unknown), at least {}",
+                m.alone(1).unwrap().freed,
+                m.freed_together(&[1, 2]),
+                m.freed_together(&[0, 1, 2]),
+                m.freed_at_least(&[0, 1, 2])
+            ));
+        }
+    }
+
+    #[test]
+    fn without_the_refcount_a_modified_clone_frees_its_own_blocks_and_a_plain_file_all_of_them() {
+        use std::io::{Seek, SeekFrom};
+        let t = trio();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(t.folders[1].join("f"))
+            .unwrap();
+        f.seek(SeekFrom::Start(4 << 20)).unwrap();
+        f.write_all(&noise()[..1 << 20]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let plain = t.folders[0].parent().unwrap().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::write(plain.join("f"), noise()).unwrap();
+        let mut folders = t.folders.to_vec();
+        folders.push(plain);
+        for level in [Level::Full, Level::NoRefcount, Level::PrivateOnly] {
+            let m = measure_at(&refs(&folders), level);
+            near(
+                "the changed 1 MiB",
+                m.alone(1).unwrap().freed.unwrap(),
+                1 << 20,
+            );
+            near("a plain file", m.alone(3).unwrap().freed.unwrap(), SIZE);
+            // The private size says it shares nothing: exact, at every level.
+            near(
+                "a plain file together",
+                m.freed_together(&[3]).unwrap(),
+                SIZE,
+            );
+            if level != Level::Full {
+                assert_eq!(
+                    m.freed_together(&[1]),
+                    None,
+                    "{level:?}: shares, with whom?"
+                );
+            }
+        }
+    }
+
+    /// APFS that answers nothing is not a volume without clones: unknown.
+    #[test]
+    fn an_apfs_volume_that_answers_nothing_is_unknown_not_all_its_blocks() {
+        let t = trio();
+        let m = measure_at(&refs(&t.folders), Level::Nothing);
+        for i in 0..3 {
+            let alone = m.alone(i).unwrap();
+            assert!(alone.allocated >= SIZE);
+            assert_eq!(alone.freed, None);
+        }
+        assert_eq!(m.freed_together(&[0, 1, 2]), None);
+        assert!(m.freed_at_least(&[0, 1, 2]) < SIZE);
+        note("RAN: clone request answering nothing on APFS: unknown (null), not the full blocks");
+    }
+
+    /// An HFS+ volume (a small disk image) cannot hold clones: its blocks are
+    /// the answer, at the full request and at every level below it. Skipped, with
+    /// a note, where `hdiutil` cannot make or mount one.
+    #[test]
+    fn an_hfs_volume_counts_all_its_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let image = root.join("hfs.dmg");
+        let mount = root.join("mnt");
+        std::fs::create_dir(&mount).unwrap();
+        let made = Command::new("hdiutil")
+            .args([
+                "create", "-size", "16m", "-fs", "HFS+", "-volname", "DiskyHfs",
+            ])
+            .arg(&image)
+            .output();
+        let attached = made.as_ref().is_ok_and(|o| o.status.success())
+            && Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image)
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !attached {
+            note("SKIPPED: an HFS+ disk image could not be made or mounted here (hdiutil)");
+            return;
+        }
+        struct Detach(PathBuf);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                let _ = Command::new("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+        let _detach = Detach(mount.clone());
+        let folder = mount.join("f");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a"), vec![9u8; 4 << 20]).unwrap();
+        for level in [Level::Full, Level::NoRefcount, Level::PrivateOnly] {
+            let m = measure_at(&[folder.as_path()], level);
+            let freed = m.freed_together(&[0]).unwrap();
+            near(&format!("{level:?} on HFS+"), freed, 4 << 20);
+            assert_eq!(m.alone(0).unwrap().freed, Some(freed));
+        }
+        note("RAN: HFS+ disk image: a 4 MiB file counts all its blocks at every request level");
     }
 }
