@@ -1602,29 +1602,30 @@ fn the_default_receipt_is_a_new_file_next_to_the_snapshots() {
 /// SIGKILL, and return the receipt file's folded content.
 fn killed_at(sb: &Sandbox, plan: &Path, point: &str) -> Receipt {
     let mark = sb.root.join(format!("mark-{point}").replace(':', "-"));
-    let mut child = sb
-        .command()
-        .arg("apply")
-        .arg(plan)
-        .args(["--apply", "--format", "json", "--receipt"])
-        .arg(sb.receipt_file("killed"))
-        .env("DISKY_TEST_APPLY_PAUSE", point)
-        .env("DISKY_TEST_APPLY_PAUSE_MARK", &mark)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Running(
+        sb.command()
+            .arg("apply")
+            .arg(plan)
+            .args(["--apply", "--format", "json", "--receipt"])
+            .arg(sb.receipt_file("killed"))
+            .env("DISKY_TEST_APPLY_PAUSE", point)
+            .env("DISKY_TEST_APPLY_PAUSE_MARK", &mark)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     while !mark.exists() {
         assert!(Instant::now() < deadline, "the run never reached {point}");
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             panic!("the run ended ({status}) before {point}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
     let bytes = fs::read(sb.receipt_file("killed")).unwrap();
     sb.schema.check_file(&bytes);
     Receipt::from_journal(&bytes).unwrap()
@@ -1677,19 +1678,20 @@ fn two_runs_at_once_in_one_home_the_second_exits_6_and_removes_nothing() {
     let b = sb.project("b", MIB);
     let plan = sb.cleanup_plan("p", &[&a, &b]);
     let mark = sb.root.join("mark-first");
-    let mut first = sb
-        .command()
-        .arg("apply")
-        .arg(&plan)
-        .args(["--apply", "--format", "json", "--receipt"])
-        .arg(sb.receipt_file("first"))
-        .env("DISKY_TEST_APPLY_PAUSE", "started:0")
-        .env("DISKY_TEST_APPLY_PAUSE_MARK", &mark)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut first = Running(
+        sb.command()
+            .arg("apply")
+            .arg(&plan)
+            .args(["--apply", "--format", "json", "--receipt"])
+            .arg(sb.receipt_file("first"))
+            .env("DISKY_TEST_APPLY_PAUSE", "started:0")
+            .env("DISKY_TEST_APPLY_PAUSE_MARK", &mark)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     while !mark.exists() {
         assert!(Instant::now() < deadline);
@@ -1707,8 +1709,8 @@ fn two_runs_at_once_in_one_home_the_second_exits_6_and_removes_nothing() {
     assert!(!sb.receipt_file("second").exists());
     // A dry run does not need the lock.
     assert_eq!(code(&sb.dry(&plan, &[])), 0);
-    first.kill().unwrap();
-    first.wait().unwrap();
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
     // The lock went with the process: the next run works.
     let out = sb.real(&plan, "third", &[], &[]);
     assert_eq!(code(&out), 0, "{out:?}");
