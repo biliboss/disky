@@ -408,7 +408,7 @@ pub fn check_plan(
                     Some(_) => {}
                 }
                 if let Some(targets) = planned_targets {
-                    if !targets.iter().any(|t| *t == hit.category) {
+                    if !targets.contains(&hit.category) {
                         return Err(at(format!(
                             "the category {:?} is not one the plan says it looked for",
                             hit.category

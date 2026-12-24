@@ -755,10 +755,10 @@ impl Receipt {
             events.push(parse_line(line, n + 1)?);
         }
         if !tail.is_empty() {
-            match parse_line(tail, lines.len() + 1) {
-                Ok(event) => events.push(event),
-                // Cut short by a crash: the receipt is what came before it.
-                Err(_) => {}
+            // A last line that does not parse was cut short by a crash: the
+            // receipt is what came before it.
+            if let Ok(event) = parse_line(tail, lines.len() + 1) {
+                events.push(event);
             }
         }
         Receipt::fold(events)
