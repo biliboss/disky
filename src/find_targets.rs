@@ -25,10 +25,14 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// How many unreadable folders are named in [`Unreadable::examples`].
 pub const MAX_UNREADABLE_EXAMPLES: usize = 5;
+
+/// A search inside a kept folder reads this many entries on the calling thread
+/// before it moves to the thread pool (see [`Searcher::search_inside`]).
+const SERIAL_WALK_ENTRIES: u64 = 2_000;
 
 /// Folders the walk could not read (permission denied, an I/O error): what is
 /// inside them was not seen, so a candidate there is missing from the plan and
@@ -87,8 +91,15 @@ impl Found {
 }
 
 /// Looks for folders named like a cleanup target.
+///
+/// Every walk of one `Searcher` runs on ONE thread pool, made on the first walk.
+/// A pool per walk costs a thread per CPU each time, which is nothing for one
+/// walk and the whole bill for a person's `node_modules/.pnpm` with thousands of
+/// kept folders to search inside (1 500 folders: 18 000 threads started, over a
+/// second of system time).
 pub struct Searcher {
     names: Arc<HashSet<OsString>>,
+    pool: OnceLock<Arc<rayon::ThreadPool>>,
 }
 
 /// Folders named like a cleanup target of `targets` (category names, as for
@@ -106,7 +117,20 @@ impl Searcher {
                     .map(|(_, base)| OsString::from(base))
                     .collect(),
             ),
+            pool: OnceLock::new(),
         }
+    }
+
+    fn pool(&self) -> Arc<rayon::ThreadPool> {
+        Arc::clone(self.pool.get_or_init(|| {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(num_cpus::get())
+                    .thread_name(|n| format!("disky-walk-{n}"))
+                    .build()
+                    .expect("a thread pool can be made"),
+            )
+        }))
     }
 
     /// The first look: `root` must be a readable folder.
@@ -124,7 +148,9 @@ impl Searcher {
                 root.display()
             )));
         }
-        Ok(self.walk(root))
+        Ok(self
+            .walk(root, None)
+            .expect("a walk without a limit finishes"))
     }
 
     /// Candidates strictly inside `folder`, a candidate that was kept: what
@@ -133,17 +159,36 @@ impl Searcher {
     /// the walk does not enter a candidate. Never an error: a folder that is
     /// gone is skipped, one that cannot be read is counted in
     /// [`Found::unreadable`].
+    ///
+    /// Most of them hold little (a pnpm project has one `.pnpm/<name>/node_modules`
+    /// per package, thousands of them, each with one folder inside), and a walk on
+    /// the pool costs more than reading a handful of entries. So the walk starts
+    /// on this thread and, past [`SERIAL_WALK_ENTRIES`] entries, starts again on
+    /// the pool: what it finds is the same either way.
     pub fn search_inside(&self, folder: &Path) -> Found {
-        self.walk(folder)
+        self.walk(folder, Some(SERIAL_WALK_ENTRIES))
+            .unwrap_or_else(|| {
+                self.walk(folder, None)
+                    .expect("a walk without a limit finishes")
+            })
     }
 
-    fn walk(&self, root: &Path) -> Found {
+    /// `serial_limit`: walk on this thread and give up (`None`) after that many
+    /// entries; without it, walk on the pool.
+    fn walk(&self, root: &Path, serial_limit: Option<u64>) -> Option<Found> {
         let seen = Arc::new(AtomicU64::new(0));
         let (prune_names, prune_seen) = (Arc::clone(&self.names), Arc::clone(&seen));
         let walk = WalkDir::new(root)
             .skip_hidden(false)
             .follow_links(false)
-            .parallelism(Parallelism::RayonNewPool(num_cpus::get()))
+            .parallelism(match serial_limit {
+                Some(_) => Parallelism::Serial,
+                None => Parallelism::RayonExistingPool {
+                    pool: self.pool(),
+                    // One walk at a time, so a free thread is always there.
+                    busy_timeout: None,
+                },
+            })
             .process_read_dir(move |depth, dir, _, children| {
                 // The root is handed over as the only child of a virtual parent
                 // (no depth): it is the folder asked about, never a candidate,
@@ -177,6 +222,9 @@ impl Searcher {
         let mut folders: Vec<String> = Vec::new();
         let mut not_text: Vec<String> = Vec::new();
         for entry in walk {
+            if serial_limit.is_some_and(|limit| seen.load(Ordering::Relaxed) > limit) {
+                return None;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -204,7 +252,7 @@ impl Searcher {
         found.folders = folders;
         found.not_text = not_text;
         found.entries_seen = seen.load(Ordering::Relaxed);
-        found
+        Some(found)
     }
 }
 
@@ -401,5 +449,32 @@ mod tests {
         );
         let top = find(&root.join("build"), &all).unwrap();
         assert_eq!(names(&top, &root.join("build")), ["app/node_modules"]);
+    }
+
+    /// A small kept folder is read on the calling thread, a big one on the pool
+    /// (after [`SERIAL_WALK_ENTRIES`] entries): either way the same folders are
+    /// found, the ones that sit past the limit included.
+    #[test]
+    fn a_big_folder_searched_finds_what_a_small_one_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let big = root.join("big");
+        fs::create_dir_all(big.join("first/node_modules")).unwrap();
+        fs::create_dir_all(big.join("zlast/deep/node_modules")).unwrap();
+        for n in 0..(SERIAL_WALK_ENTRIES + 500) {
+            fs::create_dir_all(big.join(format!("filler/d{n}"))).unwrap();
+        }
+        let small = root.join("small");
+        fs::create_dir_all(small.join("first/node_modules")).unwrap();
+        fs::create_dir_all(small.join("zlast/deep/node_modules")).unwrap();
+        let all = targets(&["node_modules"]);
+        let searcher = Searcher::new(&all);
+        let mut in_big = names(&searcher.search_inside(&big), &big);
+        let mut in_small = names(&searcher.search_inside(&small), &small);
+        in_big.sort();
+        in_small.sort();
+        assert_eq!(in_big, ["first/node_modules", "zlast/deep/node_modules"]);
+        assert_eq!(in_big, in_small);
+        assert!(searcher.search_inside(&big).entries_seen > SERIAL_WALK_ENTRIES);
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::cleanup_paths::ToolCache;
 use crate::disk_use::{self, Measured};
-use crate::git_check::{self, GitCheck, Lookahead};
+use crate::git_check::{self, Finding, GitCheck, Lookahead};
 use crate::ignore::{ExcludeHit, Exclusions, FolderCache};
 use crate::in_use::{self, ProcessSnapshot, SnapshotError, Usage};
 use crate::keep::{self, Below, Checked, Kept};
@@ -12,7 +12,7 @@ use anyhow::Result;
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Built-in target categories. Each maps to one or more directory basenames.
 pub const TARGETS: &[(&str, &[&str])] = &[
@@ -1649,19 +1649,6 @@ pub fn list_with_git(
     Ok(listing)
 }
 
-/// For `build` and `dist` (see [`rebuild::is_generic_name`]): kept when git, in
-/// the repository above, neither tracks nor ignores files in the folder.
-fn unfinished_work(hit: &CleanupHit, git: &GitCheck) -> Option<Kept> {
-    let checked = Path::new(checked_path(hit));
-    if !rebuild::is_generic_name(checked) {
-        return None;
-    }
-    keep::from_git(
-        &hit.path,
-        git.check_unignored(checked, git_check::DEFAULT_TIMEOUT),
-    )
-}
-
 /// The path the in-use check looks at: where the candidate really is, when it
 /// goes through a same-volume link.
 pub(crate) fn checked_path(hit: &CleanupHit) -> &str {
@@ -1978,9 +1965,14 @@ pub enum Origin {
 /// `disky cleanup` runs this before each delete, and `disky cleanup --path`
 /// (hooks of `disky guard`) runs it both when it lists and before each delete,
 /// so the two commands cannot disagree about what may go.
+///
+/// This is the form for ONE folder. A listing of many runs the same checks level
+/// by level (`cleanup_paths::list_paths_searching`), and a test holds the two to
+/// the same answers, folder by folder.
 // `Kept` is the whole answer and is returned at most once per path: boxing it
 // would only add noise.
 #[allow(clippy::result_large_err)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_before_delete(
     h: &CleanupHit,
     origin: Origin,
@@ -2005,6 +1997,33 @@ pub(crate) fn check_before_delete_measuring<T>(
     git: &GitCheck,
     measure: impl FnOnce() -> T,
 ) -> Result<(Option<Rebuild>, T), Kept> {
+    let rebuilt = check_rules_and_label(h, origin, rules)?;
+    let finding = git_findings(origin, git, &[PathBuf::from(checked_path(h))])
+        .pop()
+        .expect("one answer per path");
+    if let Some(kept) = keep::from_git(&h.path, finding) {
+        return Err(kept);
+    }
+    if let Some(kept) = unfinished_work_many(&[h], git).pop().flatten() {
+        return Err(kept);
+    }
+    let measured = measure();
+    if let Some(kept) = keep::from_usage(&h.path, fresh(Path::new(checked_path(h)))) {
+        return Err(kept);
+    }
+    Ok((rebuilt, measured))
+}
+
+/// The first two checks of [`check_before_delete`]: `.diskyignore` and
+/// `--exclude` (read afresh, folders inside the candidate walked on disk), then
+/// the label. A listing that checks many folders at once runs the rest by
+/// level ([`git_findings`], [`unfinished_work_many`]), in this same order.
+#[allow(clippy::result_large_err)]
+pub(crate) fn check_rules_and_label(
+    h: &CleanupHit,
+    origin: Origin,
+    rules: &Exclusions,
+) -> Result<Option<Rebuild>, Kept> {
     let fresh_rules = rules
         .reload()
         .map_err(|e| Kept::unresolvable(&h.path, e.to_string()))?;
@@ -2020,30 +2039,53 @@ pub(crate) fn check_before_delete_measuring<T>(
         Origin::Rules => rebuild::judge(&h.path, checked, UserData::Disk),
         Origin::ToolCache(tool) => tool.judge(&h.path, checked),
     };
-    let rebuilt = match verdict {
-        Verdict::Rebuilt(rebuilt) => Some(rebuilt),
-        Verdict::Keep(kept) => return Err(kept),
-    };
-    let finding = match origin {
-        Origin::Rules => git.check(checked, git_check::DEFAULT_TIMEOUT),
-        // uv and pnpm prune their own cache and put a repository of their own
-        // inside it; disky only measures those folders (see `ToolCache`).
-        Origin::ToolCache(tool) if tool.removed_by_the_tool() => {
-            git.check_whole_cache(checked, git_check::DEFAULT_TIMEOUT)
+    match verdict {
+        Verdict::Rebuilt(rebuilt) => Ok(Some(rebuilt)),
+        Verdict::Keep(kept) => Err(kept),
+    }
+}
+
+/// What git says about each of `checked` (the real paths), in the same order,
+/// asked in as few git calls as [`GitCheck::check_many`] can: folders in one
+/// repository share a call, up to [`git_check::BATCH`] folders at a time (as a
+/// snapshot listing asks). One path asked alone gets the same answer as asked
+/// among others.
+pub(crate) fn git_findings(origin: Origin, git: &GitCheck, checked: &[PathBuf]) -> Vec<Finding> {
+    let mut findings = Vec::with_capacity(checked.len());
+    for chunk in checked.chunks(git_check::BATCH) {
+        findings.extend(match origin {
+            Origin::Rules => git.check_many(chunk, git_check::DEFAULT_TIMEOUT),
+            // uv and pnpm prune their own cache and put a repository of their own
+            // inside it; disky only measures those folders (see `ToolCache`).
+            Origin::ToolCache(tool) if tool.removed_by_the_tool() => {
+                git.check_whole_cache_many(chunk, git_check::DEFAULT_TIMEOUT)
+            }
+            Origin::ToolCache(_) => git.check_many(chunk, git_check::DEFAULT_TIMEOUT),
+        });
+    }
+    findings
+}
+
+/// For `build` and `dist` (see [`rebuild::is_generic_name`]): kept when git, in
+/// the repository above, neither tracks nor ignores files in the folder. Several
+/// folders, answers in the same order; the `build` and `dist` among them are
+/// asked together, up to [`git_check::BATCH`] at a time.
+pub(crate) fn unfinished_work_many(hits: &[&CleanupHit], git: &GitCheck) -> Vec<Option<Kept>> {
+    let generic: Vec<usize> = (0..hits.len())
+        .filter(|i| rebuild::is_generic_name(Path::new(checked_path(hits[*i]))))
+        .collect();
+    let mut out: Vec<Option<Kept>> = vec![None; hits.len()];
+    for chunk in generic.chunks(git_check::BATCH) {
+        let paths: Vec<PathBuf> = chunk
+            .iter()
+            .map(|i| PathBuf::from(checked_path(hits[*i])))
+            .collect();
+        let findings = git.check_unignored_many(&paths, git_check::DEFAULT_TIMEOUT);
+        for (i, finding) in chunk.iter().zip(findings) {
+            out[*i] = keep::from_git(&hits[*i].path, finding);
         }
-        Origin::ToolCache(_) => git.check(checked, git_check::DEFAULT_TIMEOUT),
-    };
-    if let Some(kept) = keep::from_git(&h.path, finding) {
-        return Err(kept);
     }
-    if let Some(kept) = unfinished_work(h, git) {
-        return Err(kept);
-    }
-    let measured = measure();
-    if let Some(kept) = keep::from_usage(&h.path, fresh(checked)) {
-        return Err(kept);
-    }
-    Ok((rebuilt, measured))
+    out
 }
 
 fn move_to_trash(path: &str) -> Result<std::path::PathBuf> {

@@ -1315,6 +1315,92 @@ fn the_walk_finds_what_a_snapshot_of_the_same_tree_finds() {
     }
 }
 
+// --- a kept folder with thousands of folders inside -------------------------------------
+
+/// A pnpm project: `node_modules` that npm did not make (kept), and one
+/// `node_modules` inside `.pnpm/<package>` for every package installed, in a
+/// repository. The walk and a snapshot keep the same folders, the JSON holds all
+/// of them, and the text names three and counts the rest. (That git is asked per
+/// level and not per folder is counted in calls by a unit test of
+/// `cleanup_paths`: no wall time is compared here.)
+#[test]
+fn a_kept_folder_with_hundreds_of_folders_inside_is_one_short_line_in_the_text_and_all_in_the_json()
+{
+    const NESTED: usize = 300;
+    let sb = Sandbox::new();
+    let project = sb.work().join("app");
+    let nm = sb.mystery("home/work/app/node_modules", 1024);
+    for n in 0..NESTED {
+        sb.file(
+            &format!("home/work/app/node_modules/.pnpm/p{n}@1/node_modules/p{n}/package.json"),
+            b"{}",
+        );
+    }
+    sb.file("home/work/app/package.json", b"{}");
+    sb.file("home/work/app/pnpm-lock.yaml", b"lockfileVersion: '9.0'\n");
+    if git_works() {
+        fs::write(
+            sb.home().join(".gitconfig"),
+            "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "i"],
+        ] {
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&project)
+                .env("HOME", sb.home())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+    }
+    sb.scan("home/work");
+    let root = sb.work();
+    let (walk_plan, walk_value, _) = sb.plan(
+        BASE_FREE,
+        &["--free", "1000G", "--root", root.to_str().unwrap()],
+    );
+    let (snap_plan, snap_value, _) = sb.plan(
+        BASE_FREE,
+        &["--free", "1000G", "--snapshot", sb.db().to_str().unwrap()],
+    );
+    let walked = judged(&walk_value, &walk_plan);
+    let snapped = judged(&snap_value, &snap_plan);
+    assert_eq!(walked, snapped);
+    let kept = walk_value["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), NESTED + 1, "the folder and every one inside it");
+    assert!(kept_reason(&walk_value, &nm).is_some());
+    let out = sb.plan_output(
+        Some(BASE_FREE),
+        &[
+            "--free",
+            "1000G",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "text",
+        ],
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "and {} more (all in the JSON plan)",
+            NESTED + 1 - 3
+        )),
+        "{text}"
+    );
+    assert!(
+        text.lines().count() < 30,
+        "{} lines:\n{text}",
+        text.lines().count()
+    );
+}
+
 // --- folders that cannot be read --------------------------------------------------------
 
 /// Restores the permissions of a folder when dropped, so the sandbox can be removed.
