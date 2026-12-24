@@ -299,22 +299,32 @@ pub fn check_plan(
             made_on.host, made_on.home, here.host, here.home
         ));
     }
-    // Age: from the older of the plan and, for a snapshot, the scan.
+    // Every date the plan carries is checked against the future limit; the age
+    // limit counts from the oldest one (the candidates are as old as the scan).
     let created = parse_time(&plan.created_at).ok_or("created_at is not a time")?;
-    let basis = match &plan.source {
-        PlanSource::Snapshot {
-            scanned_at: Some(scanned),
-            ..
-        } => parse_time(scanned).map_or(created, |s| s.min(created)),
-        _ => created,
-    };
-    let age = (now - basis).num_seconds();
-    if age < -FUTURE_SLACK_SECS {
-        return Err(format!(
-            "the plan is dated {} seconds in the future (a wrong clock, or an edited plan)",
-            -age
-        ));
+    let mut dates = vec![("created_at", created)];
+    if let PlanSource::Snapshot {
+        scanned_at: Some(scanned),
+        ..
+    } = &plan.source
+    {
+        let scanned = parse_time(scanned).ok_or("scanned_at is not a time")?;
+        dates.push(("scanned_at", scanned));
     }
+    for (name, date) in &dates {
+        let ahead = (*date - now).num_seconds();
+        if ahead > FUTURE_SLACK_SECS {
+            return Err(format!(
+                "{name} is {ahead} seconds in the future (a wrong clock, or an edited plan)"
+            ));
+        }
+    }
+    let basis = dates
+        .iter()
+        .map(|(_, date)| *date)
+        .min()
+        .expect("created_at is always there");
+    let age = (now - basis).num_seconds();
     if age > max_age_secs {
         return Err(format!(
             "the plan is {} old (counted from {}), more than the limit of {} days; make it again, or raise --max-age",
@@ -1316,6 +1326,20 @@ pub fn text(receipt: &Receipt, now: DateTime<Utc>) -> String {
                 one_line(&s.rebuild_command)
             ));
         }
+    }
+    // A run that was stopped half way through a folder leaves it without the
+    // file that showed a tool rebuilds it, so the next run keeps it. Say what
+    // to do: disky does not remove what it cannot show is rebuilt.
+    let left_over = |s: &&ReceiptStep| {
+        s.outcome == Outcome::Skipped
+            && matches!(
+                s.reason.as_deref(),
+                Some("unknown_origin" | "not_rebuildable")
+            )
+    };
+    if receipt.steps.iter().any(|s| left_over(&s)) {
+        line(String::new());
+        line("Skipped as unknown_origin / not_rebuildable: disky removes a folder only while it can show that a tool rebuilds it. If an earlier run was stopped in the middle of one of these folders (its receipt says `interrupted`, `partial` or `failed`), what is left is not needed by disky: look at it and remove it yourself, or run the rebuild command once and apply again.".to_string());
     }
     let o = &receipt.totals.outcomes;
     let mut counts: Vec<String> = Vec::new();

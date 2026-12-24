@@ -637,9 +637,7 @@ fn changed_step_is_skipped(reason: &str, change: impl FnOnce(&Sandbox, &Path)) -
     let other = sb.project("other", MIB);
     let plan = sb.cleanup_plan("p", &[&changed, &other]);
     change(&sb, &changed);
-    // `.git` is the test's own repository; git may touch it in the background.
-    let skip = [sb.work().join("changed/.git")];
-    let before = listing(&sb.work().join("changed"), &skip);
+    let before = listing(&sb.work().join("changed"), &[]);
     let out = sb.real(&plan, "r", &[], &[]);
     assert_eq!(code(&out), 0, "{out:?}");
     let doc = sb.report(&out, Some("r"));
@@ -647,10 +645,15 @@ fn changed_step_is_skipped(reason: &str, change: impl FnOnce(&Sandbox, &Path)) -
     assert_eq!(s["outcome"], "skipped", "{s}");
     assert_eq!(s["reason"], reason, "{s}");
     assert!(!s["detail"].as_str().unwrap().is_empty());
-    assert_eq!(
-        before,
-        listing(&sb.work().join("changed"), &skip),
-        "a skipped folder was touched"
+    let after = listing(&sb.work().join("changed"), &[]);
+    let differ: Vec<&String> = before
+        .iter()
+        .filter(|e| !after.contains(e))
+        .chain(after.iter().filter(|e| !before.contains(e)))
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "a skipped folder was touched; only these entries differ: {differ:#?}"
     );
     assert!(!other.exists(), "the others go on");
     assert_eq!(step(&doc, &other)["outcome"], "removed");
@@ -1076,6 +1079,82 @@ fn a_plan_of_a_snapshot_is_as_old_as_its_scan() {
     let out = sb.dry(&edited, &[]);
     assert_eq!(code(&out), 2, "{out:?}");
     assert!(problem_title(&out).contains("old"), "{out:?}");
+}
+
+/// The plan of `a` made into one that says it comes from a snapshot scanned at
+/// `scanned_at`, created at `created_at` (any text).
+fn snapshot_plan_dated(sb: &Sandbox, name: &str, created_at: &str, scanned_at: &str) -> PathBuf {
+    let a = sb.project(name, MIB);
+    let plan = sb.cleanup_plan(name, &[&a]);
+    sb.edited(&plan, &format!("{name}-dated"), |v| {
+        v["created_at"] = json!(created_at);
+        v["source"] = json!({
+            "kind": "snapshot",
+            "snapshot": "/x/snap.db",
+            "scanned_at": scanned_at,
+            "targets": ["node_modules"],
+        });
+        v["bytes_basis"] = json!("snapshot_logical");
+    })
+}
+
+fn rfc3339_in(days: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::days(days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[test]
+fn every_date_of_a_plan_is_checked_against_the_future_not_only_the_oldest() {
+    let sb = Sandbox::new();
+    let tree = sb.tree();
+    // Dated next year with a scan of today: the oldest date is fine, the other is not.
+    let future_plan = snapshot_plan_dated(&sb, "f1", &rfc3339_in(300), &rfc3339_in(0));
+    // Created now, but the scan it claims is in the future.
+    let future_scan = snapshot_plan_dated(&sb, "f2", &rfc3339_in(0), &rfc3339_in(300));
+    for (plan, field) in [(&future_plan, "created_at"), (&future_scan, "scanned_at")] {
+        for real in [false, true] {
+            let out = if real {
+                sb.real(plan, "never", &[], &[])
+            } else {
+                sb.dry(plan, &[])
+            };
+            assert_eq!(code(&out), 2, "{field}: {out:?}");
+            assert!(out.stdout.is_empty(), "{field}: {out:?}");
+            let why = problem_title(&out);
+            assert!(why.contains(field) && why.contains("future"), "{why}");
+        }
+    }
+    assert!(sb.work().join("f1/node_modules").exists());
+    assert!(sb.work().join("f2/node_modules").exists());
+    assert!(!sb.receipt_file("never").exists());
+    // Only the two projects the test made were added to the tree.
+    assert!(sb.tree().len() > tree.len());
+    // The same two plans with sane dates are carried out: the refusal is the dates.
+    let fine = snapshot_plan_dated(&sb, "f3", &rfc3339_in(0), &rfc3339_in(0));
+    assert_eq!(code(&sb.dry(&fine, &[])), 0);
+}
+
+#[test]
+fn a_scan_time_that_is_not_a_time_is_refused() {
+    let sb = Sandbox::new();
+    for (i, bad) in ["yesterday", "", "2026-13-45T99:99:99Z", "1700000000"]
+        .into_iter()
+        .enumerate()
+    {
+        let plan = snapshot_plan_dated(&sb, &format!("b{i}"), &rfc3339_in(0), bad);
+        for real in [false, true] {
+            let out = if real {
+                sb.real(&plan, "never", &[], &[])
+            } else {
+                sb.dry(&plan, &[])
+            };
+            assert_eq!(code(&out), 2, "{bad:?}: {out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(problem_title(&out).contains("scanned_at"), "{bad:?}");
+        }
+        assert!(sb.work().join(format!("b{i}/node_modules")).exists());
+    }
+    assert!(!sb.receipt_file("never").exists());
 }
 
 #[test]
@@ -1674,6 +1753,45 @@ fn a_run_killed_while_removing_a_folder_says_it_was_being_removed() {
     assert!(receipt.steps[1].started_at.is_some() && receipt.steps[1].ended_at.is_none());
     // The folder was untouched here; the receipt only says it may not be.
     assert!(b.exists() && c.exists());
+}
+
+#[test]
+fn a_second_run_after_a_kill_in_the_middle_of_a_folder_finishes_or_keeps_it_and_says_what_to_do() {
+    let sb = Sandbox::new();
+    let a = sb.project("a", MIB);
+    let b = sb.project("b", MIB);
+    let c = sb.project("c", MIB);
+    let plan = sb.cleanup_plan("p", &[&a, &b, &c]);
+    // Killed with step 1 (b) started. The kill is before the removal here, so
+    // make the folder look as a removal stopped half way would leave it:
+    // some files gone. A removal walks the folder in no fixed order, so both
+    // shapes are possible: npm's evidence file already gone, or still there.
+    let first = killed_at(&sb, &plan, "started:1");
+    assert_eq!(kinds(&first), ["removed", "interrupted", "not_run"]);
+    fs::remove_file(b.join(".package-lock.json")).unwrap();
+    fs::remove_file(c.join("big.bin")).unwrap();
+    let out = sb
+        .command()
+        .arg("apply")
+        .arg(&plan)
+        .args(["--apply", "--format", "text", "--receipt"])
+        .arg(sb.receipt_file("second"))
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    // a: already gone. b: no evidence left, so it is KEPT, never guessed at.
+    assert!(b.join("big.bin").exists(), "{text}");
+    assert!(text.contains("unknown_origin"), "{text}");
+    assert!(text.contains("remove it yourself"), "{text}");
+    assert!(text.contains("`interrupted`"), "{text}");
+    // c: evidence still there, so the rest of it is removed as usual.
+    assert!(!c.exists(), "{text}");
+    let folded = Receipt::from_journal(&fs::read(sb.receipt_file("second")).unwrap()).unwrap();
+    assert_eq!(kinds(&folded), ["skipped", "skipped", "removed"]);
+    // The first receipt still says what it said.
+    let again = Receipt::from_journal(&fs::read(sb.receipt_file("killed")).unwrap()).unwrap();
+    assert_eq!(kinds(&again), ["removed", "interrupted", "not_run"]);
 }
 
 // --- two runs at once ---------------------------------------------------------------------

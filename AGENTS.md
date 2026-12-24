@@ -561,7 +561,14 @@ disky apply plan.json --apply --receipt /mnt/other/r.jsonl --reversible   # Tras
   plan was made from, a step inside a step, a tool cache disky does not remove;
   also unknown fields, wrong version, a plan older than `--max-age` (from the
   older of `created_at` and the snapshot's `scanned_at`) or more than 5 min in
-  the future. One bad step refuses all: disky never writes one.
+  the future (EVERY date is checked against the future: `created_at` and a snapshot's
+  `scanned_at`; a `scanned_at` that is not a time is refused, never replaced by
+  `created_at`; the age limit counts from the oldest). One bad step refuses all:
+  disky never writes one.
+  **A folder left half removed** (run killed mid-removal; the receipt says
+  `interrupted`) is judged like any other: with its evidence file still there it is
+  removed on the next run, without it it is `unknown_origin` and kept, and the text
+  says to look at it and remove it by hand (disky never guesses).
 - **Another machine does nothing.** Plans now carry `made_on` `{host, home}`
   (`plan::MadeOn`, schema updated; same folder names exist on every machine);
   a plan without it, or for another host or `$HOME`, is refused. Format stays 1.0
