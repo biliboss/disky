@@ -14,6 +14,7 @@ pub enum ExitCode {
     LockHeld = 6,
     LowSpace = 7,
     OutOfReach = 8,
+    NotVerified = 9,
 }
 
 impl ExitCode {
@@ -29,6 +30,7 @@ impl ExitCode {
             ExitCode::LockHeld => "lock-held",
             ExitCode::LowSpace => "low-space",
             ExitCode::OutOfReach => "out-of-reach",
+            ExitCode::NotVerified => "not-verified",
         }
     }
 }
@@ -92,6 +94,13 @@ impl DiskyError {
         Self::new(ExitCode::OutOfReach, "goal out of reach", detail)
     }
 
+    /// `disky verify`: the copy is not shown to be complete and equal (a
+    /// difference, or something that could not be checked). A state, like
+    /// [`DiskyError::low_space`]: the report is printed.
+    pub fn not_verified(detail: impl Into<String>) -> Self {
+        Self::new(ExitCode::NotVerified, "copy not verified", detail)
+    }
+
     pub fn generic(detail: impl Into<String>) -> Self {
         Self::new(ExitCode::Generic, "error", detail)
     }
@@ -123,6 +132,8 @@ mod tests {
         assert_eq!(ExitCode::LowSpace.slug(), "low-space");
         assert_eq!(ExitCode::OutOfReach.slug(), "out-of-reach");
         assert_eq!(ExitCode::OutOfReach as i32, 8);
+        assert_eq!(ExitCode::NotVerified.slug(), "not-verified");
+        assert_eq!(ExitCode::NotVerified as i32, 9);
     }
 
     #[test]
