@@ -544,7 +544,7 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   evidence under each folder.
 
 ### Changed (README and package metadata)
-- README rewritten. Removed claims nothing supported: scan speeds ("2M files in
+- README rewritten (about 300 lines; the long real output is in `docs/guide.md`). Removed claims nothing supported: scan speeds ("2M files in
   seconds", "~3 min", "6.8M files"), `getattrlistbulk`, "does not work on Linux",
   pre-built binaries and a Homebrew formula (neither exists for current versions),
   and "TUI startup <2 s". The comparison table now covers ncdu, dust, dua, gdu,
