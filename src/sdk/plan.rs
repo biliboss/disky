@@ -346,6 +346,13 @@ fn inspect_paths_inner(options: &PathsOptions) -> Result<PathsReport, DiskyError
             p.pop();
         }
     }
+    if options.tool_cache.is_some() && !home.is_process_home() {
+        return Err(DiskyError::new(
+            crate::exit::ExitCode::Usage,
+            "usage error",
+            "a tool cache is judged at its default place under the process's own $HOME: use it with the home being $HOME, not another named folder",
+        ));
+    }
     let rules = Exclusions::load_from(None, home.ignore_home(), &options.exclude)?;
     let origin = match options.tool_cache {
         Some(tool) => Origin::ToolCache(tool),

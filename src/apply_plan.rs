@@ -1178,6 +1178,24 @@ pub fn run(opts: &Options<'_>) -> Result<Run, DiskyError> {
     )
     .map_err(refused)?;
     let home = PathBuf::from(here.home.clone().expect("check_plan needs HOME"));
+    // Two things read the process's own `$HOME`, not a named one: the Trash is
+    // `~/.Trash`, and bun/sccache caches are judged at their default folder
+    // under `$HOME`. With a named home that is another folder, a plan for
+    // either would act outside the home it was made for: refused.
+    if !also_protected_homes.is_empty() {
+        if opts.removal == Removal::Trash {
+            return Err(DiskyError::new(
+                ExitCode::Usage,
+                "usage",
+                "the Trash is the process's own ~/.Trash: moving to it needs the home to be $HOME, not another named folder",
+            ));
+        }
+        if matches!(origin, Origin::ToolCache(_)) {
+            return Err(refused(
+                "a tool cache is judged at its default place under the process's own $HOME: a plan for one needs the home to be $HOME, not another named folder".to_string(),
+            ));
+        }
+    }
     if opts.removal == Removal::Trash && plan.goal.is_some() {
         return Err(DiskyError::new(
             ExitCode::Usage,

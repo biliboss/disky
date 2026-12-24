@@ -132,7 +132,10 @@
 //! * the other protected places do not depend on the home: `/`, a volume
 //!   root, the folder holding the plan or the receipt, the places `disky
 //!   cleanup` never touches, the folder a plan was made from;
-//! * [`Mode::Trash`] needs the process's own home (the Trash is `~/.Trash`).
+//! * [`Mode::Trash`] and the tool caches of bun and sccache (judged at their
+//!   default folder under `$HOME`) need the home to be the process's own
+//!   `$HOME`: with another named home they are refused, since they would act
+//!   outside it.
 //!
 //! What the home does change is which `.diskyignore` is read: with a named
 //! home, `$HOME/.diskyignore` of the process is not, exactly as with `HOME=`.
@@ -211,6 +214,8 @@ pub(crate) struct HomeChoice {
     ignore_home: Option<PathBuf>,
     made_on: MadeOn,
     set: bool,
+    /// The home is the process's own `$HOME` (named or not).
+    process_home: bool,
 }
 
 impl HomeChoice {
@@ -220,6 +225,7 @@ impl HomeChoice {
                 let text = crate::home::explicit(path)?;
                 Ok(HomeChoice {
                     ignore_home: Some(PathBuf::from(&text)),
+                    process_home: crate::home::process_home().as_deref() == Some(text.as_str()),
                     made_on: MadeOn::with_home(Some(text)),
                     set: true,
                 })
@@ -228,6 +234,7 @@ impl HomeChoice {
                 ignore_home: std::env::var_os("HOME").map(PathBuf::from),
                 made_on: MadeOn::here(),
                 set: crate::home::process_home().is_some(),
+                process_home: true,
             }),
         }
     }
@@ -238,6 +245,10 @@ impl HomeChoice {
 
     pub(crate) fn made_on(&self) -> MadeOn {
         self.made_on.clone()
+    }
+
+    pub(crate) fn is_process_home(&self) -> bool {
+        self.process_home
     }
 
     pub(crate) fn is_set(&self) -> bool {
