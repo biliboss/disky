@@ -714,7 +714,7 @@ fn find_nested_repo(root: &Path, deadline: Instant) -> Result<Option<Finding>, S
     let mut visited = 0u32;
     while let Some(dir) = pending.pop() {
         visited += 1;
-        if visited % 256 == 0 && Instant::now() >= deadline {
+        if visited.is_multiple_of(256) && Instant::now() >= deadline {
             return Err("timed out while looking for repositories inside".to_string());
         }
         let entries = match std::fs::read_dir(&dir) {

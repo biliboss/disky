@@ -611,7 +611,7 @@ fn ignore_files(scan_root: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(home) = home {
         let own = home.join(".diskyignore");
         let own_real = home_real.map(|h| h.join(".diskyignore"));
-        if !files.contains(&own) && own_real.map_or(true, |r| !files.contains(&r)) {
+        if !files.contains(&own) && own_real.is_none_or(|r| !files.contains(&r)) {
             files.push(own);
         }
     }

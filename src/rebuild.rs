@@ -424,7 +424,7 @@ impl RuleSet {
                 }
                 (Some(by), source, _) => {
                     if by.trim().is_empty()
-                        || source.as_deref().map_or(true, |s| s.trim().is_empty())
+                        || source.as_deref().is_none_or(|s| s.trim().is_empty())
                     {
                         return Err(format!(
                             "rule {}: `emptied_by` needs a command and a non-empty `emptied_source`",
@@ -608,7 +608,7 @@ impl UserDataIndex {
             .take_while(|p| p.starts_with(&prefix))
             .find(|p| {
                 let levels = p[prefix.len()..].split('/').count();
-                depth.map_or(true, |d| levels <= d)
+                depth.is_none_or(|d| levels <= d)
             })
             .map(String::as_str)
     }
@@ -1842,7 +1842,7 @@ fn find_user_data_on_disk(
                 .file_type()
                 .map_err(|e| Doubt(format!("cannot look at {}: {e}", entry.path().display())))?;
             if file_type.is_dir() {
-                if depth.map_or(true, |d| level < d) {
+                if depth.is_none_or(|d| level < d) {
                     stack.push((entry.path(), level + 1));
                 }
             } else if rules.matches(&entry.file_name().to_string_lossy()) {
