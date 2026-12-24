@@ -168,6 +168,26 @@ dedicated `feat(...): ... (P<N>)` commit; see those for design details.
   many bytes it needs.
 - `parse_size` (`disky guard`) refuses a fractional size that overflows
   (`99999999999999999999.5G`) instead of saturating.
+- **The look at the disk finds what a snapshot finds.** A candidate that is kept
+  (a person's own `~/build`, `~/dist`, `~/target`; a `node_modules` nothing
+  rebuilds) is searched inside, to any depth, so a rebuildable project in it is
+  a step, not silently missing ("out of reach" for a goal that was reachable).
+  What passes the checks is still not entered. The one difference: a snapshot
+  also lists what is inside such a folder as kept; the look does not.
+- **Folders the look could not read are said.** The `walk` source has
+  `unreadable_folders` and `unreadable_examples` (up to 5), and the text warns
+  that candidates there are missing and more space may be there than the plan
+  counts. A folder that vanished while looking is no error. A plan from a
+  snapshot says in the text that a scan does not record what it could not read.
+- **No step is more than needed.** After choosing, each step is dropped if the
+  rest, counted again with the shared files in mind, still reaches the goal
+  (out of reach: if it adds nothing to the total). Fixed order: the folder that
+  frees least alone first. A plan that took four folders for 6 MB where two gave
+  4 MB for a 3 MB goal takes the two. The note "frees nothing alone: it shares
+  data with the next steps" is printed only for a step that does. The choice is
+  linear in the files of the folders (2 000 hard-linked folders: about 10 ms).
+- `DISKY_TEST_FREE_BYTES` is read only in builds with debug assertions: a
+  release binary ignores it.
 
 ### Added
 - **`disky cleanup --plan FILE` writes a plan.** One format for people, agents

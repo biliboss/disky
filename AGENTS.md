@@ -379,17 +379,39 @@ disky plan --free 30G --format json     # the plan itself on stdout
   on another device (a volume mounted inside the folder; the walk enters it
   like `disky scan`) is **never a step**: it is in `left_out` with reason
   `other_volume`, its space not counted.
-- **Where candidates come from.** No flag: `find_targets::find` walks the folder
-  now, reading folder names only (no `stat` per file, no database) and keeping
-  paths whose name is a cleanup target; it does not enter a candidate, `.git`,
-  or what `cleanup` never touches (`ALWAYS_SKIP_SUBSTRINGS`), and does not follow
-  links. The paths go through `cleanup_paths::list_paths`, the same code as
-  `cleanup --path`. `--snapshot REF`: `cleanup::list` with **no limit** (the
-  `source.limit` field is absent). A snapshot's numbers are never trusted: every
-  `expected_freed_bytes` is measured when the plan is made (`disk_use::measure`),
-  so a folder that grew counts what it holds now and a folder that is gone is
-  reported as kept. The text says how old the snapshot is (`scanned_at`).
-  `.diskyignore` files and `--exclude` work as in `cleanup`.
+- **Where candidates come from.** No flag: `find_targets::Searcher` walks the
+  folder now, reading folder names only (no `stat` per file, no database) and
+  keeping paths whose name is a cleanup target; it does not enter a candidate
+  that may be removed whole, `.git`, or what `cleanup` never touches
+  (`ALWAYS_SKIP_SUBSTRINGS`), and does not follow links. The paths go through
+  `cleanup_paths::list_paths_searching`, the same checks as `cleanup --path`.
+  **A candidate that is kept is searched inside**, so the walk finds what a
+  snapshot of the same tree finds: a person's `~/build`, `~/dist` or `~/target`
+  holding projects, a `node_modules` nobody can rebuild holding a nested one. The
+  rule is not a list of names: whatever the checks keep for a reason about the
+  folder itself (everything but `link_to_other_volume`, `path_is_link`,
+  `changed_since_listing`, `relative_path`:
+  `KeepReason::holds_for_everything_inside`) has its inside searched, and what is
+  found there goes through the same checks, to any depth. A folder that passes
+  (a step, or left out) is not entered: it is removed whole, and walking a big
+  `node_modules` or `target` is the cost to avoid. **The one difference from a
+  snapshot:** the snapshot also lists what is inside such a folder (`kept` as
+  `unknown_origin` for npm's nested `node_modules`, a `build` inside cargo's
+  `target`), the walk does not; `tests/plan_free.rs` compares steps, `left_out`
+  and `kept` of both on one tree full of traps and filters exactly that.
+  **Folders it could not read** (permission denied, an I/O error: on macOS
+  without Full Disk Access it is common) are counted: the `walk` source has
+  `unreadable_folders` and up to 5 `unreadable_examples` (path order), and the
+  text says that candidates there are missing and more space may be there than
+  the plan counts. A folder that vanished while walking is no error and no
+  count. A snapshot does not record what its scan could not read (`scan` skips
+  it silently, and was not changed), so a plan from a snapshot says so in one
+  line of text, not in the JSON. `--snapshot REF`: `cleanup::list` with **no
+  limit** (the `source.limit` field is absent). A snapshot's numbers are never
+  trusted: every `expected_freed_bytes` is measured when the plan is made
+  (`disk_use::measure`), so a folder that grew counts what it holds now and a
+  folder that is gone is reported as kept. The text says how old the snapshot is
+  (`scanned_at`). `.diskyignore` files and `--exclude` work as in `cleanup`.
 - **Choosing (`free_plan::select`).** Let R be the space still missing. What a
   step gives is what it adds AFTER the steps before it ("marginal"), so the
   steps add up to the total. Folders that share data (a hard link or an APFS
@@ -408,9 +430,26 @@ disky plan --free 30G --format json     # the plan itself on stdout
      adds 0 itself but is needed (the first of two clones) is a step with
      `adds_expected_freed_bytes: 0`; a trailing folder that adds nothing is left
      out.
-  So: few and big steps first, the last no bigger than needed. It is greedy,
-  not optimal (it does not search for the cheapest subset), on purpose: a person
-  can check it by reading the plan. The "alone" number of a step
+  4. **Nothing is more than needed.** Then the steps are looked at once more in
+     a fixed order, the folder that frees the LEAST alone first (ties by path),
+     and each is dropped when the rest, counted again with
+     `disk_use::Removal` (adding and taking out one folder at a time, shared
+     files in mind; never by subtracting), still reaches the goal. A goal that
+     cannot be reached keeps its total: only a step that adds nothing to it goes.
+     What is dropped is `left_out`: `goal_reached`, or `adds_nothing` out of
+     reach. What stays is a set where removing any one folder loses the goal (or,
+     out of reach, space): only the last step reaches the goal, and a step that
+     adds 0 is needed by a later one, which is the only time the text says
+     "frees nothing alone: it shares data with the next steps". One pass is
+     enough because removing a folder never frees less. Without it, a unit
+     {b: 2 MB, m: 12 KiB sharing with b and p, p+q: links of one 4 MB file} for a
+     goal of 3 MB took all four folders (6 MB); p and q alone give 4 MB.
+  So: few and big steps first, the last no bigger than needed, none that a later
+  one made useless. It is greedy, not optimal (it does not search for the
+  cheapest subset), on purpose: a person can check it by reading the plan. Cost:
+  linear in the files of the folders (a unit of 2 000 folders hard-linked to one
+  cache file is chosen in about 10 ms in a debug build; `plan --free` over such
+  a tree end to end: 0.7 s). The "alone" number of a step
   (`expected_freed_bytes`) is still there; `adds_expected_freed_bytes` and
   `running_expected_freed_bytes` are the new ones.
 - **What is left out is visible.** `left_out` (count and space in the text;
@@ -439,7 +478,7 @@ disky plan --free 30G --format json     # the plan itself on stdout
   released): optional `goal` and `left_out` (both or neither), per-step
   `adds_expected_freed_bytes` and `running_expected_freed_bytes` (both present
   exactly when there is a goal), a `walk` source `{root, targets,
-  entries_seen}`, `source.limit` optional. The reader checks: the running sums,
+  entries_seen, unreadable_folders, unreadable_examples}`, `source.limit` optional. The reader checks: the running sums,
   that `totals.expected_freed_bytes` is the last running sum, the goal
   arithmetic (needed, after, shortfall, reached), that the plan stops at the
   goal (only the last step may reach it; a goal already met has no steps), that
@@ -452,10 +491,17 @@ disky plan --free 30G --format json     # the plan itself on stdout
   in this crate.
 - **Test hook:** `DISKY_TEST_FREE_BYTES` (a number) makes `disky plan` believe
   the volume has that much free space; only the tests use it, it changes what
-  the plan says is missing and nothing else.
+  the plan says is missing and nothing else. It is read only in a build with
+  debug assertions (`cargo build`, `cargo test`), never in a release binary
+  (`cargo install`, the tarballs): there it does nothing.
 - **Tests:** unit tests in `src/free_plan.rs` (the choice, against a model with
-  shared data), `src/find_targets.rs`, `src/plan.rs`, `src/disk_use.rs`
-  (`sharing_groups`); `tests/plan_free.rs` runs the binary in throwaway folders:
+  shared data; a property test on 3 000 random models: reached means taking any
+  one step away loses the goal, out of reach means every step adds to the total,
+  only the last step reaches the goal; 2 000 folders in one unit),
+  `src/find_targets.rs` (unreadable, vanished, a searched folder named like a
+  target), `src/plan.rs`, `src/disk_use.rs` (`sharing_groups`; `Removal` equals
+  counting the set again, 400 random sets with links, clones, folders inside
+  folders); `tests/plan_free.rs` runs the binary in throwaway folders:
   goal reached exactly (+/- 1 byte), fewer steps than candidates, out of reach,
   already reached, no candidates, hard-linked pair (chosen as a unit, first adds
   about 0), a big file that stays through a link elsewhere, (macOS) cloned pair
@@ -463,7 +509,9 @@ disky plan --free 30G --format json     # the plan itself on stdout
   never steps, odd names, stale snapshot, a snapshot with 130 candidates (no
   limit), bad and huge `--free`, `--out`, no `--apply`; every run compares a full
   listing of the tree before and after, and every plan is checked with `boon`
-  and `Plan::parse`.
+  and `Plan::parse`; the walk and a snapshot of one tree full of traps give the
+  same steps, `left_out` and `kept` (but for what is inside a candidate); an
+  unreadable folder is counted; a unit where two folders alone reach the goal.
 
 ## Guard (v0.12.0)
 
