@@ -1036,7 +1036,7 @@ fn base_plan_value() -> Value {
             "kind": "plan",
             "format_version": "1.0",
             "created_at": "2026-12-23T12:00:00Z",
-            "disky_version": "0.12.0",
+            "disky_version": "0.13.0",
             "source": {"kind": "snapshot", "snapshot": "/data/s.db", "scan_root": "/h",
                        "scanned_at": "2026-12-01T10:00:00Z", "scan_complete": true,
                        "targets": ["node_modules"], "limit": 100},

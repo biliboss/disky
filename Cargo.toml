@@ -1,6 +1,6 @@
 [package]
 name = "disky"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "Disk usage analyzer and careful cleanup CLI for macOS and Linux: snapshots you can query and diff, cleanup that checks git, running processes and links first, free-space plans with receipts, JSON output."
 license = "MIT OR Apache-2.0"

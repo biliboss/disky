@@ -1104,7 +1104,7 @@ mod tests {
         Begin {
             kind: "receipt".to_string(),
             format_version: FORMAT_VERSION.to_string(),
-            disky_version: "0.12.0".to_string(),
+            disky_version: "0.13.0".to_string(),
             started_at: "2026-12-24T10:00:00.000Z".to_string(),
             host: "box".to_string(),
             home: Some("/home/me".to_string()),
@@ -1113,7 +1113,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 size_bytes: 1234,
                 created_at: "2026-12-24T09:00:00Z".to_string(),
-                disky_version: "0.12.0".to_string(),
+                disky_version: "0.13.0".to_string(),
             },
             removal: Removal::Delete,
             goal: goal.then(|| ReceiptGoal {

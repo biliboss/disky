@@ -1,20 +1,6 @@
 # disky
 
-> [!WARNING]
-> **Do not use `disky cleanup --apply` for now, on any version, until this warning is removed.**
-> It can delete folders with no notice, including:
->
-> - a folder on another volume, reached through a symlink in the scanned path
-> - a folder a running process is using
-> - a folder listed in `.diskyignore`
-> - a folder with files tracked in git
->
-> `--apply --reversible` picks the same folders and moves them to `~/.Trash` instead of deleting them, so it is not safe either.
-> Without `--apply`, `disky cleanup` only lists folders and deletes nothing.
->
-> `disky guard run --apply` is not safe yet either, and it deletes for good, with no Trash: its starter hooks clear the Chrome cache (`50-caches`), and for uv they check only uv's own lock, not the programs that run from its cache (`40-uv`). Without `--apply` it only measures and deletes nothing.
->
-> `cleanup` cases reproduced on 0.11.0. This warning will be removed in the version that has the fixes.
+> **On 0.11.0 or older?** Do not run `disky cleanup --apply` or `disky guard run --apply`: they can delete folders they should keep. Upgrade to 0.13.0 or newer; see the [CHANGELOG](CHANGELOG.md).
 
 > **A disk usage analyzer and a careful cleanup tool for the terminal, written in Rust.**
 > It scans a folder into a snapshot you can query and compare, finds folders that a
@@ -25,19 +11,16 @@
 [![CI](https://github.com/biliboss/disky/actions/workflows/ci.yml/badge.svg)](https://github.com/biliboss/disky/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#contributing-and-license)
 
-**Which version is this?** This page describes the code on `main` (0.12.0, not
-released). The newest version on crates.io is 0.11.0, which lacks the
-safety checks described below.
-
 ## Install
 
 ```bash
-cargo install disky                                     # crates.io: 0.11.0 (see the warning above)
+cargo install disky                                     # crates.io
 cargo install --git https://github.com/biliboss/disky   # the code on main
 ```
 
-- There are no pre-built binaries for current versions (only the very old v0.1.0 has any),
-  and no Homebrew formula.
+- No Homebrew formula. Releases 0.10.0 to 0.11.0 have no files attached; for 0.13.0 and
+  later, the release workflow builds macOS tarballs (Apple silicon and Intel): look at the
+  [release page](https://github.com/biliboss/disky/releases) for the files.
 - Needs Rust 1.88 or newer. DuckDB is compiled from source, so the first build is slow.
   Building from a clone on Linux also needs `clang` and the `mold` linker (`.cargo/config.toml` asks for them).
 - CI runs on macOS and Linux. Windows is not supported.
@@ -219,7 +202,7 @@ Docs: [docs.rs/disky](https://docs.rs/disky/latest/disky/sdk/).
 
 Checked on **2026-12-24** against the newest release of each: ncdu 2.9.2, dust 1.2.8,
 dua 3.2.0, gdu 6.0.0, czkawka 12.0.2 (command line) and Mole 1.78.0, and against disky
-0.12.0 (this code, unreleased). **Read in each project's documentation and source at
+0.13.0. **Read in each project's documentation and source at
 that version, not run.** "None found" means not in the README or the source files searched.
 
 | | disky | [ncdu][ncdu] | [dust][dust] | [dua][dua] | [gdu][gdu] | [czkawka][czkawka] | [Mole][mole] |
