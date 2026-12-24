@@ -810,9 +810,12 @@ fn dispatch(cli: Cli, format: Format) -> anyhow::Result<()> {
                     disky::receipt::Removal::Delete
                 },
                 receipt: receipt_file.as_deref(),
+                receipt_dir: None,
                 exclude: &exclude,
                 max_age_secs,
                 stop: &stop,
+                home: None,
+                progress: None,
             })?;
             match format {
                 Format::Json => print!("{}", run.receipt.to_json_pretty()),

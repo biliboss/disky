@@ -217,6 +217,16 @@ pub struct MadeOn {
 impl MadeOn {
     /// This machine and this `$HOME`.
     pub fn here() -> MadeOn {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| h.to_string_lossy().into_owned());
+        MadeOn::with_home(home)
+    }
+
+    /// This machine and the given home folder (`None`: no home). Reads no
+    /// environment variable: a program using disky as a library says which
+    /// home it means ([`crate::sdk`]).
+    pub fn with_home(home: Option<String>) -> MadeOn {
         let mut buf = [0u8; 256];
         // SAFETY: the buffer is valid for `buf.len()` bytes; the last byte is
         // never written, so the result is always NUL terminated.
@@ -227,9 +237,6 @@ impl MadeOn {
         } else {
             String::new()
         };
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| h.to_string_lossy().into_owned());
         MadeOn { host, home }
     }
 }
@@ -538,6 +545,12 @@ impl Plan {
     /// [`Plan::validate`]; if it cannot (an odd path such as `/a/../b` given
     /// by the caller) the error says which and nothing is made.
     pub fn build(parts: PlanParts<'_>) -> Result<Plan, PlanError> {
+        Plan::build_for(parts, MadeOn::here())
+    }
+
+    /// [`Plan::build`] for the machine and home `made_on` says (the library
+    /// front, [`crate::sdk`], never reads `$HOME` behind the caller's back).
+    pub fn build_for(parts: PlanParts<'_>, made_on: MadeOn) -> Result<Plan, PlanError> {
         let mut steps = Vec::new();
         let mut kept: Vec<PlanKept> = parts.kept.iter().cloned().map(plan_kept).collect();
         let mut left_out = Vec::new();
@@ -577,7 +590,7 @@ impl Plan {
             format_version: FORMAT_VERSION.to_string(),
             created_at: parts.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             disky_version: env!("CARGO_PKG_VERSION").to_string(),
-            made_on: Some(MadeOn::here()),
+            made_on: Some(made_on),
             bytes_basis: parts.source.bytes_basis(),
             source: parts.source,
             goal: None,
@@ -603,6 +616,11 @@ impl Plan {
     /// that is not text, a goal that goes on after it is reached) the error
     /// says which and nothing is made.
     pub fn build_goal(parts: GoalPlanParts<'_>) -> Result<Plan, PlanError> {
+        Plan::build_goal_for(parts, MadeOn::here())
+    }
+
+    /// [`Plan::build_goal`] for the machine and home `made_on` says.
+    pub fn build_goal_for(parts: GoalPlanParts<'_>, made_on: MadeOn) -> Result<Plan, PlanError> {
         if parts.hits.len() != parts.adds.len() {
             return Err(invalid("/steps", "every step needs what it adds"));
         }
@@ -638,7 +656,7 @@ impl Plan {
             format_version: FORMAT_VERSION.to_string(),
             created_at: parts.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             disky_version: env!("CARGO_PKG_VERSION").to_string(),
-            made_on: Some(MadeOn::here()),
+            made_on: Some(made_on),
             bytes_basis: parts.source.bytes_basis(),
             source: parts.source,
             goal: Some(PlanGoal {

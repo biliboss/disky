@@ -19,6 +19,7 @@ pub mod find_targets;
 pub mod free_plan;
 pub mod git_check;
 pub mod guard;
+pub mod home;
 pub mod ignore;
 pub mod in_use;
 pub mod keep;

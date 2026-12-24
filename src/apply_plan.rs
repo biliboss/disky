@@ -105,6 +105,7 @@ use chrono::{DateTime, Utc};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -141,11 +142,42 @@ pub struct Options<'a> {
     pub removal: Removal,
     /// `--receipt FILE`; else a new file in the data folder of disky.
     pub receipt: Option<&'a Path>,
+    /// A folder (it must exist) for a receipt file that disky names itself
+    /// (`apply-<time>-<hash>.jsonl`), instead of the data folder of disky.
+    /// Ignored when `receipt` is set.
+    pub receipt_dir: Option<&'a Path>,
     /// `--exclude`, added to the plan's own exclusions.
     pub exclude: &'a [String],
     pub max_age_secs: i64,
     /// Set by Ctrl-C: the run stops before the next step.
     pub stop: &'a AtomicBool,
+    /// The home folder this run is for (see [`crate::home`]); `None`: `$HOME`.
+    pub home: Option<&'a Path>,
+    /// Told about every step, just before it and just after it. It sees
+    /// copies and returns nothing, so it cannot change a decision. If it
+    /// panics the run stops (see [`StopReason::CallbackPanicked`]).
+    pub progress: Option<&'a dyn Fn(&Progress<'_>)>,
+}
+
+/// Where a step is, for [`Options::progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Every check passed and the receipt does not yet say the step started:
+    /// the folder is about to be removed (a dry run: judged).
+    Starting,
+    /// The receipt now says how the step ended.
+    Finished(Outcome),
+}
+
+/// One notification to [`Options::progress`].
+#[derive(Debug, Clone, Copy)]
+pub struct Progress<'a> {
+    pub index: usize,
+    pub total: usize,
+    pub path: &'a str,
+    pub phase: Phase,
+    /// `Finished` only: the machine word of a skipped step.
+    pub reason: Option<&'a str>,
 }
 
 /// The end of a run.
@@ -153,6 +185,8 @@ pub struct Run {
     pub receipt: Receipt,
     /// A line could not be written to the receipt file (what failed).
     pub write_error: Option<String>,
+    /// The message of the panic of a progress callback that stopped the run.
+    pub callback_panic: Option<String>,
 }
 
 impl Run {
@@ -174,6 +208,11 @@ impl Run {
             Some(StopReason::Interrupted) => {
                 return Err(DiskyError::generic(
                     "interrupted: the step being removed was finished, no other started; the receipt says what was done",
+                ));
+            }
+            Some(StopReason::CallbackPanicked) => {
+                return Err(DiskyError::generic(
+                    "a progress callback panicked, so nothing more was removed; the receipt says what was done",
                 ));
             }
             _ => {}
@@ -198,8 +237,12 @@ impl Run {
     }
 }
 
+/// The title of the error for a plan that is refused ([`crate::sdk::Error`]
+/// tells it from other usage errors by this).
+pub const REFUSED_TITLE: &str = "plan refused";
+
 fn refused(detail: impl Into<String>) -> DiskyError {
-    DiskyError::new(ExitCode::Usage, "plan refused", detail)
+    DiskyError::new(ExitCode::Usage, REFUSED_TITLE, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +329,7 @@ pub fn check_plan(
     here: &MadeOn,
     now: DateTime<Utc>,
     max_age_secs: i64,
+    also_protected_homes: &[String],
 ) -> Result<Origin, String> {
     let Some(made_on) = &plan.made_on else {
         return Err("the plan does not say which machine it was made on (it was made by a disky older than this one): make it again".to_string());
@@ -372,7 +416,11 @@ pub fn check_plan(
                         .to_string(),
                 ));
             }
-            if path == "/" || path == home || home.starts_with(&format!("{path}/")) {
+            if path == "/"
+                || std::iter::once(home)
+                    .chain(also_protected_homes.iter().map(String::as_str))
+                    .any(|h| path == h || h.starts_with(&format!("{path}/")))
+            {
                 return Err(at(
                     "this is `/`, $HOME or a folder that holds it".to_string()
                 ));
@@ -555,8 +603,12 @@ struct Ctx<'a> {
     goal_volume: Option<PathBuf>,
     goal_dev: Option<u64>,
     home: PathBuf,
+    /// Other homes that are never removed or held: the process's own `$HOME`
+    /// when the caller named another home.
+    also_protected_homes: Vec<PathBuf>,
     /// Files a removed folder must not hold: the plan and the receipt.
     keep_files: Vec<PathBuf>,
+    progress: Option<&'a dyn Fn(&Progress<'_>)>,
 }
 
 /// What changes while the steps go.
@@ -566,6 +618,8 @@ struct State {
     settle_left: Duration,
     /// The first error writing the receipt file.
     write_error: Option<String>,
+    /// The message of the panic of a progress callback, when one stopped the run.
+    callback_panic: Option<String>,
 }
 
 enum Flow {
@@ -646,9 +700,11 @@ fn live_protected(ctx: &Ctx<'_>, hit: &CleanupHit) -> Option<String> {
     if real == Path::new("/") {
         return Some("is `/`".to_string());
     }
-    if let Ok(home) = fs::canonicalize(&ctx.home) {
-        if real == home || home.starts_with(&real) {
-            return Some(format!("is $HOME or holds it ({})", real.display()));
+    for home in std::iter::once(&ctx.home).chain(&ctx.also_protected_homes) {
+        if let Ok(home) = fs::canonicalize(home) {
+            if real == home || home.starts_with(&real) {
+                return Some(format!("is $HOME or holds it ({})", real.display()));
+            }
         }
     }
     if let (Some(parent), Some(dev)) = (real.parent(), device_of(&real)) {
@@ -723,7 +779,49 @@ fn volume_of_step<'a>(ctx: &'a Ctx<'_>, hit: &'a CleanupHit) -> &'a Path {
     }
 }
 
+/// Tell the progress callback, if there is one. `Err(message)` when it
+/// panicked (the panic is caught here: it must not unwind through a removal or
+/// leave a receipt without its `end` line).
+fn notify(ctx: &Ctx<'_>, progress: &Progress<'_>) -> Result<(), String> {
+    let Some(callback) = ctx.progress else {
+        return Ok(());
+    };
+    catch_unwind(AssertUnwindSafe(|| callback(progress))).map_err(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|m| m.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic that is not text".to_string())
+    })
+}
+
+/// One step, and then the callback is told how it ended.
 fn step(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
+    let flow = step_checked(ctx, st, i);
+    if !matches!(flow, Flow::Continue) {
+        return flow;
+    }
+    let done = &st.steps[i];
+    let told = notify(
+        ctx,
+        &Progress {
+            index: i,
+            total: ctx.plan.steps.len(),
+            path: &ctx.plan.steps[i].hit.path,
+            phase: Phase::Finished(done.outcome),
+            reason: done.reason.as_deref(),
+        },
+    );
+    match told {
+        Ok(()) => Flow::Continue,
+        Err(message) => {
+            st.callback_panic = Some(message);
+            Flow::Stop(StopReason::CallbackPanicked)
+        }
+    }
+}
+
+fn step_checked(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
     let planned = &ctx.plan.steps[i];
     let hit = &planned.hit;
     let planned_command = hit
@@ -756,6 +854,7 @@ fn step(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
     }
     let volume = volume_of_step(ctx, hit);
     let mut free_before: Option<u64> = None;
+    let mut callback_panic: Option<String> = None;
     let mut gate = |planned_hit: &CleanupHit, usage: &FolderUse, rebuilt: Option<&Rebuild>| {
         match rebuilt {
             Some(now) if now.rebuild_command == planned_command => {}
@@ -777,6 +876,22 @@ fn step(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
                 reason: "grown_since_plan",
                 detail,
             };
+        }
+        // Before the receipt says the step started and before anything is
+        // removed: a callback that panics here leaves this step untouched and
+        // never started, which is exactly what the receipt then says.
+        if let Err(message) = notify(
+            ctx,
+            &Progress {
+                index: i,
+                total: ctx.plan.steps.len(),
+                path: &hit.path,
+                phase: Phase::Starting,
+                reason: None,
+            },
+        ) {
+            callback_panic = Some(message);
+            return Gate::Abort("a progress callback panicked".to_string());
         }
         if !ctx.apply {
             return Gate::Stay;
@@ -897,6 +1012,10 @@ fn step(ctx: &Ctx<'_>, st: &mut State, i: usize) -> Flow {
             "gone",
             "was removed by someone else while this run was removing it".to_string(),
         ),
+        StepEnd::Aborted(_) if callback_panic.is_some() => {
+            st.callback_panic = callback_panic.take();
+            Flow::Stop(StopReason::CallbackPanicked)
+        }
         StepEnd::Aborted(why) => {
             st.write_error.get_or_insert(why);
             Flow::Stop(StopReason::ReceiptWriteFailed)
@@ -962,9 +1081,10 @@ fn receipt_target(
     plan: &Plan,
     now: DateTime<Utc>,
 ) -> Result<PathBuf, DiskyError> {
-    let wanted = match opts.receipt {
-        Some(path) => path.to_path_buf(),
-        None => {
+    let wanted = match (opts.receipt, opts.receipt_dir) {
+        (Some(path), _) => path.to_path_buf(),
+        (None, Some(dir)) => dir.join(crate::receipt::default_name(now, sha256)),
+        (None, None) => {
             let path = default_path(now, sha256);
             if let Some(folder) = path.parent() {
                 fs::create_dir_all(folder).map_err(|e| {
@@ -1024,14 +1144,34 @@ fn receipt_target(
 /// Do what the plan says, as far as the checks allow, and report.
 pub fn run(opts: &Options<'_>) -> Result<Run, DiskyError> {
     let started = Utc::now();
-    let here = MadeOn::here();
+    // The home: the one the caller named, else `$HOME`. A named home is
+    // compared with the plan's `made_on` exactly like `$HOME` is, and the
+    // process's own `$HOME` stays protected when it is another folder.
+    let (here, also_protected_homes) = match opts.home {
+        Some(path) => {
+            let text = crate::home::explicit(path)?;
+            let also: Vec<String> = crate::home::process_home()
+                .filter(|h| *h != text)
+                .into_iter()
+                .collect();
+            (MadeOn::with_home(Some(text)), also)
+        }
+        None => (MadeOn::here(), Vec::new()),
+    };
     let LoadedPlan {
         plan,
         sha256,
         size,
         path: plan_path,
     } = load_plan(opts.plan_file)?;
-    let origin = check_plan(&plan, &here, started, opts.max_age_secs).map_err(refused)?;
+    let origin = check_plan(
+        &plan,
+        &here,
+        started,
+        opts.max_age_secs,
+        &also_protected_homes,
+    )
+    .map_err(refused)?;
     let home = PathBuf::from(here.home.clone().expect("check_plan needs HOME"));
     if opts.removal == Removal::Trash && plan.goal.is_some() {
         return Err(DiskyError::new(
@@ -1141,13 +1281,16 @@ pub fn run(opts: &Options<'_>) -> Result<Run, DiskyError> {
         goal_volume,
         free,
         home,
+        also_protected_homes: also_protected_homes.iter().map(PathBuf::from).collect(),
         keep_files,
+        progress: opts.progress,
     };
     let mut st = State {
         journal,
         steps: begin.blank_steps(),
         settle_left: SETTLE_PER_RUN,
         write_error: None,
+        callback_panic: None,
     };
     let mut stopped: Option<StopReason> = None;
     let n = plan.steps.len();
@@ -1214,6 +1357,7 @@ pub fn run(opts: &Options<'_>) -> Result<Run, DiskyError> {
     Ok(Run {
         receipt,
         write_error,
+        callback_panic: st.callback_panic,
     })
 }
 

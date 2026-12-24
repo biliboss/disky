@@ -73,8 +73,8 @@
       "description": "`removed`: gone for good. `trashed`: moved to the Trash (`moved_to`). `partial`: the removal failed part-way, some is gone and some is left (`bytes_removed`, `detail`). `failed`: it failed before anything went (`detail`). `skipped`: left alone, `reason` says why. `not_needed`: the goal was already reached. `not_run`: never reached, the run stopped before. `interrupted`: the run died while removing it. `would_remove`: a dry run, every check passed. A `step_finished` line carries only the first six."
     },
     "StopReason": {
-      "enum": ["interrupted", "receipt_write_failed", "free_space_unreadable"],
-      "description": "Why a run stopped before its last step: Ctrl-C (the step being removed was finished, no other started); a line could not be written to the receipt (nothing more was removed); or the free space of the goal's volume could not be read, so the goal could not be checked (nothing more was removed)."
+      "enum": ["interrupted", "receipt_write_failed", "free_space_unreadable", "callback_panicked"],
+      "description": "Why a run stopped before its last step: the stop flag was set, Ctrl-C in the CLI (the step being removed was finished, no other started); a line could not be written to the receipt (nothing more was removed); the free space of the goal's volume could not be read, so the goal could not be checked (nothing more was removed); or a progress callback of a program using disky as a library panicked (nothing more was removed)."
     },
     "Reason": {
       "type": "string",
