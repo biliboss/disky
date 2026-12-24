@@ -566,14 +566,15 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
         return;
     }
     let free = || disky::volume::free_bytes(Some(&sb.work())).expect("statvfs");
-    let settle = |before: u64| {
-        // The volume reports a freed block a moment after the delete: read until
-        // the gain stops changing (two equal readings in a row).
+    let settle = |before: u64, at_least: u64| {
+        // APFS reports a freed block seconds after the delete (the CI runner
+        // showed 0 for 1 s and then the whole file): wait at least 3 s, then
+        // until the gain is `at_least` and stops changing (two equal readings).
         let mut last = None;
-        for _ in 0..30 {
+        for poll in 0..60 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let gained = free().saturating_sub(before);
-            if last == Some(gained) {
+            if poll >= 6 && gained >= at_least && last == Some(gained) {
                 return gained;
             }
             last = Some(gained);
@@ -583,7 +584,7 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
 
     let before = free();
     let report = sb.json(&[&one], &["--apply"]);
-    let gained = settle(before);
+    let gained = settle(before, 0);
     common::ran(&format!(
         "free space, first of two clones removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &one)
@@ -593,7 +594,7 @@ fn the_estimate_matches_the_free_space_the_volume_really_gains() {
 
     let before = free();
     let report = sb.json(&[&two], &["--apply"]);
-    let gained = settle(before);
+    let gained = settle(before, BIG - TOLERANCE);
     common::ran(&format!(
         "free space, last clone removed: run said {:?}, volume gained {gained}",
         expected_of(&report, &two)
