@@ -635,7 +635,9 @@ fn changed_step_is_skipped(reason: &str, change: impl FnOnce(&Sandbox, &Path)) -
     let other = sb.project("other", MIB);
     let plan = sb.cleanup_plan("p", &[&changed, &other]);
     change(&sb, &changed);
-    let before = listing(&sb.work().join("changed"), &[]);
+    // `.git` is the test's own repository; git may touch it in the background.
+    let skip = [sb.work().join("changed/.git")];
+    let before = listing(&sb.work().join("changed"), &skip);
     let out = sb.real(&plan, "r", &[], &[]);
     assert_eq!(code(&out), 0, "{out:?}");
     let doc = sb.report(&out, Some("r"));
@@ -645,7 +647,7 @@ fn changed_step_is_skipped(reason: &str, change: impl FnOnce(&Sandbox, &Path)) -
     assert!(!s["detail"].as_str().unwrap().is_empty());
     assert_eq!(
         before,
-        listing(&sb.work().join("changed"), &[]),
+        listing(&sb.work().join("changed"), &skip),
         "a skipped folder was touched"
     );
     assert!(!other.exists(), "the others go on");
@@ -748,6 +750,7 @@ fn a_folder_that_gained_a_git_tracked_file_is_skipped() {
             vec!["commit", "-q", "-m", "first"],
         ] {
             let out = Command::new("git")
+                .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
                 .args(&args)
                 .current_dir(&project)
                 .env("HOME", &sb.home)
