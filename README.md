@@ -229,6 +229,7 @@ that version, not run.** "None found" means not in the README or the source file
 | JSON output | every command | the scan (`-o`) | the tree (`-j`) | none found | the scan (`-o`) | result files | `mo analyze --json` |
 | Deletes from inside the tool | `cleanup`, `apply`, `guard` | yes | no | yes | yes | yes | yes |
 | Moves to Trash | `--reversible` (`~/.Trash`; see limits) | via `--delete-command 'gio trash --'` | n/a | yes | yes (`D`) | yes (`--move-to-trash`) | `analyze`: yes; `clean`, `purge`: permanent |
+| Finds folders a tool can rebuild | yes: `cleanup`, `plan`; removes them only with evidence on the disk | no | no | yes: `dua clean` offers `node_modules`, Python caches and others | yes, web page only: colours them as safe or "review first", with a user exclude list; never deletes by itself | no | yes: `mo purge`, `mo clean` |
 | Checks before it deletes | git-tracked files, running processes, links to other volumes, ignore files, evidence that a tool rebuilds it | asks to confirm; read-only mode | n/a | multi-step marking before it deletes; `dua clean` only offers folders with no tracked files, skips any holding `.git` and excluded paths | asks to confirm; `--no-delete` | `--dry-run`, exclude lists | protected paths and symlink checks, whitelist, confirmation, `--dry-run`; skips caches of running apps and open files (incomplete downloads); `purge`: protects Git-tracked files, nested repos, deploy keys, recent activity |
 | Counts shared space when estimating what a delete frees | hard links, APFS clones (not Linux reflinks) | hard links | hard links; APFS clones with `--shared-blocks` | APFS clones with `--deduplicate-apfs-clones` | hard links; reflinks and APFS clones with `--exclusive-size` | n/a | none found |
 
@@ -247,8 +248,9 @@ Where the others are better:
 - **Platforms and install.** dust, dua and gdu run on Windows and ship binaries and
   packages; disky is built from source.
 - **Interactive use.** ncdu, dua and gdu are mature for browsing and deleting by hand.
-  Mole cleans system caches, uninstalls apps, monitors the system and logs what it removes
-  (`mo history`); disky does none of that.
+  gdu's web page also covers downloaded models, toolchains and app caches, which disky never lists.
+  Mole cleans system caches, uninstalls apps and monitors the system, which disky does not, and
+  logs all its cleanups (`mo history`); in disky only `apply` writes a receipt.
 - **Duplicates.** czkawka finds duplicate and empty files; disky does not.
 - **Age.** disky's cleanup checks are new: 0.11.0 deleted folders it should have kept.
 
